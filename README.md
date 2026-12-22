@@ -31,6 +31,7 @@ sqlite-netvfs/
 ├─ scripts/                        # benchmark + crash + snapshot + real-NFS harness
 ├─ benchmarks/results/             # raw JSON results (simulated + real NFSv4.2)
 ├─ docs/
+│  ├─ adoption-guide.md            # layer-by-layer gains and combination choices
 │  ├─ pvc-guide.md                 # how to choose and configure a PVC pattern
 │  ├─ migration-runbook.md         # safe switch / migration / rollback checklist
 │  ├─ validation-report.md         # measured results and H1-H14 coverage
@@ -131,13 +132,28 @@ Measured on real NFSv4.2 loopback (Node 24.14.0, SQLite 3.51.2, 8 async writers,
 | PERSIST+FULL | 126.9 ops/s | 718.4 ops/s (5.7×, p50 9.3 ms) | 0.50 | 656.1 ops/s |
 | WAL+NORMAL | 271.0 ops/s | 1,448.1 ops/s (5.3×) | 0 | 1,384.5 ops/s |
 
-OpenClaw-style E2E on the same NFSv4.2 loopback (`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`, 800 sessions × 20 messages, three runs): the stock OpenClaw NFS baseline (DELETE+FULL, synchronous `DatabaseSync`, no group commit, no `netvfs.so`) does 13.6–14.8 turns/s with 6.1–8.7 ms startup and 0.089–0.159 ms history-read p50. The ported 1+1+1 stack (PERSIST+FULL + driver group commit + `lockingMode: "EXCLUSIVE"` + `netvfs.journalCache=1`) reaches **245.0–261.6 turns/s**, 6.5–7.1 ms startup, 0.060–0.063 ms read p50 and 10.2–14.4 ms deletes, matching or beating stock on every phase while keeping NFS FULL durability. `EXCLUSIVE` and `journalCache` require a single writer (`EXCLUSIVE` also one connection per DB); a fresh process still probes each DB once. Local-hot WAL + snapshot stays fastest at 1,817.8–1,975.5 turns/s, with a 5-DB snapshot cycle of 88.9–113.1 ms mean / 90.7–133.9 ms max and pod-loss RPO ≈ 250 ms + one cycle.
+Container-loopback reference only (`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`): the stock OpenClaw NFS baseline does 13.6–14.8 turns/s; the full 1+1+1 stack reaches 245.0–261.6 turns/s; local-hot reaches 1,817.8–1,975.5 turns/s. Those multipliers are environment-specific; use the cross-node baseline below.
 
 These turns/s figures are driver-layer E2E metrics; the 95.8/145.8/315.1 txn/s values in the results table above are the separate native sqlite3 single-connection autocommit benchmark.
 
-A second validation on the k3s cluster (`bench/results/openclaw-e2e-k3s-nfs-opt{1,2,3}.json`, NFSv4.2 static PV on the CentOS worker with a same-host kernel NFS export) measured stock 19.7–20.8 turns/s vs 179.1–193.9 turns/s for the 1+1+1 stack (~9×), and a single-row Node `DatabaseSync` diagnostic of 124.5 (DELETE+FULL) → 157.3 (PERSIST+FULL+EXCLUSIVE) txn/s. Direct-NFS gains shrink when storage fsync latency dominates; the larger WSL `hotstore` numbers come from a local-hot + async WAL architecture that this repository does not implement.
+The cross-node k3s validation is the deployment baseline (`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`): NFSv4.2 served from the Ubuntu node `10.254.254.105` to the CentOS worker `10.254.254.103` with the pod pinned there, 8 sequential runs, all `integrity_check=ok`. Stock OpenClaw NFS baseline (DELETE+FULL, sync `DatabaseSync`) did 35.4–57.2 turns/s (median 56.8); `PERSIST+FULL` 37.9–61.8 (59.4, ~1.05×); `PERSIST+FULL+EXCLUSIVE+journal_cache` 73.0–126.1 (75.9, ~1.3×); driver group commit 143.1–745.4 (635.5, ~11×); group commit + `EXCLUSIVE` 280.8–1069.0 (908.5, ~16×); 1+1+1 full stack (adapter + group commit + netvfs extension) 221.7–995.5 (507.1, ~8.9×); local-hot WAL+NORMAL + 250 ms snapshot 1,801.3–2,291.3 (2,076.2, ~37×). Run-to-run variance is large; use medians and ranges. Full matrices and layer guidance: [`docs/adoption-guide.md`](docs/adoption-guide.md) and §12 of [`docs/validation-report.md`](docs/validation-report.md).
 
 Details, semantics and limits: [`drivers/ts-sqlite/README.md`](drivers/ts-sqlite/README.md) · [中文](drivers/ts-sqlite/README.zh-CN.md).
+
+---
+
+## Optimization layers and adoption guide (summary)
+
+[`docs/adoption-guide.md`](docs/adoption-guide.md) describes four independently adoptable layers and the gains measured on the cross-node k3s NFSv4.2 PVC (8 runs, median turns/s vs stock 56.8):
+
+| Layer | What it adds | Cross-node median result |
+|---|---|---|
+| **L1 Adapter** | OpenClaw storage policy, `PERSIST+FULL`, optional `lockingMode=EXCLUSIVE`, inline `netvfs` | 59.4 (~1.05×) for `PERSIST+FULL`; 75.9 (~1.3×) with `EXCLUSIVE` + `journal_cache` |
+| **L2 Driver** | group commit via `write(tx => ...)` | 635.5 (~11×); 908.5 (~16×) with `EXCLUSIVE` |
+| **L3 Extension** | `netvfs.so`, `journal_cache=1` | environment-dependent; no stable incremental gain once group commit is enabled |
+| **L4 Local-hot** | local `WAL+NORMAL` + 250 ms snapshot sidecar to the PVC | 2,076.2 (~37×); RPO ≈ 250 ms + one snapshot cycle |
+
+The layers remove different bottlenecks, so gains are not additive. Choose by durability target, connection model, and whether write call sites can be refactored; the guide includes a per-deployment selection table and constraints.
 
 ---
 
@@ -174,7 +190,7 @@ Data-loss summary (millisecond view):
 
 ## OpenClaw 2.x SQLite migration example
 
-OpenClaw's new SQLite mode (shared state DB + per-agent DBs) has its own filesystem policy: local → WAL, NFS/SMB → rollback (`DELETE`), SSHFS → refused. On a real NFSv4.2 mount, its default DELETE path is the slow one; `PERSIST` measured +52% and `EXCLUSIVE` +2.2×, and the full ported 1+1+1 stack reaches 245.0–261.6 turns/s versus stock 13.6–14.8 turns/s, while local-hot + snapshot remains the recommended pattern for RWX.
+OpenClaw's new SQLite mode (shared state DB + per-agent DBs) has its own filesystem policy: local → WAL, NFS/SMB → rollback (`DELETE`), SSHFS → refused. On the cross-node k3s NFSv4.2 PVC, the stock DELETE+FULL baseline median is 56.8 turns/s; `PERSIST+FULL` is ~1.05×, `PERSIST+FULL+EXCLUSIVE+journal_cache` ~1.3×, driver group commit ~11×, group commit + `EXCLUSIVE` ~16×, and the full 1+1+1 stack (all layers) ~8.9×; local-hot + snapshot is ~37× (median 2,076.2 turns/s) and remains the recommended pattern for RWX at the cost of a snapshot-based RPO.
 
 The example project includes a migration guide, preflight and offline migration tools, and Kubernetes manifests:
 

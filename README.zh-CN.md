@@ -31,6 +31,7 @@ sqlite-netvfs/
 ├─ scripts/                        # 基准、崩溃、快照与真实 NFS 测试脚本
 ├─ benchmarks/results/             # 原始 JSON 结果（模拟 + 真实 NFSv4.2）
 ├─ docs/
+│  ├─ adoption-guide.md            # 分层收益与组合选型
 │  ├─ pvc-guide.md                 # 如何选择与配置 PVC 形态
 │  ├─ migration-runbook.md         # 安全切换 / 迁移 / 回滚清单
 │  ├─ validation-report.md         # 实测结果与 H1-H14 覆盖情况
@@ -131,13 +132,28 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 | PERSIST+FULL | 126.9 ops/s | 718.4 ops/s（5.7×，p50 9.3 ms） | 0.50 | 656.1 ops/s |
 | WAL+NORMAL | 271.0 ops/s | 1,448.1 ops/s（5.3×） | 0 | 1,384.5 ops/s |
 
-同一 NFSv4.2 回环上的 OpenClaw 风格端到端负载（`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`，800 会话×20 消息，三次运行）：原版 OpenClaw NFS 基线（DELETE+FULL、同步 `DatabaseSync`、无组提交、无 `netvfs.so`）为 13.6–14.8 turns/s、启动 6.1–8.7 ms、历史读取 p50 0.089–0.159 ms。移植版 1+1+1 组合（PERSIST+FULL + 驱动组提交 + `lockingMode: "EXCLUSIVE"` + `netvfs.journalCache=1`）达到 **245.0–261.6 turns/s**、启动 6.5–7.1 ms、读取 p50 0.060–0.063 ms、删除 10.2–14.4 ms，各阶段达到或超过原版并保持 NFS FULL 持久性。`EXCLUSIVE` 与 `journalCache` 要求单写者（`EXCLUSIVE` 还要求每库单连接）；新进程仍对每个库探测一次。本地热库 WAL + 快照仍最快：1,817.8–1,975.5 turns/s，5 库快照周期均值 88.9–113.1 ms / 最大 90.7–133.9 ms，Pod 丢失 RPO ≈ 250 ms + 单轮。
+容器回环参考（`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`）：原版 OpenClaw NFS 基线 13.6–14.8 turns/s；1+1+1 全优化叠加 245.0–261.6 turns/s；本地热库 1,817.8–1,975.5 turns/s。这些倍数属于特定环境，部署判断以下方跨节点基线为准。
 
 这里的 turns/s 是驱动层 E2E 指标；上文“实测结果”表中的 95.8/145.8/315.1 txn/s 是原生 sqlite3 单连接 autocommit 的独立基准。
 
-在 k3s 集群上复测（`bench/results/openclaw-e2e-k3s-nfs-opt{1,2,3}.json`，CentOS worker 上的 NFSv4.2 静态 PV，宿主机内核 NFS 导出）：原版 19.7–20.8 turns/s，1+1+1 组合 179.1–193.9 turns/s（约 9×）；单行 Node `DatabaseSync` 诊断 DELETE+FULL 124.5 → PERSIST+FULL+EXCLUSIVE 157.3 txn/s。存储 fsync 延迟占主导时，直连 NFS 层的收益会被压缩；WSL 设计文档中 hotstore 的更高数字来自本地热库 + 异步 WAL 架构，本仓库尚未实现该层。
+跨节点 k3s 验证是部署基线（`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`）：Ubuntu 节点 `10.254.254.105` 提供 NFSv4.2，Pod 固定调度在 CentOS worker `10.254.254.103`，连续 8 次运行，全部 `integrity_check=ok`。原版 OpenClaw NFS 基线（DELETE+FULL、同步 `DatabaseSync`）为 35.4–57.2 turns/s（中位 56.8）；`PERSIST+FULL` 37.9–61.8（59.4，约 1.05×）；`PERSIST+FULL+EXCLUSIVE+journal_cache` 73.0–126.1（75.9，约 1.3×）；驱动组提交 143.1–745.4（635.5，约 11×）；组提交 + `EXCLUSIVE` 280.8–1069.0（908.5，约 16×）；1+1+1 全优化叠加（适配层 + 驱动组提交 + netvfs 扩展）221.7–995.5（507.1，约 8.9×）；本地热库 WAL+NORMAL + 250 ms 快照 1,801.3–2,291.3（2,076.2，约 37×）。运行间波动较大，请使用中位数与范围。完整矩阵与分层指南：[`docs/zh-CN/adoption-guide.md`](docs/zh-CN/adoption-guide.md) 及 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md) §12。
 
 语义、限制与完整数据：[`drivers/ts-sqlite/README.zh-CN.md`](drivers/ts-sqlite/README.zh-CN.md) · [English](drivers/ts-sqlite/README.md)。
+
+---
+
+## 优化分层与采纳指南（摘要）
+
+[`docs/zh-CN/adoption-guide.md`](docs/zh-CN/adoption-guide.md) 把方案拆成四个可独立采纳的层，并给出跨节点 k3s NFSv4.2 PVC 的实测收益（8 次运行，中位 turns/s 对比原版 56.8）：
+
+| 层 | 增加什么 | 跨节点中位结果 |
+|---|---|---|
+| **L1 适配层** | OpenClaw 存储策略、`PERSIST+FULL`、可选 `lockingMode=EXCLUSIVE`、内联 `netvfs` | 仅 `PERSIST+FULL` 59.4（约 1.05×）；加 `EXCLUSIVE` + `journal_cache` 75.9（约 1.3×） |
+| **L2 定制驱动** | 通过 `write(tx => ...)` 做组提交 | 635.5（约 11×）；加 `EXCLUSIVE` 908.5（约 16×） |
+| **L3 VFS 扩展** | `netvfs.so`、`journal_cache=1` | 依赖环境；启用组提交后没有稳定增量收益 |
+| **L4 本地热库** | 本地 `WAL+NORMAL` + 250 ms 快照 sidecar 到 PVC | 2,076.2（约 37×）；RPO ≈ 250 ms + 单轮快照周期 |
+
+各层消除不同瓶颈，收益不能简单相加。按持久性目标、连接模型以及写入调用点能否改造来选择；指南包含按部署场景的选择表与约束。
 
 ---
 
@@ -174,7 +190,7 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 
 ## OpenClaw 2.x SQLite 迁移示例
 
-OpenClaw 新版 SQLite 模式（共享 state 库 + 每 agent 独立库）有自己的文件系统策略：本地 → WAL，NFS/SMB → rollback（`DELETE`），SSHFS → 拒绝。在真实 NFSv4.2 挂载上，其默认 DELETE 路径最慢；实测 `PERSIST` +52%、`EXCLUSIVE` +2.2×，移植版 1+1+1 组合达到 245.0–261.6 turns/s（原版 13.6–14.8 turns/s），而 RWX 推荐“本地热库 + 快照”。
+OpenClaw 新版 SQLite 模式（共享 state 库 + 每 agent 独立库）有自己的文件系统策略：本地 → WAL，NFS/SMB → rollback（`DELETE`），SSHFS → 拒绝。在跨节点 k3s NFSv4.2 PVC 上，原版 DELETE+FULL 基线中位 56.8 turns/s；`PERSIST+FULL` 约 1.05×，`PERSIST+FULL+EXCLUSIVE+journal_cache` 约 1.3×，驱动组提交约 11×，组提交 + `EXCLUSIVE` 约 16×，1+1+1 全优化叠加约 8.9×；本地热库 + 快照约 37×（中位 2,076.2 turns/s），仍是 RWX 的推荐形态，代价是快照式 RPO。
 
 示例项目包含迁移指南、预检与离线迁移工具、Kubernetes 清单：
 

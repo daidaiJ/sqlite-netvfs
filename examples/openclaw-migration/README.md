@@ -126,26 +126,31 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
 
 ### 3.5 端到端负载对比（OpenClaw SQLite 模式模拟）
 
-`drivers/ts-sqlite/bench/openclaw-e2e.ts` 按 OpenClaw SQLite 模式构造代表性负载：共享 `state.db`（sessions/messages/meta）+ 4 个 per-agent DB，初始 800 会话 × 20 条消息；计时阶段包括启动（打开 5 库 + `quick_check`）、历史读取（最近会话列表 + 单会话最近 50 条消息 × 100 次）、120 个 turn（每 turn 4 条 state 语句 + 2 条 agent 语句，8 并发异步）、15 次删除历史会话（每事务 5 个会话及其消息）。真实 NFSv4.2 回环三次顺序运行范围（`drivers/ts-sqlite/bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`）：
+`drivers/ts-sqlite/bench/openclaw-e2e.ts` 按 OpenClaw SQLite 模式构造代表性负载：共享 `state.db`（sessions/messages/meta）+ 4 个 per-agent DB，初始 800 会话 × 20 条消息；计时阶段包括启动（打开 5 库 + `quick_check`）、历史读取（最近会话列表 + 单会话最近 50 条消息 × 100 次）、120 个 turn（每 turn 4 条 state 语句 + 2 条 agent 语句，8 并发异步）、15 次删除历史会话（每事务 5 个会话及其消息）。主要数据来自跨节点 k3s NFSv4.2 PVC（NFS 服务端在 Ubuntu `10.254.254.105`，Pod 固定调度到 CentOS worker `10.254.254.103`），连续 8 次运行（`drivers/ts-sqlite/bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`）：
 
-“原版 OpenClaw NFS 基线”指沿用 OpenClaw 对网络文件系统的默认策略：`journal_mode=DELETE`、`synchronous=FULL`，使用同步 `DatabaseSync`，不启用驱动组提交，也不加载 `netvfs.so`；它是本表同一 E2E 单连接同步负载的对照。单连接 NFS 基准（`benchmarks/results/nfs_single.json`）单独记录原生 sqlite3 单连接 autocommit 的 `txn/s`。
+“原版 OpenClaw NFS 基线”指沿用 OpenClaw 对网络文件系统的默认策略：`journal_mode=DELETE`、`synchronous=FULL`，使用同步 `DatabaseSync`，不启用驱动组提交，也不加载 `netvfs.so`；它是本表同一 E2E 负载的对照。单连接 NFS 基准（`benchmarks/results/nfs_single.json`）单独记录原生 sqlite3 单连接 autocommit 的 `txn/s`。
 
-| 场景 | 启动 ms | 历史读取 p50 ms | Turns/s（p50 ms） | 删除 5 会话事务均值 ms |
-|---|---|---|---|---|
-| 原版 OpenClaw NFS 基线：DELETE+FULL，同步 `DatabaseSync`（无组提交/扩展） | 6.1–8.7 | 0.089–0.159 | 13.6–14.8（66–70） | 13.0–14.6 |
-| 移植 NFS：PERSIST+FULL，同步 | 22.5–26.9 | 2.277–2.413 | 18.5–20.4（47–52） | 11.0–13.2 |
-| 移植 NFS：PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache`，同步 | 6.6–9.4 | 0.061–0.110 | 32.0–36.2（26–29） | 8.1–10.8 |
-| 移植 NFS：PERSIST+FULL + TS 驱动组提交 | 21.9–26.7 | 2.422–2.542 | 168.8–175.9（44–45） | 13.7–16.5 |
-| 移植 NFS：PERSIST+FULL + 驱动组提交 + EXCLUSIVE | 21.2–22.6 | 0.064–0.116 | 222.0–258.2（29–32） | 9.2–12.0 |
-| 移植 NFS 1+1+1：PERSIST+FULL + 驱动组提交 + EXCLUSIVE + netvfs `journal_cache` | 6.5–7.1 | 0.060–0.063 | **245.0–261.6**（30–32） | 10.2–14.4 |
-| 移植本地热库 WAL+NORMAL + 快照 sidecar 到 NFS | 6.2–6.7 | 0.065–0.070 | **1,817.8–1,975.5**（0.09） | 0.24–0.25 |
-| 本地 WAL 参考（RWO 形态） | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8（0.08–0.09） | 0.24–0.36 |
+| 场景 | 启动 ms | 历史读取 p50 ms | Turns/s（最小–最大；中位） | 相对原版（中位） | 删除事务均值 ms |
+|---|---|---|---|---|---|
+| 原版 OpenClaw NFS 基线：DELETE+FULL，同步 `DatabaseSync`（无组提交/扩展） | 6.0–7.1 | 0.090–0.141 | 35.4–57.2；56.8 | 1× | 2.1–5.9 |
+| 移植 NFS：PERSIST+FULL，同步 | 6.9–14.2 | 0.163–0.256 | 37.9–61.8；59.4 | ~1.05× | 1.8–13.3 |
+| 移植 NFS：PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache`，同步 | 6.3–12.6 | 0.062–0.116 | 73.0–126.1；75.9 | ~1.3× | 1.5–2.7 |
+| 移植 NFS：PERSIST+FULL + TS 驱动组提交 | 7.6–33.6 | 0.162–0.274 | 143.1–745.4；635.5 | ~11× | 4.2–13.3 |
+| 移植 NFS：PERSIST+FULL + 驱动组提交 + EXCLUSIVE | 6.4–13.8 | 0.061–0.066 | 280.8–1069.0；908.5 | ~16× | 3.8–7.3 |
+| 移植 NFS 1+1+1：PERSIST+FULL + 驱动组提交 + EXCLUSIVE + netvfs `journal_cache` | 6.6–11.3 | 0.060–0.092 | 221.7–995.5；507.1 | ~8.9× | 3.9–8.9 |
+| 移植本地热库 WAL+NORMAL + 250 ms 快照 sidecar 到 NFS | 6.3–6.9 | 0.064–0.075 | **1,801.3–2,291.3；2,076.2** | **~37×** | 0.2–0.5 |
+| 本地 WAL 参考（RWO 形态） | 6.2–7.6 | 0.069–0.129 | 2,506.3–3,656.9；3,022.0 | ~53× | 0.2–0.4 |
 
-要点：慢点在 PERSIST 的读/启动路径：保留的 `-journal` 在每个读事务触发 NFS 热 journal 探测（探针：DELETE 读 p50 0.010 ms vs PERSIST 1.037 ms；同连接删除 journal 后 1.025→0.010 ms）。适配层集成 `locking_mode=EXCLUSIVE` 后组提交 turns 168.8–175.9→222.0–258.2，读 p50 降到 0.06–0.12 ms；扩展 `netvfs journal_cache=1` 缓存冷 journal 头后启动恢复到 6.5–9.4 ms、读 p50 0.06 ms（单写者、每库单连接；新进程首次每库一次真实探测）。三层 1+1+1 组合启动 6.5–7.1 ms、turns 245.0–261.6/s（容器回环下约原版 17–19×；k3s 约 9×）、删除 10.2–14.4 ms，各阶段达到或超过原版且保持 NFS FULL 持久性。快照 sidecar 5 库一轮均值 88.9–113.1 ms / 最大 90.7–133.9 ms，多库 Pod 丢失 RPO ≈ 250 ms + 单轮（~340–400 ms）。这是负载模拟而非 OpenClaw 二进制实测，`openclaw doctor` 全链路仍属 H12。在现有 k3s 集群的 NFSv4.2 PVC 上复测（CentOS worker、宿主机内核 NFS 导出、结果见 `drivers/ts-sqlite/bench/results/openclaw-e2e-k3s-nfs-opt{1,2,3}.json`）：原版 19.7–20.8 turns/s，1+1+1 179.1–193.9 turns/s（约 9×）；该路径下 PERSIST 读惩罚未复现，`journal_cache` 相对仅 EXCLUSIVE 无额外 turns 增益。直接 NFS 优化受存储 fsync 延迟约束；WSL 设计文档中 hotstore 的极高吞吐来自本地热库 + 异步 WAL 层，本仓库尚未实现。
+要点：
 
----
+- PERSIST 读/启动回退仍存在（跨节点读取 p50 0.163–0.256 ms vs 原版 0.090–0.141 ms）。根因（回环探针）：保留的 `-journal` 在每个读事务触发 NFS 热 journal 探测（DELETE 读 p50 0.010 ms vs PERSIST 1.037 ms）。适配层 `locking_mode=EXCLUSIVE` + 扩展 `netvfs journal_cache=1` 把同步读取 p50 恢复到 0.062–0.116 ms，中位 turns 从 56.8 提升到 75.9（约 1.3×）。
+- 驱动组提交把并发写合并为一次 COMMIT，是直连 NFS 的主要收益：中位 635.5（约 11×）；加 `EXCLUSIVE` 后中位 908.5（约 16×），读取 p50 0.061–0.066 ms。组提交要求写入改走 `write()`；`EXCLUSIVE` 要求每库单连接。
+- 1+1+1 组合中位 507.1（约 8.9×）；启用组提交后，VFS 包装 + `journal_cache` 在该路径没有稳定增量。`journal_cache` 在回环环境中帮助明显，属于环境相关项。
+- 本地热库（WAL+NORMAL）+ 250 ms 快照 sidecar 中位 2,076.2（约 37×）；5 库快照周期均值 42.8–283.2 ms / 最大 43.4–338.6 ms（中位 98.6 / 107.7 ms），Pod 丢失 RPO ≈ 250 ms + 单轮（中位上界约 360 ms，最坏观测约 590 ms）。无快照本地 WAL 参考中位 3,022.0（约 53×），但没有 PVC 快照。
+- 运行间波动大，请使用中位数与范围。容器回环参考（同主机 Docker NFSv4.2，3 次）：原版 13.6–14.8 turns/s、1+1+1 245.0–261.6（约 17–19×）、本地热库 1,817.8–1,975.5；那里 PERSIST 读惩罚更大，倍数不可通用。
+- 这是负载模拟而非 OpenClaw 二进制实测，`openclaw doctor` 全链路仍属 H12。分层采纳与组合选型见 `../../docs/zh-CN/adoption-guide.md`，完整数据见 `../../docs/zh-CN/validation-report.md` §12。
 
-## 4. 迁移步骤（新版本 OpenClaw → PVC）
+## 4. 迁移步骤（新版本 OpenClaw → PVC）## 4. 迁移步骤（新版本 OpenClaw → PVC）
 
 ### 阶段 0：预检
 

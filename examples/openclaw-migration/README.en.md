@@ -126,26 +126,33 @@ The gain comes from sharing one COMMIT across multiple concurrent writers, not f
 
 ### 3.5 End-to-end workload comparison (OpenClaw SQLite-mode emulation)
 
-`drivers/ts-sqlite/bench/openclaw-e2e.ts` builds a representative OpenClaw SQLite-mode workload: shared `state.db` (sessions/messages/meta) + 4 per-agent DBs, seeded with 800 sessions × 20 messages. Timed phases: startup (open 5 DBs + `quick_check`), history reads (recent-session list + last 50 messages of one session, 100 times), 120 turns (4 state statements + 2 agent statements each, 8 concurrent async), and 15 history-delete operations (5 sessions + their messages per transaction). Ranges from three sequential runs on the real NFSv4.2 loopback (`drivers/ts-sqlite/bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`):
+`drivers/ts-sqlite/bench/openclaw-e2e.ts` builds a representative OpenClaw SQLite-mode workload: shared `state.db` (sessions/messages/meta) + 4 per-agent DBs, seeded with 800 sessions × 20 messages. Timed phases: startup (open 5 DBs + `quick_check`), history reads (recent-session list + last 50 messages of one session, 100 times), 120 turns (4 state statements + 2 agent statements each, 8 concurrent async), and 15 history-delete operations (5 sessions + their messages per transaction). Primary data comes from the cross-node k3s NFSv4.2 PVC (NFS server on Ubuntu `10.254.254.105`, pod pinned to CentOS worker `10.254.254.103`), 8 sequential runs (`drivers/ts-sqlite/bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`):
 
-“Stock OpenClaw NFS baseline” means OpenClaw's default network-filesystem policy: `journal_mode=DELETE`, `synchronous=FULL`, synchronous `DatabaseSync`, with no driver group commit and no `netvfs.so` loaded. It is the control for this same single-connection sync E2E workload; the single-connection NFS benchmark (`benchmarks/results/nfs_single.json`) separately reports native sqlite3 single-connection autocommit `txn/s`.
+“Stock OpenClaw NFS baseline” means OpenClaw's default network-filesystem policy: `journal_mode=DELETE`, `synchronous=FULL`, synchronous `DatabaseSync`, with no driver group commit and no `netvfs.so` loaded. It is the control for this same E2E workload; the single-connection NFS benchmark (`benchmarks/results/nfs_single.json`) separately reports native sqlite3 single-connection autocommit `txn/s`.
 
-| Scenario | Startup ms | History read p50 ms | Turns/s (p50 ms) | Delete 5-session txn mean ms |
-|---|---|---|---|---|
-| Stock OpenClaw NFS baseline: DELETE+FULL, sync `DatabaseSync` (no group commit/extension) | 6.1–8.7 | 0.089–0.159 | 13.6–14.8 (66–70) | 13.0–14.6 |
-| Ported NFS: PERSIST+FULL, sync | 22.5–26.9 | 2.277–2.413 | 18.5–20.4 (47–52) | 11.0–13.2 |
-| Ported NFS: PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache`, sync | 6.6–9.4 | 0.061–0.110 | 32.0–36.2 (26–29) | 8.1–10.8 |
-| Ported NFS: PERSIST+FULL + TS driver group commit | 21.9–26.7 | 2.422–2.542 | 168.8–175.9 (44–45) | 13.7–16.5 |
-| Ported NFS: PERSIST+FULL + group commit + EXCLUSIVE | 21.2–22.6 | 0.064–0.116 | 222.0–258.2 (29–32) | 9.2–12.0 |
-| Ported NFS 1+1+1: PERSIST+FULL + group commit + EXCLUSIVE + netvfs `journal_cache` | 6.5–7.1 | 0.060–0.063 | **245.0–261.6** (30–32) | 10.2–14.4 |
-| Ported local hot WAL+NORMAL + snapshot sidecar to NFS | 6.2–6.7 | 0.065–0.070 | **1,817.8–1,975.5** (0.09) | 0.24–0.25 |
-| Local WAL reference (RWO shape) | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8 (0.08–0.09) | 0.24–0.36 |
+| Scenario | Startup ms | History read p50 ms | Turns/s (min–max; median) | vs baseline (median) | Delete txn mean ms |
+|---|---|---|---|---|---|
+| Stock OpenClaw NFS baseline: DELETE+FULL, sync `DatabaseSync` (no group commit/extension) | 6.0–7.1 | 0.090–0.141 | 35.4–57.2; 56.8 | 1× | 2.1–5.9 |
+| Ported NFS: PERSIST+FULL, sync | 6.9–14.2 | 0.163–0.256 | 37.9–61.8; 59.4 | ~1.05× | 1.8–13.3 |
+| Ported NFS: PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache`, sync | 6.3–12.6 | 0.062–0.116 | 73.0–126.1; 75.9 | ~1.3× | 1.5–2.7 |
+| Ported NFS: PERSIST+FULL + TS driver group commit | 7.6–33.6 | 0.162–0.274 | 143.1–745.4; 635.5 | ~11× | 4.2–13.3 |
+| Ported NFS: PERSIST+FULL + group commit + EXCLUSIVE | 6.4–13.8 | 0.061–0.066 | 280.8–1069.0; 908.5 | ~16× | 3.8–7.3 |
+| Ported NFS 1+1+1: PERSIST+FULL + group commit + EXCLUSIVE + netvfs `journal_cache` | 6.6–11.3 | 0.060–0.092 | 221.7–995.5; 507.1 | ~8.9× | 3.9–8.9 |
+| Ported local hot WAL+NORMAL + 250 ms snapshot sidecar to NFS | 6.3–6.9 | 0.064–0.075 | **1,801.3–2,291.3; 2,076.2** | **~37×** | 0.2–0.5 |
+| Local WAL reference (RWO shape) | 6.2–7.6 | 0.069–0.129 | 2,506.3–3,656.9; 3,022.0 | ~53× | 0.2–0.4 |
 
-Takeaways: the slow path was PERSIST read/startup, where the retained `-journal` triggers an NFS hot-journal probe on every read transaction (probe: DELETE read p50 0.010 ms vs PERSIST 1.037 ms; unlinking the journal on the same connection dropped 1.025→0.010 ms). Integrating `locking_mode=EXCLUSIVE` in the adapter raises group-commit turns from 168.8–175.9 to 222.0–258.2 and cuts read p50 to 0.06–0.12 ms; extension `netvfs journal_cache=1` caches cold journal headers and restores startup to 6.5–9.4 ms and read p50 to 0.06 ms (single writer, one connection per DB; a fresh process still probes once per DB). The 1+1+1 combination runs startup 6.5–7.1 ms, turns 245.0–261.6/s (≈17–19× stock on the container loopback; k3s ≈9×), delete 10.2–14.4 ms, meeting or beating stock on every phase while keeping NFS FULL durability. Snapshot sidecar: 88.9–113.1 ms mean / 90.7–133.9 ms max per 5-DB cycle, giving a multi-DB pod-loss RPO of roughly 250 ms + one cycle (~340–400 ms). This is workload emulation, not the OpenClaw binary; the full `openclaw doctor` path remains H12. A second run on the k3s cluster's NFSv4.2 PVC (CentOS worker, same-host kernel NFS export, sources `drivers/ts-sqlite/bench/results/openclaw-e2e-k3s-nfs-opt{1,2,3}.json`) measured stock 19.7–20.8 turns/s vs 179.1–193.9 turns/s for 1+1+1 (~9×); the PERSIST read penalty did not reproduce there and `journal_cache` added no measurable turns over EXCLUSIVE. Direct-NFS gains are bounded by storage fsync latency; the much higher WSL `hotstore` throughput comes from a local-hot + async WAL layer that this repository does not implement.
+Takeaways:
+
+- The PERSIST read/startup regression is still present on the cross-node path (read p50 0.163–0.256 ms vs stock 0.090–0.141 ms). Root cause (loopback probe): the retained `-journal` triggers an NFS hot-journal probe on every read transaction (DELETE read p50 0.010 ms vs PERSIST 1.037 ms). Adapter `locking_mode=EXCLUSIVE` + extension `netvfs journal_cache=1` restore sync read p50 to 0.062–0.116 ms and raise the median from 56.8 to 75.9 turns/s (~1.3×).
+- Driver group commit folds concurrent writes into one COMMIT and is the main direct-NFS gain: median 635.5 (~11×); with `EXCLUSIVE` median 908.5 (~16×) and read p50 0.061–0.066 ms. Group commit requires routing writes through `write()`; `EXCLUSIVE` requires one connection per DB.
+- The 1+1+1 stack reaches median 507.1 (~8.9×); once group commit is enabled, the VFS wrapper plus `journal_cache` shows no stable incremental gain on this path. `journal_cache` helped clearly in the loopback environment, so it is environment-dependent.
+- Local hot (WAL+NORMAL) + 250 ms snapshot sidecar reaches median 2,076.2 (~37×); the 5-DB snapshot cycle is 42.8–283.2 ms mean / 43.4–338.6 ms max (medians 98.6 / 107.7 ms), giving pod-loss RPO ≈ 250 ms + one cycle (median bound ~360 ms, worst observed bound ~590 ms). The local WAL reference without snapshot reaches median 3,022.0 (~53×) but has no PVC snapshot.
+- Run-to-run variance is large; use medians and ranges. Container-loopback reference (same-host Docker NFSv4.2, 3 runs): stock 13.6–14.8 turns/s, 1+1+1 245.0–261.6 (~17–19×), local-hot 1,817.8–1,975.5; the PERSIST read penalty was larger there, so those multipliers are environment-specific.
+- This is workload emulation, not the OpenClaw binary; the full `openclaw doctor` path remains H12. See `../../docs/adoption-guide.md` for layer-by-layer adoption and `../../docs/validation-report.md` §12 for the complete cross-node data.
 
 ---
 
-## 4. Migration steps (new OpenClaw version → PVC)
+## 4. Migration steps (new OpenClaw version → PVC)## 4. Migration steps (new OpenClaw version → PVC)
 
 ### Phase 0: preflight
 
