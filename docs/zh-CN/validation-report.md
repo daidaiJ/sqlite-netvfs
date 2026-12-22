@@ -1,0 +1,180 @@
+# 验证报告
+
+[English](../validation-report.md) | **简体中文**
+
+所有数字均来自 `scripts/` 中的脚本与 `benchmarks/results/` 中的原始 JSON。两套环境：
+
+1. **延迟注入配置**（单主机，`netvfs` 注入每次操作延迟）：`sync_us=5000`、`meta_us=1000`、`write_us=10`、`lock_us=200`、`window_us=500`。
+2. **真实 NFSv4.2 回环**（Ubuntu 主机，共享宿主机内核的 Docker 容器）：`nfs-server` 导出 `/export`（`rw,sync,no_subtree_check,fsid=0,no_root_squash,insecure`），客户端以 `vers=4.2,hard,timeo=600,retrans=2` 挂载，每个客户端独立 netns。同主机回环，不是跨机网络。
+
+主机：Ubuntu 24.04，内核 6.17.0-14-generic，16 vCPU Xeon Gold 5320，62 GiB 内存，`/dev/sda2` ext4；Python 3.12.3 自带 SQLite 3.45.1；gcc 13.3.0。预编译 `netvfs.so` sha256 `09d1055615726ec916f004fc3ee8db521ed074edd52f37f89bff0fcf622c156e`。
+
+## 1. 真实 NFSv4.2 单操作延迟（`nfs_raw.json`）
+
+| 操作（4KB） | p50 ms | p95 ms | mean ms |
+|---|---|---|---|
+| pwrite + fsync | 0.330 | 2.967 | 0.720 |
+| pwrite + fdatasync | 0.342 | 2.964 | 0.662 |
+| pwrite + syncfs | 1.380 | 3.938 | 1.941 |
+| create + write + fsync + unlink | **5.607** | 10.189 | 6.572 |
+
+`create+fsync+unlink` 约是单次 fsync 的 17 倍；`syncfs` 约是 fsync 的 4.2 倍。这解释了为什么 NFS 上避免 journal 创建/删除（`PERSIST`）很重要，以及为什么这里 `syncfs` 组提交代价高。
+
+## 2. 单连接 — 延迟注入配置（`bench.json`）
+
+| 场景 | txn/s | p50 ms | p99 ms | syncs/txn | 备注 |
+|---|---|---|---|---|---|
+| 本地 unix WAL+NORMAL autocommit | 88,331 | 0.01 | 0.04 | — | 参考 |
+| 本地 unix DELETE+FULL autocommit | 236.1 | 4.27 | 8.23 | — | 参考 |
+| netvfs DELETE+FULL autocommit（基线） | 39.4 | 24.56 | 32.90 | 3.0 | open 1、delete 1、access 2、lock 3、unlock 2、10.07 次写、17.2KB |
+| netvfs DELETE+NORMAL autocommit | 48.8 | 19.16 | 43.52 | 2.0 | |
+| netvfs PERSIST+FULL autocommit | 29.7 | 29.99 | 140.24 | 4.0 | 该配置下比 DELETE 慢（4 次 sync） |
+| netvfs PERSIST+NORMAL autocommit | 40.6 | 23.94 | 29.29 | 3.0 | |
+| netvfs PERSIST+FULL+EXCLUSIVE autocommit | 44.0 | 22.16 | 30.52 | 4.0 | 写 7.34 次、9.6KB |
+| netvfs DELETE+FULL+EXCLUSIVE autocommit | 43.8 | 22.33 | 27.24 | 4.0 | |
+| netvfs DELETE+FULL batch100 | 36.3 commits/s（3,633 行/s） | 26.79 | 33.46 | 3.0 | |
+| netvfs PERSIST+FULL+EXCLUSIVE batch100 | 37.5 commits/s（3,752 行/s） | 25.64 | 30.96 | 4.0 | |
+| netvfs WAL+NORMAL autocommit | 5,659 | 0.16 | 0.46 | 0.0 | 仅作参考；不适用于共享挂载 |
+| netvfs WAL+FULL autocommit | 135.9 | 7.02 | 11.51 | 1.0 | |
+| netvfs PERSIST+FULL+EXCLUSIVE ps=64K autocommit | 40.9 | 23.83 | 28.74 | 4.0 | 写入 131.6KB/txn |
+| netvfs PERSIST+FULL+EXCLUSIVE ps=64K batch100 | 38.6 commits/s | 24.74 | 31.95 | 4.0 | 写入 261.6KB/txn |
+
+本地磁盘上零延迟包装器开销：DELETE+FULL 248→269 txn/s（噪声），WAL+NORMAL 96.8k→88.3k txn/s（约 −9%）。
+
+## 3. 单连接 — 真实 NFSv4.2（`nfs_single.json`）
+
+除非另有说明，`netvfs` 延迟参数全部为 0（仅计数）。
+
+| 场景 | vfs | txn/s | 行/s | p50 ms | p95 ms | p99 ms | syncs/txn | 备注 |
+|---|---|---|---|---|---|---|---|---|
+| DELETE+FULL autocommit | netvfs | 95.8 | 95.8 | 10.18 | 15.79 | 17.13 | 3.0 | open 1、delete 1、access 2、lock 3、unlock 2、10.07 次写、17.2KB |
+| DELETE+NORMAL autocommit | netvfs | 101.0 | 101.0 | 9.66 | 13.42 | 17.78 | 2.0 | |
+| PERSIST+FULL autocommit | netvfs | 145.8 | 145.8 | 6.77 | 9.80 | 11.20 | 4.0 | open 2、access 2、11.07 次写、17.2KB；无 delete |
+| PERSIST+NORMAL autocommit | netvfs | 127.0 | 127.0 | 7.25 | 11.30 | 29.82 | 3.0 | |
+| PERSIST+FULL+EXCLUSIVE autocommit | netvfs | 315.1 | 318.3 | 2.63 | 5.09 | 6.13 | 4.0 | 写 7.31 次、9.5KB；无 lock/access 调用 |
+| DELETE+FULL+EXCLUSIVE autocommit | netvfs | 259.6 | 262.2 | 3.81 | 7.98 | 8.96 | 4.0 | |
+| DELETE+FULL batch100 | netvfs | 84.9 commits/s | 8,494 | 11.29 | 15.33 | 17.24 | 3.0 | |
+| PERSIST+FULL+EXCLUSIVE batch100 | netvfs | 129.2 commits/s | 12,918 | 7.43 | 11.25 | 11.78 | 4.0 | |
+| WAL+NORMAL autocommit | netvfs | 324.9 | 324.9 | 2.28 | 5.37 | 6.44 | 0.0 | 写 2.26 次、无 fsync（NFS 页缓存） |
+| WAL+FULL autocommit | netvfs | 180.1 | 180.1 | 5.51 | 8.92 | 9.68 | 1.0 | |
+| WAL+NORMAL+EXCLUSIVE autocommit | netvfs | 131,896 | 133,216 | 0.006 | 0.015 | 0.019 | 0.0 | 纯页缓存，不持久 |
+| WAL+NORMAL+EXCLUSIVE batch100 | netvfs | 5,480 commits/s | 548,014 | 0.18 | 0.23 | 0.27 | 0.0 | |
+| PERSIST+FULL+EXCL autocommit ps=64K | netvfs | 213.7 | 215.9 | 5.16 | 6.86 | 7.93 | 4.0 | 比 4K 慢 32% |
+| PERSIST+FULL+EXCL batch100 ps=64K | netvfs | 152.8 commits/s | 15,281 | 6.07 | 10.18 | 11.77 | 4.0 | 比 4K 多 18% 行，但写入量大得多 |
+| DELETE+FULL autocommit | unix | 81.5 | 81.5 | 10.59 | 15.36 | 52.89 | — | 原生 VFS 参考 |
+| DELETE+FULL batch100 | unix | 79.5 commits/s | 7,951 | 11.55 | 18.77 | 27.03 | — | 原生 VFS 参考 |
+| WAL+NORMAL autocommit | unix | 280.7 | 280.7 | 2.34 | 7.50 | 8.10 | — | 原生 VFS 参考 |
+
+### 可重复性检查（`nfs_quick_v42.json`，3 次中位数）
+
+| 场景 | txn/s 中位（范围） | p50 ms 中位 | 行/s 中位 |
+|---|---|---|---|
+| DELETE+FULL autocommit | 90.0（77.0–94.8） | 10.38 | 90.0 |
+| PERSIST+FULL+EXCLUSIVE autocommit | 223.4（191.9–283.9） | 4.39 | 223.4 |
+| DELETE+FULL batch100 | 80.5（74.4–88.9） | 11.83 | 8,049.6 |
+| WAL+NORMAL autocommit | 263.6（202.9–329.7） | 4.13 | 263.6 |
+
+## 4. 多库并发与组提交（`nfs_multi.json`，8 线程 × 8 库 × 80 commits）
+
+| 场景 | group | txn/s | p50 ms | p99 ms | syncs 总计 | fsync | syncfs | batches | syncs/txn |
+|---|---|---|---|---|---|---|---|---|---|
+| PERSIST+FULL | 0 | 116.0 | 60.78 | 160.72 | 1,920 | 1,920 | 0 | 0 | 3.00 |
+| PERSIST+FULL | 1 | 144.3 | 55.39 | 81.75 | 1,920 | 0 | 1,479 | 1,479 | 2.31 |
+| DELETE+FULL | 0 | 150.7 | 52.03 | 82.26 | 1,920 | 1,920 | 0 | 0 | 3.00 |
+| DELETE+FULL | 1 | 135.0 | 58.62 | 92.13 | 1,920 | 0 | 1,518 | 1,518 | 2.37 |
+| WAL+NORMAL | 0 | 1,144.7 | 5.23 | 11.67 | 24 | 24 | 0 | 0 | 0.04 |
+| WAL+NORMAL | 1 | 885.8 | 6.07 | 17.32 | 24 | 0 | 16 | 16 | 0.03 |
+
+模拟多库组提交（`bench.json`，8 线程 × 8 库）：group=0 serialize=1 65.2 txn/s；group=1 serialize=1 150.4 txn/s；syncs/txn 3.00→0.49。真实 NFS 回环上 500 µs 窗口的合并率低得多（2.3 syncfs/txn），且 `syncfs` 自身代价是 `fsync` 的 4.2 倍，因此收益不稳定 → 默认 `group=0`。
+
+这里“组提交”的范围：`netvfs` 的 `group=1` 只在 VFS 层用 `syncfs(2)` 合并 `xSync` 调用；每个提交仍完整执行一次 SQLite 事务、journal 写入/删除和加锁流程。驱动级组提交（例如 liustack/sqlite 把并发 autocommit 语句合并进一个事务）还能消除每事务的 journal 与锁往返，所以实测收益更大。本次 NFS 结果中 PERSIST 有提升（116→144.3 txn/s，p50 60.8→55.4 ms，p99 160.7→81.8 ms），DELETE 与 WAL 退化。
+
+## 5. 崩溃恢复
+
+- 模拟本地单库（`crash.json`）：DELETE+FULL、PERSIST+FULL、PERSIST+FULL+EXCL、PERSIST+FULL group、WAL+NORMAL、WAL+FULL、WAL+NORMAL group：**每种 5/5 轮通过**。
+- 模拟本地多库（`crash_multi.json`）：8 线程 × 8 库，PERSIST FULL 无组提交、PERSIST FULL 组提交、组提交+serialize、WAL NORMAL 组提交：**每种 3/3 轮通过**。
+- 真实 NFSv4.2（`nfs_crash.json`）：DELETE、PERSIST、PERSIST+EXCL、WAL NORMAL、WAL FULL、PERSIST group、WAL group：**每种 4/4 轮通过**。
+- 验收标准：`PRAGMA integrity_check = ok`，行 id 从 1 连续，所有已 ACK 行存在，最多可见 1 条未打印 ACK 的行（ACK 打印竞态）。只覆盖进程崩溃，不含断电。
+
+## 6. 两个独立 NFS 客户端（`race_*.json`）
+
+| 场景 | 结果 | 完整性 |
+|---|---|---|
+| DELETE+FULL，两个客户端各并发写 200 行 | A 200/200；B 198/200（id 1000、1001：`OperationalError: disk I/O error`） | `ok`，398 行 |
+| WAL+NORMAL，两个客户端各并发写 150 行 | A 150/150；B 在 `PRAGMA journal_mode=WAL` 报 `disk I/O error` | `ok`，150 行 |
+| PERSIST+FULL + EXCLUSIVE 持有者（6 s），第二客户端写入 | 第二客户端在 `PRAGMA journal_mode=PERSIST` 被拒：`database is locked` | `ok`，1 行 |
+
+## 7. 挂载参数变体（`nfs_quick_v41.json`、`nfs_quick_noac.json`）
+
+| 场景（中位数） | 4.2 默认（3 次） | 4.1（2 次） | 4.2 + `noac`（2 次） |
+|---|---|---|---|
+| DELETE+FULL autocommit txn/s | 90.0 | 96.2 | 39.9 |
+| PERSIST+FULL+EXCLUSIVE autocommit txn/s | 223.4 | 251.6 | 159.1 |
+| DELETE+FULL batch100 行/s | 8,049.6 | 8,761.0 | 2,397.6 |
+| WAL+NORMAL autocommit txn/s | 263.6 | 220.5 | 132.8 |
+
+`vers=4.1` ≈ `4.2`；`noac` 只有默认吞吐的 0.4–0.7 倍。`nolock` 未测试（视为不安全而拒绝）。
+
+## 8. 本地热库 + 在线快照（`snapshot.json`）
+
+| 指标（2 s 窗口） | 无快照 | 快照循环（250 ms 等待 + 拷贝） |
+|---|---|---|
+| 写入提交数 | 52,741（26,369 txn/s） | 64,770（32,381 txn/s） |
+| 快照数 | 0 | 7 |
+| 快照耗时 mean / max | — | 43.5 / 56.6 ms |
+| 最后快照完整性 | — | `ok` |
+| 快照滞后 | — | 8,049 行 ≈250 ms 写入量；RPO 最坏观测 ≤307 ms（250 ms 等待 + 最大 56.6 ms 拷贝） |
+
+吞吐差异是运行间噪声（磁盘/调度）；重点是写入方保持本地磁盘速度，而快照以 RPO ≈ 间隔 + 拷贝耗时发布（250 ms + 均值 43.5 ms / 最大 56.6 ms；最坏观测 ≤307 ms）。
+
+## 9. 经典 SQLite 行为套件（`test_classic.json`）
+
+`tests/test_classic.py` 覆盖 ACID 提交/回滚、savepoint 与约束原子性、外键、journal 模式（DELETE/TRUNCATE/PERSIST/WAL）与 WAL CHECKPOINT(TRUNCATE)、integrity/quick check、损坏页检测、在线备份/恢复、并发备份一致性、`VACUUM`/`VACUUM INTO`/8K 页、锁竞争与 `busy_timeout`、EXCLUSIVE 保护、多线程组提交正确性，以及 DELETE/PERSIST/WAL/group 模式的 `kill -9` 恢复。预期全部 PASS；原始报告在 `benchmarks/results/test_classic.json`。
+
+## 10. H1–H14 覆盖情况
+
+| ID | 项目 | 状态 | 证据 |
+|---|---|---|---|
+| H1 | NFS 基线与策略 | 模拟 + 真实 NFS | DELETE FULL 39.4（模拟）/ 95.8（NFS）；每事务 3 次 fsync + journal + 锁 |
+| H2 | 强制 WAL 边界 | 模拟 + 真实 NFS | 单客户端可用（NFS WAL+NORMAL 324.9 txn/s，0 fsync）；双客户端 WAL 失败；不适用于 RWX |
+| H3 | synchronous 级别 | 模拟 + 真实 NFS | 已对比 FULL/NORMAL；未测断电 |
+| H4 | 批处理 / 组提交 | 已验证 | 批量行吞吐 +92×（模拟）/ +41×（NFS）；组提交仅模拟获益；NFS 上保持关闭 |
+| H5 | checkpoint / journal 策略 | 模拟 + 真实 NFS | PERSIST 模拟慢、NFS 快（比 DELETE +52%）；checkpoint 扫描不穷尽 |
+| H6 | locking_mode=EXCLUSIVE | 已验证 | 模拟 +48%；NFS PERSIST 145.8→315.1（2.2×），DELETE 95.8→259.6 |
+| H7 | page_size | 模拟 + 真实 NFS | 64K 对小事务无收益，写放大 |
+| H8 | cache/mmap/temp_store | 未做 A/B | 基准中固定 cache_size/temp_store；共享挂载禁用 mmap |
+| H9 | busy_timeout / 事务模式 / 多写者 | 部分 + 双客户端竞争 | 已测单写者与冲突；未压测完整并发应用负载 |
+| H10 | 本地热库 + 快照 | 原型已验证 | 本地 2.6–3.2 万 txn/s，快照 mean 43.5 ms / max 56.6 ms，完整性 ok，RPO 最坏观测 ≤307 ms（250 ms 间隔 + 拷贝）；未部署 Litestream sidecar |
+| H11 | 页帧日志 / 组提交原型 | 组提交已完成 | 已实现并测试 `syncfs` 组提交；页帧日志（LTX/gzip 回放）未实现 |
+| H12 | OpenClaw doctor 路径 | **未验证** | 无 OpenClaw 二进制；需预发测试 |
+| H13 | 多客户端故障模式 | 真实 NFS 双客户端 | DELETE I/O 错误；WAL 第二客户端失败；EXCLUSIVE 拒绝；OpenClaw 拒绝 SSHFS |
+| H14 | NFS 挂载参数 | 部分真实 NFS | 4.1≈4.2，`noac` 慢；`nolock` 未测/拒绝 |
+
+## 11. OpenClaw 风格端到端负载（模拟）
+
+`drivers/ts-sqlite/bench/openclaw-e2e.ts`（真实 NFSv4.2 回环，两次运行，原始文件 `drivers/ts-sqlite/bench/results/openclaw-e2e-nfs*.json`）：共享 state 库 + 4 个 per-agent 库，600 会话 × 20 条消息；计时阶段为启动（打开 5 库 + `quick_check`）、历史读取（最近会话 + 最近 50 条消息 × 100）、120 个 turn（每 turn 4 条 state + 2 条 agent 语句，8 并发异步）、15 次历史删除（每事务 5 个会话及其消息）。本地热库形态额外运行独立快照 sidecar，每 250 ms 把 5 个库快照到 NFS。
+
+| 场景 | 启动 ms | 历史读取 p50 ms | Turns/s（p50 ms） | 删除事务均值 ms |
+|---|---|---|---|---|
+| 原版 NFS：DELETE+FULL 同步 | 5.2–5.6 | 0.09–0.10 | 14.8–15.0（64–66） | 13.7–16.7 |
+| 移植 NFS：PERSIST+FULL 同步 | 19.1–23.8 | 2.3–2.5 | 19.8–22.6（43–48） | 10.9–12.4 |
+| 移植 NFS：PERSIST+FULL + TS 驱动组提交 | 21.8–22.6 | 2.2–2.6 | **173.4–173.8**（45） | 12.5–14.3 |
+| 本地热库 WAL+NORMAL + 快照 sidecar 到 NFS | 5.5–5.8 | 0.07–0.09 | **1,790–2,070**（0.11–0.17） | 0.24–0.25 |
+| 本地 WAL 参考（RWO） | 5.6–5.7 | 0.07 | 1,693–1,811（0.10–0.17） | 0.23–0.29 |
+
+快照 sidecar（5 库全量）：均值 88–98 ms / 最大 97–106 ms 每轮；最新快照 `integrity_check=ok`。250 ms 间隔下多库 Pod 丢失 RPO 上界约 250 ms + 单轮耗时（~350 ms）。PERSIST 写入提升 34–51%、删除提升 15–25%，但 NFS 上启动多 ~14–18 ms、只读 p50 多 ~2.2 ms（journal 元数据检查）；形态 A 可避开。驱动组提交把 turn 吞吐提升到原版的 7.7–11.6×；顺序删除因 2 ms 窗口略慢。这是访问模式模拟，不是 OpenClaw 二进制实测。
+
+## 12. 后续验证项
+
+- **LSM / 日志结构会话存储**：候选后续项（尚未实现或实测）。假设：会话/消息以追加写为主，memtable + WAL + 后台 compaction 可避免每 turn 的 B-tree 页更新与 rollback journal 抖动，可能提高会话写入吞吐。必须验证：NFS 上 compaction 写放大与 fsync 突发、提交 p50/p99 与 SQLite PERSIST/组提交对比、启动/恢复耗时、最近会话/历史 range 扫描（二级索引）、删除/tombstone 的空间回收、快照/备份一致性、NFS 单写者与锁行为。使用同一个 `openclaw-e2e.ts` 的启动、历史读取、turn、删除阶段，对比 SQLite PERSIST/组提交与本地热库快照。
+- **真实 OpenClaw 二进制端到端**：在目标 NFS/PVC 上运行 `openclaw doctor --fix`、`--full-integrity-check`、`--session-sqlite`、Gateway 并发会话及快照恢复（H12）。
+- **把 OpenClaw 写调用点接入 TS 组提交驱动**：修改实际 Kysely/sqlite 封装，验证事务语义后重跑 E2E。
+- **断电 / NFS 服务端重启 / 跨主机网络**（dm-flakey、服务端重启、网络分区），以及 RWO 块设备（Ceph RBD/Longhorn）延迟与 `group=1` 行为。
+- **读路径 journal 开销**：已用 NFS 探针定位。`PERSIST` 提交后保留 `-journal`，SQLite 每个读事务都需打开并读取 journal 头以检查 hot journal；`DELETE` 下该文件不存在，查找是缓存的负结果。同库读取 p50：DELETE 0.010 ms、PERSIST 1.037 ms；同一连接删除 journal 后 1.025 → 0.010 ms；打开 + `quick_check` 平均 0.27 vs 2.7 ms。缓解方案（例如读连接避免热 journal 探测）待评估。
+
+## 限制
+
+- 真实 NFS 端点是通过 Docker 容器的同主机回环；覆盖内核 NFS 服务端/客户端与真实协议路径，但没有物理网络 RTT、服务端重启或网络分区。
+- 未做断电注入（`dm-flakey`、虚拟机断电）；`synchronous=NORMAL` 的断电持久性与组提交在断电下的顺序仍未验证。
+- 未压测 RWO 块设备（Ceph RBD / Longhorn）；未运行 OpenClaw 二进制或真实负载 trace；未压测 Litestream sidecar。
+- 所有绝对吞吐数字都依赖本主机/磁盘，不能直接当作生产存储的容量规划数据。

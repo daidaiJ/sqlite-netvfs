@@ -1,5 +1,7 @@
 # sqlite-netvfs
 
+**English** | [简体中文](README.zh-CN.md)
+
 SQLite loadable VFS extension and validation toolkit for **SQLite on network-backed Kubernetes PVCs** (NFS/CephFS RWX, Ceph RBD/Longhorn RWO, and local-hot + snapshot patterns).
 
 `netvfs.so` wraps the stock `unix` VFS and adds:
@@ -16,6 +18,7 @@ The repository also ships **measured validation results**, crash/integrity tests
 
 ```
 sqlite-netvfs/
+├─ README.zh-CN.md                 # Chinese README
 ├─ netvfs.so                       # prebuilt x86_64 Linux .so (sha256 09d10556…f622c156e)
 ├─ src/netvfs.c                    # extension source (C)
 ├─ Makefile                        # build / test / bench targets
@@ -23,6 +26,7 @@ sqlite-netvfs/
 ├─ tests/
 │  ├─ test_smoke.py                # extension load, counters, latency, group commit
 │  └─ test_classic.py              # classic SQLite ACID/locking/backup/recovery suite
+├─ drivers/ts-sqlite/              # optional TS driver: OpenClaw adapter, group commit, inline netvfs
 ├─ scripts/                        # benchmark + crash + snapshot + real-NFS harness
 ├─ benchmarks/results/             # raw JSON results (simulated + real NFSv4.2)
 ├─ docs/
@@ -30,7 +34,8 @@ sqlite-netvfs/
 │  ├─ migration-runbook.md         # safe switch / migration / rollback checklist
 │  ├─ validation-report.md         # measured results and H1-H14 coverage
 │  ├─ data-guarantees.md           # what is verified, what is not
-│  └─ nfs-lab.md                   # reproduce the NFSv4.2 test endpoint with Docker
+│  ├─ nfs-lab.md                   # reproduce the NFSv4.2 test endpoint with Docker
+│  └─ zh-CN/                       # Chinese translations of the docs
 └─ examples/
    ├─ python_open.py
    ├─ k8s/                         # generic PVC manifests (RWO, RWX NFS, local-hot)
@@ -76,7 +81,7 @@ SELECT netvfs_stats();                   -- JSON cfg + counters
 SELECT netvfs_reset();
 ```
 
-Requirements: Linux x86_64/glibc, SQLite with `ENABLE_LOAD_EXTENSION` (tested with 3.45.1). The library is linked with `-Wl,-z,nodelete`: without it, `dlclose` on the first connection would unregister the process-wide VFS and the next connection crashes.
+Requirements: Linux x86_64/glibc (prebuilt library was linked on Ubuntu 24.04 / glibc 2.39, requires GLIBC ≥2.33; rebuild with `make` for older distros), SQLite with `ENABLE_LOAD_EXTENSION` (tested with 3.45.1). The library is linked with `-Wl,-z,nodelete`: without it, `dlclose` on the first connection would unregister the process-wide VFS and the next connection crashes.
 
 ---
 
@@ -92,9 +97,11 @@ Two environments: (a) VFS latency injection with the fixed profile `sync=5ms, me
 | Real NFS: PERSIST+FULL autocommit | **145.8 txn/s (+52% vs DELETE)**; create+fsync+unlink p50 5.61ms is expensive on NFS | `nfs_single.json`, `nfs_raw.json` |
 | Real NFS: PERSIST+FULL+EXCLUSIVE | **315.1 txn/s (2.2×), p50 2.63ms** | `nfs_single.json` |
 | Real NFS: PERSIST+EXCLUSIVE batch100 | **12,918 rows/s** | `nfs_single.json` |
-| Local hot DB (WAL+NORMAL) + 250ms online snapshot | 26k–32k txn/s local; snapshot mean 43.5ms / max 56.6ms, `integrity_check=ok`, RPO≈250 ms | `snapshot.json` |
+| Local hot DB (WAL+NORMAL) + online snapshot loop (250 ms wait + copy) | 26k–32k txn/s local; snapshot mean 43.5 ms / max 56.6 ms, `integrity_check=ok`, RPO ≤307 ms worst observed (last lag 8,049 rows ≈250 ms of writes) | `snapshot.json` |
 | `group=1` (syncfs) on simulated serialized RPC | 3.00→0.49 syncs/txn; 65.2→150.4 txn/s | `bench.json` |
-| `group=1` on real NFSv4.2 (8 threads × 8 DBs) | PERSIST +24%, DELETE −10%, WAL −23%; `syncfs` p50 1.38ms vs `fsync` 0.33ms → **keep off** | `nfs_multi.json`, `nfs_raw.json` |
+| `group=1` on real NFSv4.2 (8 threads × 8 DBs) | PERSIST +24% (p50 60.8→55.4 ms, p99 160.7→81.8 ms), DELETE −10%, WAL −23%; `syncfs` p50 1.38 ms vs `fsync` 0.33 ms → **keep off** | `nfs_multi.json`, `nfs_raw.json` |
+
+Note on group commit: `group=1` in `netvfs.so` is a VFS-level `xSync` coalescer (one `syncfs(2)` per batch across database files in one process). It does not merge SQLite transactions, journal writes, locks, or statements. Application- or driver-level group commit (for example liustack/sqlite, which folds many goroutines' statements into one transaction) reduces all of those costs, so its gains do not transfer to a loadable VFS extension. On real NFSv4.2, only the PERSIST path improved (fewer syncs outweigh the 4.2× more expensive `syncfs`); DELETE and WAL regressed, so the default stays `group=0`.
 
 Safety findings:
 
@@ -104,6 +111,25 @@ Safety findings:
 - **Crash recovery:** 7 single-DB modes × 5 rounds + 4 multi-DB group modes × 3 rounds + 7 real-NFS modes × 4 rounds `kill -9` all passed (`integrity_check=ok`). Power-loss (cut power) is **not** covered.
 
 Full tables and limitations: [`docs/validation-report.md`](docs/validation-report.md).
+
+---
+
+## TypeScript driver (optional: group commit / inline netvfs)
+
+OpenClaw uses Node's `node:sqlite` `DatabaseSync`. [`drivers/ts-sqlite/`](drivers/ts-sqlite/README.md) provides:
+
+- `openOpenClawDatabaseSync(path, opts)` — `DatabaseSync`-shaped facade with OpenClaw filesystem policy, optional inline `netvfs.so` (`file:...?vfs=netvfs`, counters + extension `group=1`), no env vars.
+- `openOpenClawGroupCommitDatabase(path, opts)` — `write(tx => ...)` batches concurrent callbacks into one transaction / one COMMIT, with per-callback `SAVEPOINT` error isolation.
+
+Measured on real NFSv4.2 loopback (Node 24.14.0, SQLite 3.51.2, 8 async writers, `windowMs=2`, `bench/results/nfs-v42.json`):
+
+| Mode | autocommit | driver group commit | fsync/op | inline netvfs + group commit |
+|---|---|---|---|---|
+| DELETE+FULL | 91.1 ops/s | 567.2 ops/s (6.2×, p50 13.8 ms) | 0.375 | 584.8 ops/s |
+| PERSIST+FULL | 126.9 ops/s | 718.4 ops/s (5.7×, p50 9.3 ms) | 0.50 | 656.1 ops/s |
+| WAL+NORMAL | 271.0 ops/s | 1,448.1 ops/s (5.3×) | 0 | 1,384.5 ops/s |
+
+Details, semantics and limits: [`drivers/ts-sqlite/README.md`](drivers/ts-sqlite/README.md) · [中文](drivers/ts-sqlite/README.zh-CN.md).
 
 ---
 
@@ -131,7 +157,7 @@ Data-loss summary (millisecond view):
 
 | Scenario | Process crash (`kill -9`) | Power loss / storage failure | Bad / dirty pages |
 |---|---|---|---|
-| Local hot WAL+NORMAL + 250 ms snapshots | 0 ms | RPO ≤ 250 ms on pod/node loss (worst observed ≈307 ms incl. snapshot copy); power loss not tested | 0 pages |
+| Local hot WAL+NORMAL + 250 ms snapshot loop | 0 ms | RPO ≤250 ms wait + snapshot copy; worst observed ≈307 ms (copy mean 43.5 / max 56.6 ms; last snapshot lag ≈250 ms of writes); power loss not tested | 0 pages |
 | NFS single writer PERSIST/DELETE + FULL / EXCLUSIVE / group commit | 0 ms | not tested | 0 pages |
 | RWO block WAL+FULL or WAL+NORMAL | 0 ms | not tested; WAL+NORMAL loss window on power loss has no ms bound | 0 pages |
 | NFS WAL+NORMAL (single client only, not for RWX) | 0 ms | not quantifiable: 0 fsync/txn, page-cache writeback window can reach seconds | 0 pages (single client) |
@@ -148,7 +174,7 @@ The example project includes a migration guide, preflight and offline migration 
 - `examples/openclaw-migration/tools/openclaw_preflight.py` — filesystem/policy check + per-DB integrity/journal inspection
 - `examples/openclaw-migration/tools/openclaw_migrate.py` — offline backup-API migration with fsync/atomic rename/manifest/row-count verification
 - `examples/openclaw-migration/k8s/` — RWO block, RWX NFS single-writer, local-hot + snapshot manifests
-- [`examples/openclaw-migration/results/openclaw-pvc-validation.md`](examples/openclaw-migration/results/openclaw-pvc-validation.md)
+- [`examples/openclaw-migration/results/openclaw-pvc-validation.md`](examples/openclaw-migration/results/openclaw-pvc-validation.md) — includes the OpenClaw-style end-to-end workload comparison (startup, history reads, turns, deletes, snapshot sidecar)
 
 ---
 

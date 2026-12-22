@@ -1,4 +1,4 @@
-# Pattern B: RWO block PVC (Ceph RBD / Longhorn / iSCSI / NVMe-oF) - single writer.
+# Pattern C: RWO block PVC (Ceph RBD / Longhorn / iSCSI / NVMe-oF) - single writer.
 # Keep replicas=1 and strategy=Recreate so two pods never mount the same DB.
 apiVersion: v1
 kind: PersistentVolumeClaim

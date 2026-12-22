@@ -1,5 +1,7 @@
 # PVC guide: choosing and configuring SQLite storage
 
+**English** | [简体中文](zh-CN/pvc-guide.md)
+
 This guide turns the measurements in [`validation-report.md`](validation-report.md) into deployment choices for SQLite on Kubernetes network-backed PVCs. Validate on the actual storage class and mount options before rollout.
 
 ## 1. Classify the storage first
@@ -25,10 +27,10 @@ python3 examples/openclaw-migration/tools/openclaw_preflight.py /data
 - SQLite lives on `emptyDir` or a local PV; writes use `WAL + synchronous=NORMAL`.
 - Publish consistent snapshots to the PVC with SQLite's backup API or `VACUUM INTO`, then `fsync(file)` → atomic `rename()` → `fsync(dir)`. Keep N snapshots.
 - Restore on startup (initContainer) from the newest snapshot.
-- Measured: local writes 26k–32k txn/s; 250ms snapshot cycle took 43.5ms mean / 56.6ms max, integrity `ok`, observed RPO ≈ 250 ms of writes (snapshot interval 250 ms; snapshot copy mean 43.5 ms / max 56.6 ms, worst observed window ≈307 ms).
+- Measured: local writes 26k–32k txn/s; snapshot copy took 43.5 ms mean / 56.6 ms max, integrity `ok`; last snapshot lag 8,049 rows ≈250 ms of writes. The loop waits 250 ms after each publish, so RPO is bounded by 250 ms + copy time: **≤307 ms worst observed**.
 - Alternatives: Litestream/LTX sidecar for continuous replication.
 - Manifest example: `examples/k8s/local-hot-snapshot.yaml` (generic) and `examples/openclaw-migration/k8s/openclaw-local-hot-snapshot.yaml`.
-- Trade-offs: RPO = snapshot interval in ms (250 ms; worst observed ≈307 ms including copy time on ungraceful pod loss); `emptyDir` is lost on pod relocation, so restore path must be tested; snapshots cost full DB size × frequency if using full backups.
+- Trade-offs: RPO = snapshot interval + copy time (250 ms + 43.5 ms mean / 56.6 ms max; ≤307 ms worst observed on ungraceful pod loss); `emptyDir` is lost on pod relocation, so restore path must be tested; snapshots cost full DB size × frequency if using full backups.
 
 ### B. RWX / NFS live SQLite (single writer only)
 

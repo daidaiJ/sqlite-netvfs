@@ -26,7 +26,15 @@ data:
     KEEP = int(os.environ.get("SNAPSHOT_KEEP", "10"))
 
     os.makedirs(OUT, exist_ok=True)
-    seq = 0
+    def next_seq():
+        nums = []
+        for p in glob.glob(os.path.join(OUT, "full-*.db")):
+            try:
+                nums.append(int(os.path.basename(p)[5:-3]))
+            except ValueError:
+                pass
+        return max(nums) + 1 if nums else 0
+    seq = next_seq()
     while True:
         try:
             tmp = os.path.join(OUT, f".tmp-{os.getpid()}-{seq}.db")
@@ -77,6 +85,7 @@ spec:
               set -e
               latest=$(ls -t /snapshots/full-*.db 2>/dev/null | head -n1 || true)
               if [ -n "$latest" ]; then
+                rm -f /hot/app.db-wal /hot/app.db-shm /hot/app.db-journal
                 cp "$latest" /hot/app.db
                 echo "restored $latest"
               else

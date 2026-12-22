@@ -1,0 +1,214 @@
+# Migrating OpenClaw's SQLite mode to network-backed Kubernetes PVCs (optimization example)
+
+**English** | [简体中文](README.md)
+
+This example shows how to move **OpenClaw 2.x (SQLite mode: shared state DB + one DB per agent)** from local disk to Kubernetes PVCs, and maps the `sqlite-netvfs` validation results onto optional configuration.
+
+> Baseline (OpenClaw docs/source as of 2026-12-21):
+> - SQLite is the default engine; the control plane lives in a shared state DB and each agent has its own DB; the Gateway is the single writer — CLI/Doctor/cron/plugins must write through the Gateway or run offline with the Gateway stopped.
+> - Filesystem detection: local disk → `wal`; NFS/SMB/CIFS/9p/virtiofs and similar network/shared filesystems → fall back to `rollback` (`journal_mode=DELETE`); SSHFS is refused; Btrfs tries `chattr +C` before opening.
+> - Operations: `openclaw doctor --fix` (offline migration, backs up first), `openclaw doctor --full-integrity-check`, `openclaw doctor --session-sqlite`; `busy_timeout` can be controlled with `OPENCLAW_SQLITE_BUSY_TIMEOUT_MS`.
+> - `OPENCLAW_SQLITE_JOURNAL_MODE` is only a proposal in issue #177287 (not implemented on main as of that date).
+>
+> SQLite/NFS numbers below come from a real NFSv4.2 loopback endpoint and delay-injection benchmarks (same-host Docker, not an OpenClaw process run). OpenClaw binary-level H12 (`doctor` end-to-end on NFS) still needs validation in your version/environment. See `../../docs/validation-report.md`.
+
+---
+
+## 1. Summary
+
+| Storage | Recommended approach | Key settings |
+|---|---|---|
+| RWX (NFS/CephFS, etc.) | **Preferred:** local hot DB (`emptyDir`/local PV) + periodic online snapshots to PVC (or a Litestream/LTX sidecar) | hot DB `WAL + synchronous=NORMAL`; snapshot via SQLite backup API → `fsync` → atomic rename → directory `fsync` |
+| RWX when SQLite must run directly on the share | Single Gateway, single Pod, `Recreate`; change network-FS policy from `DELETE` to `PERSIST`; batch transactions | `journal_mode=PERSIST` + `synchronous=FULL` + `busy_timeout=30000`; `locking_mode=EXCLUSIVE` only for a single connection per DB; no WAL/`noac`/`nolock` |
+| RWO block device (Ceph RBD/Longhorn/iSCSI) | Single Pod, single writer; normal WAL | `WAL + synchronous=NORMAL` (or `FULL`); `Recreate`; never mount on two nodes |
+
+Real NFSv4.2 measurements (same-host loopback, SQLite 3.45.1; see validation report):
+
+| Metric (single connection, autocommit) | DELETE+FULL (OpenClaw's current NFS default) | PERSIST+FULL | PERSIST+FULL+EXCLUSIVE | Note |
+|---|---|---|---|---|
+| txn/s | 95.8 (median of 3: 90.0) | 145.8 | **315.1** | metadata `create+fsync+unlink` p50 5.61 ms is why DELETE is slow |
+| p50 ms | 10.18 | 6.77 | **2.63** | |
+| batch100 row throughput | 8,494 rows/s | — | **12,918 rows/s** | ~41× single-row autocommit |
+| Local hot DB + snapshot loop (250 ms wait + copy) | — | — | local writes 26k–32k txn/s; snapshot mean 43.5 ms / max 56.6 ms; RPO worst observed ≈307 ms | recommended shape |
+
+Unsafe or no-gain items (measured):
+
+- Two independent NFS clients writing the same `DELETE` DB: `disk I/O error` (B wrote 198/200); for a WAL DB the second client fails at `journal_mode=WAL`. **Single writer is mandatory.**
+- `noac` mount: throughput drops to 0.4–0.7× of default; `4.1` and `4.2` are roughly equal.
+- `netvfs group=1` (`syncfs` coalescing): mixed results on NFS (PERSIST +24%, DELETE −10%, WAL −23%); keep `group=0`.
+- `page_size=64K`: slower for small transactions and amplifies written bytes; keep 4K.
+- WAL works and is fast with one NFS client (`WAL+NORMAL` 324.9 txn/s, 0 fsync/txn), but relies on the NFS client page cache, fails with multiple clients, and is only for local hot DBs or RWO block devices.
+
+---
+
+## 2. Three deployment shapes (K8s examples)
+
+### A. Local hot DB + online snapshots to PVC (preferred for RWX)
+
+- Manifest: `k8s/openclaw-local-hot-snapshot.yaml`
+- Hot DB lives in `emptyDir` (or a local PV); OpenClaw detects a local filesystem → `WAL + NORMAL`.
+- After each publish, the sidecar waits 250 ms, then uses the SQLite backup API to produce a single-file snapshot, `fsync`s it, atomically renames it onto the PVC, and `fsync`s the directory; retains the newest N. On restart it continues after the highest existing sequence instead of overwriting old snapshots.
+- At startup the initContainer removes stale `-wal/-shm/-journal` files, then restores the newest snapshot into `emptyDir`. RPO = 250 ms wait + snapshot copy (mean 43.5 ms / max 56.6 ms), **worst observed ≈307 ms**; the last snapshot lagged 8,049 rows ≈250 ms of writes.
+- Multiple agent DBs: extend the sidecar loop to enumerate every `*.db`, taking an independent snapshot/manifest per DB, or switch to a Litestream/LTX sidecar.
+- Note: `emptyDir` is tied to Pod placement; cross-node recovery needs `Recreate` or scheduling onto the node with the local PV. Even when the snapshot directory is on NFS, publishing is just sequential writes of a large file + rename, avoiding SQLite's network transaction path.
+
+### B. Single-writer RWX NFS running live SQLite
+
+- Manifest: `k8s/openclaw-rwx-nfs-single-writer.yaml`
+- Required: `replicas: 1`, `strategy: Recreate`, only one Gateway writer per database at any time; no rolling updates.
+- Make OpenClaw use `PERSIST` (choose one, see §3):
+  1. If your version implements `OPENCLAW_SQLITE_JOURNAL_MODE` (issue #177287 design; verify in your build), set `persist`;
+  2. Or patch the NFS policy table in `src/infra/sqlite-wal-filesystem.ts` / `sqlite-wal.ts` to allow `persist` for single-writer PVCs (§3.2).
+- If you cannot change OpenClaw's journal policy yet, it keeps running in `DELETE` mode: use the same manifest without the journal override; gains then come only from app-side batching/single-writer, performance stays at the DELETE baseline. Prefer shape A.
+- `EXCLUSIVE` only works when each database is reduced to one connection/write thread; OpenClaw's default uses multiple connections/worker threads, so do not enable it without proving connection consolidation.
+
+### C. RWO block-device PVC
+
+- Manifest: `k8s/openclaw-rwo-block.yaml`
+- Single Pod, single writer; OpenClaw sees a local filesystem and uses `WAL`.
+- Keep `Recreate`; before node failover confirm the old Pod is fully terminated (K8s volume attachment/lease plus application fencing); never let two Pods mount the same RWO volume.
+
+---
+
+## 3. Wiring the optimizations
+
+### 3.1 Environment variables (`env.example`)
+
+```env
+OPENCLAW_SQLITE_BUSY_TIMEOUT_MS=30000
+# Proposal/patch switch (verify your version supports it; main as of 2026-12-21 does not):
+OPENCLAW_SQLITE_JOURNAL_MODE=persist
+# Note: netvfs.so reads NO environment variables. Configure it with SQL:
+#   SELECT netvfs_config('sync_us', 0);
+#   SELECT netvfs_config('group', 0);
+#   SELECT netvfs_config('window_us', 500);
+```
+
+### 3.2 Policy patch sketch (OpenClaw source guidance)
+
+OpenClaw maps NFS/SMB to `rollback` in `src/infra/sqlite-wal-filesystem.ts`, and `src/infra/sqlite-wal.ts` executes `PRAGMA journal_mode=DELETE` and validates it. To get PERSIST's +52% on real NFS:
+
+```diff
+- // network / shared filesystems -> rollback
+- if (isNetworkFs) return "rollback";
++ // network / shared filesystems -> persist for single-writer PVCs
++ // (still never WAL on shared mounts)
++ if (isNetworkFs) return "persist";
+```
+
+Also change the open path that forces `PRAGMA journal_mode = DELETE` to follow the resolved policy (run `PRAGMA journal_mode = PERSIST` and validate the returned value). This repo does not include OpenClaw source; check function names and call sites in your version and validate in staging with `openclaw doctor --full-integrity-check` and `tools/openclaw_preflight.py`. Do not enable `locking_mode=EXCLUSIVE` with multiple connections unless every DB is proven single-connection first.
+
+### 3.3 Where netvfs fits
+
+`netvfs.so` is a process-wide SQLite VFS extension; the process must call `sqlite3_load_extension` before opening the DB and register the VFS. If your OpenClaw version's SQLite binding cannot load extensions or select a custom VFS:
+
+- validate storage and settings in staging with standalone scripts (`../../scripts/nfs_bench.py` and others);
+- use shape A (hot DB + snapshots) in production or the PRAGMA policies of shapes B/C;
+- for custom integration, load `netvfs.so` (built with `-Wl,-z,nodelete`), open connections with `vfs=netvfs`, set all latency knobs to 0 and `group=0` (no stable NFS gain), and monitor per-transaction sync count/write bytes with `netvfs_stats()`.
+
+### 3.4 Dedicated TypeScript driver (optional: group commit / inline netvfs)
+
+OpenClaw uses Node's built-in `node:sqlite` (`DatabaseSync` synchronous API). This repo's `drivers/ts-sqlite/` offers two modes that share the same PRAGMA/storage policy:
+
+1. **Synchronous drop-in facade:** `openOpenClawDatabaseSync(path, opts)` returns an object with the `DatabaseSync` surface (`prepare/exec/function/aggregate/location/isOpen/...`) and applies OpenClaw's policy automatically (`local → WAL+NORMAL`, `network → DELETE/PERSIST + FULL`). With the `netvfs` option it opens `file:...?vfs=netvfs`, loads `netvfs.so` inline, and exposes counters plus the extension's optional `group=1`.
+2. **Driver-level group commit:** `openOpenClawGroupCommitDatabase(path, opts)` exposes `write(tx => ...)` / `transaction(tx => ...)` / `read(tx => ...)`. Concurrent operations in one process are folded into **one SQLite transaction and one COMMIT** within a `windowMs` window (default 2 ms). Each callback has its own `SAVEPOINT`, so a failing callback rolls back only itself while the rest still commit together. Callbacks must be synchronous.
+
+Measured against the real NFSv4.2 loopback endpoint (Node 24.14.0, SQLite 3.51.2, 8 concurrent async writers, 8 ops per batch, `windowMs=2`; `bench/results/nfs-v42.json`):
+
+| Mode | Plain autocommit | Driver group commit | fsync per op (group commit) | Note |
+|---|---|---|---|---|
+| DELETE+FULL | 91.1 ops/s | **567.2 ops/s (6.2×)** | 0.375 | 100 batches / 800 ops; p50 13.8 ms |
+| PERSIST+FULL | 126.9 ops/s | **718.4 ops/s (5.7×)** | 0.50 | p50 9.3 ms; p99 13.9 ms |
+| WAL+NORMAL | 271.0 ops/s | **1,448.1 ops/s (5.3×)** | 0 | page cache only; not for RWX |
+| Inline `netvfs.so` + driver group commit (`group=0`) | — | 584.8 / 656.1 / 1,384.5 ops/s | extension counters confirm 300/400 fsync for 100 batches | same throughput as without the extension; p99 includes NFS jitter |
+
+The gain comes from sharing one COMMIT across multiple concurrent writers, not from speeding up one synchronous call. A serial single-writer `DatabaseSync` path should still use the PRAGMA policy of shapes A/B/C. For the difference between driver-level group commit and `netvfs group=1`, failure semantics, and tests, see `drivers/ts-sqlite/README.md`.
+
+### 3.5 End-to-end workload comparison (OpenClaw SQLite-mode emulation)
+
+`drivers/ts-sqlite/bench/openclaw-e2e.ts` builds a representative OpenClaw SQLite-mode workload: shared `state.db` (sessions/messages/meta) + 4 per-agent DBs, seeded with 600 sessions × 20 messages. Timed phases: startup (open 5 DBs + `quick_check`), history reads (recent-session list + last 50 messages of one session, 100 times), 120 turns (4 state statements + 2 agent statements each, 8 concurrent async), and 15 history-delete operations (5 sessions + their messages per transaction). Ranges from two runs on the real NFSv4.2 loopback (`drivers/ts-sqlite/bench/results/openclaw-e2e-nfs.json`, `-run2.json`):
+
+| Scenario | Startup ms | History read p50 ms | Turns/s (p50 ms) | Delete 5-session txn mean ms |
+|---|---|---|---|---|
+| Stock NFS: DELETE+FULL, sync `DatabaseSync` | 5.2–5.6 | 0.09–0.10 | 14.8–15.0 (64–66) | 13.7–16.7 |
+| Ported NFS: PERSIST+FULL, sync | 19.1–23.8 | 2.3–2.5 | 19.8–22.6 (43–48) | 10.9–12.4 |
+| Ported NFS: PERSIST+FULL + TS driver group commit | 21.8–22.6 | 2.2–2.6 | **173.4–173.8** (45) | 12.5–14.3 |
+| Ported local hot WAL+NORMAL + snapshot sidecar to NFS | 5.5–5.8 | 0.07–0.09 | **1,790–2,070** (0.11–0.17) | 0.24–0.25 |
+| Local WAL reference (RWO shape) | 5.6–5.7 | 0.07 | 1,693–1,811 (0.10–0.17) | 0.23–0.29 |
+
+Takeaways: PERSIST improves writes by 34–51% and deletes by 15–25%, but read-only queries and startup pay extra NFS metadata checks (~2.2 ms per read p50, ~19 ms startup for 5 DBs); shape A wins for read-heavy workloads. Driver group commit raises turn throughput to 7.7–11.6× stock, while sequential deletes are slightly slower because of the 2 ms coalescing window. The snapshot sidecar's full 5-DB cycle measured 88–98 ms mean / 97–106 ms max, giving a multi-DB pod-loss RPO of roughly 250 ms + one cycle (~350 ms). This is workload emulation, not the OpenClaw binary; the full `openclaw doctor` path remains H12.
+
+---
+
+## 4. Migration steps (new OpenClaw version → PVC)
+
+### Phase 0: preflight
+
+1. Confirm single-writer: only one Gateway writes the target data directory; CLI/Doctor/cron/plugins do not write concurrently.
+2. Upgrade to the target OpenClaw version on the original disk first (schema migration and baseline):
+   ```bash
+   # Stop the Gateway and all writers (scale down / stop the process)
+   openclaw doctor --fix                    # offline migration; backs up first
+   openclaw doctor --full-integrity-check   # confirm post-migration integrity
+   ```
+3. Inspect the target directory's databases and filesystem:
+   ```bash
+   # Point at the actual OpenClaw state/data directory (paths vary by install/version)
+   python3 tools/openclaw_preflight.py /path/to/openclaw-data
+   # Use --full for full integrity checks; prints journal_mode/page_size/sidecar sizes/advice per DB
+   ```
+4. Choose shape A/B/C; record rollback backup path and checksums; ensure PVC capacity ≥ 2× DB size + snapshot retention.
+
+### Phase 1: offline snapshot migration to the target PVC
+
+1. Stop all writers (scale to 0 / stop the Gateway; confirm no active `*.db-wal`/`*.db-journal` connections).
+2. Run where both source and target are accessible (example mounts the target PVC at `/mnt/new-pvc`):
+   ```bash
+   python3 tools/openclaw_migrate.py \
+     --src /old/openclaw-data \
+     --dst /mnt/new-pvc/openclaw-data \
+     --full-integrity
+   ```
+   - For each `*.db`: WAL checkpoint(TRUNCATE) → integrity check → SQLite backup API to a temp file on the target → clean single-file `journal_mode=DELETE` (no leftover `-wal/-shm`) → `fsync` + atomic rename + directory `fsync` → re-check and compare per-table row counts;
+   - Writes `openclaw-migration-manifest.json` (sha256, page count, rows, per-table rows, target filesystem advice).
+   - Important: never `cp` a DB with an unchecked WAL, and never copy `-wal/-shm` sidecars.
+3. Preflight the target again:
+   ```bash
+   python3 tools/openclaw_preflight.py /mnt/new-pvc/openclaw-data --full
+   ```
+
+### Phase 2: deploy and switch
+
+1. Deploy the chosen manifest (single replica first):
+   - Shape A: `k8s/openclaw-local-hot-snapshot.yaml` (fresh if no snapshot yet, or seed `/snapshots/full-00000000.db` from the migration first);
+   - Shape B: `k8s/openclaw-rwx-nfs-single-writer.yaml` (ensure PERSIST takes effect; check startup logs show no WAL-on-network error);
+   - Shape C: `k8s/openclaw-rwo-block.yaml`.
+2. Keep default mount options: NFSv4.1/4.2, `hard,timeo=600,retrans=2`; no `noac`, no `nolock`.
+3. Post-start checks:
+   - `PRAGMA journal_mode` matches expectations (shape B on NFS: `persist`; shapes A/C: `wal`);
+   - run `python3 tools/openclaw_preflight.py <mounted-data>` or `openclaw doctor --full-integrity-check` (off-peak);
+   - perform a small write + read + clean restart + read; for shape A confirm snapshots appear on schedule and `integrity_check=ok`;
+   - watch metrics: commit p50/p95/p99, syncs/txn, `-wal`/`-journal` peaks, NFS RPC latency and bytes.
+
+### Phase 3: rollback
+
+1. Stop the new deployment (prevent double writers).
+2. Restore from the pre-Phase-1 backup/original PVC (SQLite snapshots are single files: replace the file and delete stale `-wal/-shm` in the directory; use atomic rename + fsync).
+3. Start the old deployment, run `openclaw doctor --full-integrity-check` and a business smoke test.
+4. State the RPO explicitly: writes that reached the new DB during the switch window but are not in the pre-migration backup will be lost; for zero loss keep the service read-only/stopped during the cutover window until acceptance passes.
+
+---
+
+## 5. Data guarantees and acceptance checklist
+
+| Check | Tool/command | Pass criterion |
+|---|---|---|
+| Before/after consistency | `tools/openclaw_migrate.py` (per-table row comparison + integrity/quick check + sha256 manifest) | no FAIL, manifest `ok: true` |
+| Target filesystem policy | `tools/openclaw_preflight.py` | no SSHFS; network share uses single-writer plan; all `check_ok` |
+| Classic SQLite behavior | `make test-classic` (ACID/constraints/backup/locking/VACUUM/corruption/crash recovery) | all PASS (see `benchmarks/results/test_classic.json`) |
+| Crash recovery | `scripts/crash.py`, `scripts/crash_multi.py` (local); `scripts/nfs_crash.py` (real NFS) | `integrity_check=ok`, all acknowledged rows present, no gaps |
+| Data integrity | `openclaw doctor --full-integrity-check`, `PRAGMA integrity_check` | `ok` |
+| Snapshot restore drill (shape A) | restore newest `full-*.db` to a temp dir and run preflight | opens, `integrity_check=ok`, plausible row counts |
+| Rollback drill | restore the pre-migration backup in staging | `integrity_check=ok`, business smoke passes |
+
+**Scope:** validation covers process-level `kill -9` recovery, lock/crash tests on the real NFSv4.2 loopback, and backup/snapshot consistency. **Power loss, NFS server restart/network partitions, and the full OpenClaw binary path (H12) are not covered**; validate in your target environment before production. See `../../docs/data-guarantees.md` and `../../docs/validation-report.md`.

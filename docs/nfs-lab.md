@@ -1,5 +1,7 @@
 # Reproducing the NFSv4.2 lab (single host, Docker)
 
+**English** | [简体中文](zh-CN/nfs-lab.md)
+
 Our real-NFS measurements used an NFSv4.2 server and clients built from privileged containers on one Ubuntu host (no root on the host, no external NFS server). The containers share the host kernel; `nfs`/`nfsd` modules are loaded from the host `/lib/modules`, and each client container has its own network namespace, so two clients behave as two independent NFS clients.
 
 ## 1. Build the image

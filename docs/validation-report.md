@@ -1,5 +1,7 @@
 # Validation report
 
+**English** | [简体中文](zh-CN/validation-report.md)
+
 All numbers come from the scripts in `scripts/` and raw JSON in `benchmarks/results/`. Two environments:
 
 1. **Latency-injection profile** (single host, `netvfs` injects per-op latency): `sync_us=5000`, `meta_us=1000`, `write_us=10`, `lock_us=200`, `window_us=500`.
@@ -83,7 +85,9 @@ Zero-delay wrapper overhead on local disk: DELETE+FULL 248→269 txn/s (noise), 
 | WAL+NORMAL | 0 | 1,144.7 | 5.23 | 11.67 | 24 | 24 | 0 | 0 | 0.04 |
 | WAL+NORMAL | 1 | 885.8 | 6.07 | 17.32 | 24 | 0 | 16 | 16 | 0.03 |
 
-Simulated multi-DB group commit (`bench.json`, 8 threads × 8 DBs): group=0 serialize=1 65.2 txn/s; group=1 serialize=1 150.4 txn/s; syncs/txn 3.00→0.49. On real NFS loopback the 500µs window coalesces far less (2.3 syncfs/txn) and `syncfs` itself costs 4.2× `fsync`, so gains are inconsistent → default `group=0`.
+Simulated multi-DB group commit (`bench.json`, 8 threads × 8 DBs): group=0 serialize=1 65.2 txn/s; group=1 serialize=1 150.4 txn/s; syncs/txn 3.00→0.49. On real NFS loopback the 500 µs window coalesces far less (2.3 syncfs/txn) and `syncfs` itself costs 4.2× `fsync`, so gains are inconsistent → default `group=0`.
+
+Scope of group commit here: `netvfs` `group=1` only coalesces `xSync` calls at the VFS layer via `syncfs(2)`; it still runs one SQLite transaction, journal write/delete, and lock sequence per commit. A driver-level group commit (e.g. liustack/sqlite merging concurrent autocommit statements into one transaction) also removes per-transaction journal and lock round trips, which is why its measured gains are larger. In this NFS run PERSIST improved (116→144.3 txn/s, p50 60.8→55.4 ms, p99 160.7→81.8 ms), while DELETE and WAL regressed.
 
 ## 5. Crash recovery
 
@@ -113,15 +117,15 @@ Simulated multi-DB group commit (`bench.json`, 8 threads × 8 DBs): group=0 seri
 
 ## 8. Local hot DB + online snapshot (`snapshot.json`)
 
-| Metric (2s window) | No snapshots | Snapshot every ~250ms |
+| Metric (2s window) | No snapshots | Snapshot loop (250 ms wait + copy) |
 |---|---|---|
 | Writer commits | 52,741 (26,369 txn/s) | 64,770 (32,381 txn/s) |
 | Snapshots | 0 | 7 |
 | Snapshot time mean / max | — | 43.5 / 56.6 ms |
 | Last snapshot integrity | — | `ok` |
-| Snapshot lag | — | 8,049 rows ≈ 250 ms of writes (worst observed window ≈307 ms including snapshot copy) |
+| Snapshot lag | — | 8,049 rows ≈ 250 ms of writes; RPO ≤307 ms worst observed (250 ms wait + 56.6 ms max copy) |
 
-The throughput difference is run-to-run noise (disk/scheduling); the point is writer stays at local-disk speed while snapshots are published with RPO ≈ interval (250 ms; worst observed ≈307 ms).
+The throughput difference is run-to-run noise (disk/scheduling); the point is writer stays at local-disk speed while snapshots are published with RPO ≈ interval + copy time (250 ms + 43.5 ms mean / 56.6 ms max; ≤307 ms worst observed).
 
 ## 9. Classic SQLite behavior suite (`test_classic.json`)
 
@@ -140,11 +144,33 @@ The throughput difference is run-to-run noise (disk/scheduling); the point is wr
 | H7 | page_size | simulated + real NFS | 64K no win for small txns, write amplification |
 | H8 | cache/mmap/temp_store | not A/B'd | fixed cache_size/temp_store in benchmarks; mmap disabled for shared mounts |
 | H9 | busy_timeout / tx modes / multi-writer | partial + two-client race | single-writer and conflicts tested; full concurrent app workload not benchmarked |
-| H10 | local hot + snapshot | prototype verified | 26k–32k txn/s local, snapshot 43.5ms mean, integrity ok, RPO≤250 ms (worst observed ≈307 ms); Litestream sidecar not deployed |
+| H10 | local hot + snapshot | prototype verified | 26k–32k txn/s local, snapshot 43.5 ms mean / 56.6 ms max, integrity ok, RPO ≤307 ms worst observed (250 ms interval + copy); Litestream sidecar not deployed |
 | H11 | page-frame log / group commit prototype | group commit done | `syncfs` group commit implemented and tested; page-frame log (LTX/gzip replay) not implemented |
 | H12 | OpenClaw doctor paths | **not verified** | no OpenClaw binary; needs staging test |
 | H13 | multi-client failure modes | real NFS two-client | DELETE I/O errors; WAL second client fails; EXCLUSIVE blocks; SSHFS refusal from OpenClaw |
 | H14 | NFS mount options | partial real NFS | 4.1≈4.2, `noac` slow; `nolock` untested/rejected |
+
+## 11. OpenClaw-style end-to-end workload (emulation)
+
+`drivers/ts-sqlite/bench/openclaw-e2e.ts` (real NFSv4.2 loopback, two runs, source `drivers/ts-sqlite/bench/results/openclaw-e2e-nfs*.json`): shared state DB + 4 per-agent DBs, 600 sessions × 20 messages; timed startup (open 5 DBs + `quick_check`), history read (recent sessions + last 50 messages × 100), 120 turns (4 state + 2 agent statements each, 8 concurrent async), and 15 history deletes (5 sessions + messages per transaction). The local-hot shape adds a separate snapshot sidecar that snapshots all 5 DBs to NFS every 250 ms.
+
+| Scenario | Startup ms | History read p50 ms | Turns/s (p50 ms) | Delete txn mean ms |
+|---|---|---|---|---|
+| Stock NFS: DELETE+FULL sync | 5.2–5.6 | 0.09–0.10 | 14.8–15.0 (64–66) | 13.7–16.7 |
+| Ported NFS: PERSIST+FULL sync | 19.1–23.8 | 2.3–2.5 | 19.8–22.6 (43–48) | 10.9–12.4 |
+| Ported NFS: PERSIST+FULL + TS driver group commit | 21.8–22.6 | 2.2–2.6 | **173.4–173.8** (45) | 12.5–14.3 |
+| Local hot WAL+NORMAL + snapshot sidecar to NFS | 5.5–5.8 | 0.07–0.09 | **1,790–2,070** (0.11–0.17) | 0.24–0.25 |
+| Local WAL reference (RWO) | 5.6–5.7 | 0.07 | 1,693–1,811 (0.10–0.17) | 0.23–0.29 |
+
+Snapshot sidecar (all 5 DBs): 88–98 ms mean / 97–106 ms max per cycle; latest snapshot `integrity_check=ok`. With a 250 ms interval the multi-DB pod-loss RPO bound is roughly 250 ms + one cycle (~350 ms). PERSIST improves writes by 34–51% and deletes by 15–25% but adds ~14–18 ms startup and ~2.2 ms read p50 on NFS (journal metadata checks); shape A avoids that. Driver group commit gives 7.7–11.6× turn throughput vs stock; sequential deletes are slightly slower due to the 2 ms window. This is workload emulation of the access pattern, not the OpenClaw binary.
+
+## 12. Future validation items
+
+- **LSM / log-structured session storage**: candidate follow-up (not implemented or measured). Hypothesis: append-heavy session/message writes avoid per-turn B-tree page updates and rollback journal churn via memtable + WAL + background compaction; this may raise raw session-write throughput. Must validate: compaction write amplification and fsync bursts on NFS, p50/p99 commit vs SQLite PERSIST/group commit, startup/recovery time, recent-session/history range scans (secondary index), delete/tombstone space reclamation, snapshot/backup consistency, and NFS single-writer/locking behavior. Benchmark with the same `openclaw-e2e.ts` phases (startup, history read, turns, deletes) against SQLite PERSIST/group commit and local-hot snapshot.
+- **Real OpenClaw binary end-to-end**: run `openclaw doctor --fix`, `--full-integrity-check`, `--session-sqlite`, Gateway concurrent sessions, and snapshot restore on the target NFS/PVC (H12).
+- **Route OpenClaw write call sites through the TS group-commit driver**: patch the actual Kysely/sqlite wrapper, verify transaction semantics, and re-run the E2E harness.
+- **Power-loss / NFS server restart / cross-host network** (dm-flakey, server reboot, network partition), RWO block devices (Ceph RBD/Longhorn) latency and `group=1` behavior.
+- **Read-side journal overhead**: root cause confirmed with an NFS probe. Under `PERSIST` the `-journal` file stays after commit, so SQLite must open and read its header at each read transaction to check for a hot journal; under `DELETE` the file is absent and the lookup is a cached negative. Same DB, read p50: DELETE 0.010 ms, PERSIST 1.037 ms; after unlinking the journal on the same connection it dropped 1.025 → 0.010 ms; open + `quick_check` averaged 0.27 vs 2.7 ms per database. Mitigations (for example avoiding the hot-journal probe on read connections) remain to be evaluated.
 
 ## Limits
 

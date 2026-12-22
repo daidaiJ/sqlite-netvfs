@@ -1,0 +1,241 @@
+{
+  "tool": "drivers/ts-sqlite/bench/bench.ts",
+  "node": "v24.14.0",
+  "platform": "linux-x64",
+  "sqlite": "3.51.2",
+  "params": {
+    "rounds": 200,
+    "writers": 8,
+    "totalOps": 1600,
+    "windowMs": 2,
+    "maxBatch": 64,
+    "stream": "netvfs"
+  },
+  "scenarios": {
+    "delete_full": {
+      "native_autocommit": {
+        "wallMs": 10213.865,
+        "opsPerSec": 156.6,
+        "ops": 1600,
+        "commits": 1600
+      },
+      "native_batch_writers": {
+        "wallMs": 1351.879,
+        "opsPerSec": 1183.5,
+        "ops": 1600,
+        "commits": 200
+      },
+      "driver_group_commit": {
+        "wallMs": 1661.312,
+        "opsPerSec": 963.1,
+        "ops": 1600,
+        "batches": 200,
+        "commits": 200,
+        "failedOps": 0,
+        "avgBatchSize": 8,
+        "maxBatchObserved": 8,
+        "batchLatencyMsMean": 6.147,
+        "batchLatencyMsMax": 12.262,
+        "opLatencyMsP50": 8.221,
+        "opLatencyMsP95": 11.43,
+        "opLatencyMsP99": 13.403
+      },
+      "verify": {
+        "rows": 1600,
+        "integrity": "ok"
+      },
+      "driver_group_commit_netvfs": {
+        "wallMs": 1662.575,
+        "opsPerSec": 962.4,
+        "ops": 1600,
+        "batches": 200,
+        "commits": 200,
+        "failedOps": 0,
+        "avgBatchSize": 8,
+        "maxBatchObserved": 8,
+        "batchLatencyMsMean": 6.164,
+        "batchLatencyMsMax": 13.441,
+        "opLatencyMsP50": 8.284,
+        "opLatencyMsP95": 11.838,
+        "opLatencyMsP99": 14.22,
+        "netvfs": {
+          "cfg": {
+            "sync_us": 0,
+            "meta_us": 0,
+            "write_us": 0,
+            "lock_us": 0,
+            "window_us": 500,
+            "group": 0,
+            "serialize": 0
+          },
+          "cnt": {
+            "opens": 200,
+            "deletes": 200,
+            "accesses": 400,
+            "reads": 400,
+            "writes": 2817,
+            "write_bytes": 5069880,
+            "truncates": 0,
+            "locks": 600,
+            "unlocks": 400,
+            "syncs": 600,
+            "sync_fsync": 600,
+            "sync_syncfs": 0,
+            "group_batches": 0
+          },
+          "fsyncPerOp": 0.375
+        }
+      }
+    },
+    "persist_full": {
+      "native_autocommit": {
+        "wallMs": 13609.283,
+        "opsPerSec": 117.6,
+        "ops": 1600,
+        "commits": 1600
+      },
+      "native_batch_writers": {
+        "wallMs": 1898.172,
+        "opsPerSec": 842.9,
+        "ops": 1600,
+        "commits": 200
+      },
+      "driver_group_commit": {
+        "wallMs": 2162.747,
+        "opsPerSec": 739.8,
+        "ops": 1600,
+        "batches": 200,
+        "commits": 200,
+        "failedOps": 0,
+        "avgBatchSize": 8,
+        "maxBatchObserved": 8,
+        "batchLatencyMsMean": 8.662,
+        "batchLatencyMsMax": 20.955,
+        "opLatencyMsP50": 10.436,
+        "opLatencyMsP95": 14.718,
+        "opLatencyMsP99": 20.218
+      },
+      "verify": {
+        "rows": 1600,
+        "integrity": "ok"
+      },
+      "driver_group_commit_netvfs": {
+        "wallMs": 2232.399,
+        "opsPerSec": 716.7,
+        "ops": 1600,
+        "batches": 200,
+        "commits": 200,
+        "failedOps": 0,
+        "avgBatchSize": 8,
+        "maxBatchObserved": 8,
+        "batchLatencyMsMean": 9.017,
+        "batchLatencyMsMax": 19.951,
+        "opLatencyMsP50": 10.995,
+        "opLatencyMsP95": 15.159,
+        "opLatencyMsP99": 17.644,
+        "netvfs": {
+          "cfg": {
+            "sync_us": 0,
+            "meta_us": 0,
+            "write_us": 0,
+            "lock_us": 0,
+            "window_us": 500,
+            "group": 0,
+            "serialize": 0
+          },
+          "cnt": {
+            "opens": 400,
+            "deletes": 0,
+            "accesses": 400,
+            "reads": 600,
+            "writes": 3017,
+            "write_bytes": 5075480,
+            "truncates": 0,
+            "locks": 600,
+            "unlocks": 400,
+            "syncs": 800,
+            "sync_fsync": 800,
+            "sync_syncfs": 0,
+            "group_batches": 0
+          },
+          "fsyncPerOp": 0.5
+        }
+      }
+    },
+    "wal_normal": {
+      "native_autocommit": {
+        "wallMs": 95.817,
+        "opsPerSec": 16698.5,
+        "ops": 1600,
+        "commits": 1600
+      },
+      "native_batch_writers": {
+        "wallMs": 4.26,
+        "opsPerSec": 375606.2,
+        "ops": 1600,
+        "commits": 200
+      },
+      "driver_group_commit": {
+        "wallMs": 436.711,
+        "opsPerSec": 3663.8,
+        "ops": 1600,
+        "batches": 200,
+        "commits": 200,
+        "failedOps": 0,
+        "avgBatchSize": 8,
+        "maxBatchObserved": 8,
+        "batchLatencyMsMean": 0.081,
+        "batchLatencyMsMax": 0.607,
+        "opLatencyMsP50": 2.178,
+        "opLatencyMsP95": 2.272,
+        "opLatencyMsP99": 2.547
+      },
+      "verify": {
+        "rows": 1600,
+        "integrity": "ok"
+      },
+      "driver_group_commit_netvfs": {
+        "wallMs": 434.136,
+        "opsPerSec": 3685.5,
+        "ops": 1600,
+        "batches": 200,
+        "commits": 200,
+        "failedOps": 0,
+        "avgBatchSize": 8,
+        "maxBatchObserved": 8,
+        "batchLatencyMsMean": 0.083,
+        "batchLatencyMsMax": 1.374,
+        "opLatencyMsP50": 2.157,
+        "opLatencyMsP95": 2.27,
+        "opLatencyMsP99": 2.551,
+        "netvfs": {
+          "cfg": {
+            "sync_us": 0,
+            "meta_us": 0,
+            "write_us": 0,
+            "lock_us": 0,
+            "window_us": 500,
+            "group": 0,
+            "serialize": 0
+          },
+          "cnt": {
+            "opens": 0,
+            "deletes": 0,
+            "accesses": 0,
+            "reads": 0,
+            "writes": 824,
+            "write_bytes": 1697440,
+            "truncates": 0,
+            "locks": 0,
+            "unlocks": 0,
+            "syncs": 0,
+            "sync_fsync": 0,
+            "sync_syncfs": 0,
+            "group_batches": 0
+          },
+          "fsyncPerOp": 0
+        }
+      }
+    }
+  }
+}

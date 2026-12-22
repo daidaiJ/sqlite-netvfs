@@ -39,9 +39,9 @@ spec:
             # Proposed/patch-backed override; verify support in your build:
             - name: OPENCLAW_SQLITE_JOURNAL_MODE
               value: "persist"
-            # Optional netvfs (only if the build loads SQLite extensions/VFS):
-            #   NETVFS_SO=/opt/sqlite-netvfs/netvfs.so
-            #   NETVFS_GROUP=0
+            # Optional netvfs: the app must load netvfs.so and open with
+            # vfs=netvfs; configure via SQL (netvfs_config), not env vars.
+            # Latency knobs 0 and group=0 are the validated production settings.
           volumeMounts:
             - name: data
               mountPath: /data/openclaw

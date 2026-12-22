@@ -1,5 +1,7 @@
 # Migration / switch / rollback runbook
 
+**English** | [简体中文](zh-CN/migration-runbook.md)
+
 Use this checklist when changing how SQLite talks to a network-backed PVC, or when moving an existing database between local disk, PVCs, or page sizes. Two cases:
 
 - **Configuration switch**: same database files; change journal/synchronous/locking/extension/batching.
@@ -35,6 +37,8 @@ Record:
 - Single-writer proof: K8s `replicas: 1` + `strategy: Recreate`; no CronJob/doctor/CLI writes at runtime; drain old pod before new one starts.
 - Baseline metrics: commit p50/p95/p99, TPS, busy/IO errors, sidecar/journals peak, disk bytes; `netvfs_stats()` per-transaction `syncs`/`opens`/`deletes`/`write_bytes` if instrumented.
 - Rollback plan: backup path, sha256, restore commands, allowed maintenance window, acceptance thresholds.
+
+Note: for local-hot + snapshots, size the RPO as snapshot interval + snapshot copy time (measured 250 ms + 43.5 ms mean / 56.6 ms max, ≤307 ms worst observed), not the interval alone.
 
 ## Stage 1 — Staging validation
 

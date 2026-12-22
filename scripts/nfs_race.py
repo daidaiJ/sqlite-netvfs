@@ -101,13 +101,22 @@ def check(db, label=""):
 if __name__ == "__main__":
     role = sys.argv[1]
     a = sys.argv[2:]
-    if role == "init":
-        init(a[0], a[1], a[2])
-    elif role == "writer":
-        # db journal sync excl start end tag busy_ms delay_ms [group]
-        writer(a[0], a[1], a[2], int(a[3]), a[4], a[5], a[6], int(a[7]),
-               int(a[8]), int(a[9]) if len(a) > 9 else 0)
-    elif role == "hold":
-        hold(a[0], a[1], a[2], a[3])
-    elif role == "check":
-        check(a[0], a[1] if len(a) > 1 else "")
+    try:
+        if role == "init":
+            init(a[0], a[1], a[2])
+        elif role == "writer":
+            # db journal sync excl start end tag busy_ms delay_ms [group]
+            writer(a[0], a[1], a[2], int(a[3]), a[4], a[5], a[6], int(a[7]),
+                   int(a[8]), int(a[9]) if len(a) > 9 else 0)
+        elif role == "hold":
+            hold(a[0], a[1], a[2], a[3])
+        elif role == "check":
+            check(a[0], a[1] if len(a) > 1 else "")
+    except Exception as exc:  # keep output valid JSON for evidence collection
+        out = {"role": role, "fatal": f"{type(exc).__name__}: {exc}"}
+        if role == "writer" and len(a) >= 7:
+            out.update({"tag": a[6], "ok": 0,
+                        "attempted": int(a[5]) - int(a[4]) + 1,
+                        "errors": out["fatal"], "n_errors": 0})
+        print(json.dumps(out))
+        sys.exit(1)

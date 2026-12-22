@@ -1,5 +1,7 @@
 # OpenClaw 新版本 SQLite 模式迁移到网络存储 PVC（优化示例）
 
+**简体中文** | [English](README.en.md)
+
 本示例给出 **OpenClaw 2.x（SQLite 模式：共享 state 库 + 每 agent 独立库）** 从本地盘迁移到 Kubernetes PVC 的完整做法，并把 `sqlite-netvfs` 的研究验证结果落到可选配置中。
 
 > 事实基线（截至 2026-12-21 的 OpenClaw 文档/源码口径）：
@@ -27,13 +29,13 @@
 | txn/s | 95.8（3 次中位 90.0） | 145.8 | **315.1** | 元数据 create+fsync+unlink p50 5.61ms 是 DELETE 慢的主因 |
 | p50 ms | 10.18 | 6.77 | **2.63** | |
 | batch100 行吞吐 | 8,494 行/s | — | **12,918 行/s** | 约 41× 单行 |
-| 本地热库 + 250ms 快照 | — | — | 本地写入 2.6–3.2 万 txn/s；快照 mean 43.5ms / max 56.6ms | 推荐形态 |
+| 本地热库 + 快照循环（250 ms 等待 + 拷贝） | — | — | 本地写入 2.6–3.2 万 txn/s；快照 mean 43.5 ms / max 56.6 ms；RPO 最坏观测 ≈307 ms | 推荐形态 |
 
 不安全/无收益项（验证结果）：
 
 - 两个独立 NFS 客户端同时写同一 `DELETE` 库：出现 `disk I/O error`（198/200）；同一 WAL 库第二个客户端在 `journal_mode=WAL` 直接失败。**必须单写者**。
 - `noac` 挂载：吞吐降到默认的 0.4–0.7×；`4.1` 与 `4.2` 基本一致。
-- `netvfs group=1`（`syncfs` 组提交）：NFS 上无稳定收益（PERSIST +24%、DELETE -10%、WAL -23%），保持 `group=0`。
+- `netvfs group=1`（VFS 层 `syncfs` 合并 `xSync`）：NFS 多库上收益不一致（PERSIST +24%、p99 160.7→81.8 ms；DELETE -10%、WAL -23%），保持 `group=0`。它不合并事务/语句；需要应用层组提交时用 §3.4 的 TS 驱动。
 - `page_size=64K`：小事务更慢，写字节放大；保持 4K。
 - WAL 在 NFS 单客户端下能跑且快（`WAL+NORMAL` 324.9 txn/s、0 fsync/事务），但依赖 NFS 客户端页缓存，多客户端直接失败，**仅可用于本地盘热库或 RWO 块设备**。
 
@@ -45,8 +47,8 @@
 
 - 清单：`k8s/openclaw-local-hot-snapshot.yaml`
 - 热库放 `emptyDir`（或本地 PV），OpenClaw 检测为本地文件系统 → 自动 `WAL + NORMAL`。
-- sidecar 每 ~250ms 用 SQLite backup API 生成单文件快照，`fsync` 后原子 `rename` 到 PVC，并 `fsync` 目录；保留最近 N 份。
-- 启动时 initContainer 把最新快照恢复进 `emptyDir`；RPO ≤ 250 ms（快照间隔 250 ms；最后一份 snapshot 滞后 8,049 行 ≈ 250 ms 写入量，快照耗时 mean 43.5 ms / max 56.6 ms，最坏观测窗口 ≈307 ms）。
+- sidecar 每轮发布后等待 250 ms，再用 SQLite backup API 生成单文件快照，`fsync` 后原子 `rename` 到 PVC，并 `fsync` 目录；保留最近 N 份（重启后从已有最大序号继续，不覆盖旧快照）。
+- 启动时 initContainer 先清理旧 `-wal/-shm/-journal`，再把最新快照恢复进 `emptyDir`。RPO = 250 ms 等待 + 快照拷贝（mean 43.5 ms / max 56.6 ms），**最坏观测 ≈307 ms**；最后一份快照滞后 8,049 行 ≈250 ms 写入量。
 - 多个 agent 库时：把 sidecar 循环扩展到枚举所有 `*.db`，每个库独立快照/清单；或改用 Litestream/LTX sidecar。
 - 注意：`emptyDir` 随 Pod 调度变化，跨节点恢复需 `Recreate` 或调度到有本地 PV 的节点；快照目录本身若在 NFS 上，发布路径仍然只是大文件顺序写 + rename，不经过 SQLite 的网络事务路径。
 
@@ -76,9 +78,10 @@
 OPENCLAW_SQLITE_BUSY_TIMEOUT_MS=30000
 # 提案/补丁开关（确认你的版本支持后再用；main 截至 2026-12-21 未实现）：
 OPENCLAW_SQLITE_JOURNAL_MODE=persist
-# netvfs 可选：
-NETVFS_SO=/opt/sqlite-netvfs/netvfs.so
-NETVFS_GROUP=0
+# 注意：netvfs.so 不读取环境变量。它的延迟/组提交参数必须通过 SQL 配置：
+#   SELECT netvfs_config('sync_us', 0);
+#   SELECT netvfs_config('group', 0);
+#   SELECT netvfs_config('window_us', 500);
 ```
 
 ### 3.2 策略修改示意（OpenClaw 源码补丁指引）
@@ -102,6 +105,38 @@ OpenClaw 现有逻辑在 `src/infra/sqlite-wal-filesystem.ts` 把 NFS/SMB 等映
 - 在预发用独立压测脚本（`../../scripts/nfs_bench.py` 等）验证存储与参数；
 - 生产使用形态 A（热库+快照）或形态 B/C 的 PRAGMA 策略；
 - 若自行集成，确保加载 `netvfs.so`（编译带 `-Wl,-z,nodelete`），连接使用 `vfs=netvfs`，所有延迟参数设 0，`group=0`（真实 NFS 实测无稳定收益），并用 `netvfs_stats()` 监控每事务 sync 次数/写字节。
+
+### 3.4 专属 TypeScript 驱动（可选：组提交 / 内联 netvfs）
+
+OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。本仓库提供 `drivers/ts-sqlite/`，两种模式都保持同一套 PRAGMA/存储策略：
+
+1. **同步 drop-in 门面**：`openOpenClawDatabaseSync(path, opts)` 返回与 `DatabaseSync` 同形接口的对象（`prepare/exec/function/aggregate/location/isOpen/...`），按 OpenClaw 策略自动设置 `local → WAL+NORMAL`、`network → DELETE/PERSIST + FULL`；传 `netvfs` 选项时通过 `file:...?vfs=netvfs` 内联加载 `netvfs.so`，可在同进程获得计数器与可选扩展 `group=1`。
+2. **驱动层组提交**：`openOpenClawGroupCommitDatabase(path, opts)` 暴露 `write(tx => ...)` / `transaction(tx => ...)` / `read(tx => ...)`。同一进程内并发提交的操作在 `windowMs`（默认 2 ms）窗口内合并为**一个 SQLite 事务、一次 COMMIT**；每个回调有独立 `SAVEPOINT`，单个回调失败只回滚自己，其余仍一起提交。回调必须同步。
+
+真实 NFSv4.2 回环实测（Node 24.14.0、SQLite 3.51.2、8 个并发 async 写者、每批 8 个操作、`windowMs=2`；`bench/results/nfs-v42.json`）：
+
+| 场景 | 原始 autocommit | 驱动组提交 | 每次操作 fsync（组提交） | 说明 |
+|---|---|---|---|---|
+| DELETE+FULL | 91.1 ops/s | **567.2 ops/s（6.2×）** | 0.375 | 100 批/800 操作；p50 13.8 ms |
+| PERSIST+FULL | 126.9 ops/s | **718.4 ops/s（5.7×）** | 0.50 | p50 9.3 ms；p99 13.9 ms |
+| WAL+NORMAL | 271.0 ops/s | **1,448.1 ops/s（5.3×）** | 0 | 全在本地/NFS 页缓存，不用于 RWX |
+| 内联 `netvfs.so` + 驱动组提交（`group=0`） | — | 584.8 / 656.1 / 1,384.5 ops/s | 扩展计数器可核对：DELETE 300 fsync、PERSIST 400 fsync | 与不加载扩展持平，p99 受 NFS 抖动影响 |
+
+该驱动收益来自“多个并发写者共享一次 COMMIT”，不是把单条同步调用变快；单写者串行调用的 `DatabaseSync` 路径仍应使用形态 A/B/C 的 PRAGMA 策略。驱动层组提交与 `netvfs group=1` 的区别、失败语义与测试见 `drivers/ts-sqlite/README.md`。
+
+### 3.5 端到端负载对比（OpenClaw SQLite 模式模拟）
+
+`drivers/ts-sqlite/bench/openclaw-e2e.ts` 按 OpenClaw SQLite 模式构造代表性负载：共享 `state.db`（sessions/messages/meta）+ 4 个 per-agent DB，初始 600 会话 × 20 条消息；计时阶段包括启动（打开 5 库 + `quick_check`）、历史读取（最近会话列表 + 单会话最近 50 条消息 × 100 次）、120 个 turn（每 turn 4 条 state 语句 + 2 条 agent 语句，8 并发异步）、15 次删除历史会话（每事务 5 个会话及其消息）。真实 NFSv4.2 回环两次运行范围（`drivers/ts-sqlite/bench/results/openclaw-e2e-nfs.json`、`-run2.json`）：
+
+| 场景 | 启动 ms | 历史读取 p50 ms | Turns/s（p50 ms） | 删除 5 会话事务均值 ms |
+|---|---|---|---|---|
+| 原版 NFS：DELETE+FULL，同步 `DatabaseSync` | 5.2–5.6 | 0.09–0.10 | 14.8–15.0（64–66） | 13.7–16.7 |
+| 移植 NFS：PERSIST+FULL，同步 | 19.1–23.8 | 2.3–2.5 | 19.8–22.6（43–48） | 10.9–12.4 |
+| 移植 NFS：PERSIST+FULL + TS 驱动组提交 | 21.8–22.6 | 2.2–2.6 | **173.4–173.8**（45） | 12.5–14.3 |
+| 移植本地热库 WAL+NORMAL + 快照 sidecar 到 NFS | 5.5–5.8 | 0.07–0.09 | **1,790–2,070**（0.11–0.17） | 0.24–0.25 |
+| 本地 WAL 参考（RWO 形态） | 5.6–5.7 | 0.07 | 1,693–1,811（0.10–0.17） | 0.23–0.29 |
+
+要点：PERSIST 写路径 +34–51%、删除 +15–25%，但 NFS 上的只读查询和启动多付约 2.2 ms/19 ms 的元数据检查；读多写少优先形态 A。驱动组提交把 turn 吞吐提升到原版 7.7–11.6×，但顺序删除因 2 ms 聚合窗口略慢。快照 sidecar 对 5 库一轮快照均值 88–98 ms / 最大 97–106 ms，多库 Pod 丢失 RPO ≈ 250 ms + 单轮耗时（~350 ms）。这是负载模拟而非 OpenClaw 二进制实测，`openclaw doctor` 全链路仍属 H12。
 
 ---
 

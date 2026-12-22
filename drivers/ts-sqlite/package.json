@@ -1,0 +1,28 @@
+{
+  "name": "sqlite-netvfs-driver",
+  "version": "0.1.0",
+  "description": "OpenClaw-friendly TypeScript SQLite driver with optional group commit and netvfs extension integration",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "README.zh-CN.md",
+    "tsconfig.json"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "bench": "node bench/bench.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "@types/node": "^24.0.0"
+  }
+}

@@ -1,4 +1,4 @@
-# Pattern C: RWX NFS/CephFS PVC - single writer only.
+# Pattern B: RWX NFS/CephFS PVC - single writer only.
 # SQLite over a shared filesystem is not safe with multiple writers; never use
 # a RollingUpdate here. The measured NFSv4.2 default is PERSIST + FULL.
 apiVersion: v1
