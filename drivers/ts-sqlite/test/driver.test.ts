@@ -286,3 +286,54 @@ test(
     }
   },
 );
+
+test("OpenClaw adapter can enable locking_mode=EXCLUSIVE", () => {
+  const dir = tempDir("nv-driver-excl-");
+  const db = openOpenClawDatabaseSync(path.join(dir, "excl.db"), {
+    storageKind: "shared_network",
+    networkJournalMode: "PERSIST",
+    lockingMode: "EXCLUSIVE",
+  });
+  try {
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    db.prepare("INSERT INTO t(id, v) VALUES(1, 'x')").run();
+    assert.equal(String(db.prepare("PRAGMA locking_mode").get().locking_mode), "exclusive");
+    assert.equal(db.prepare("SELECT v FROM t WHERE id = 1").get().v, "x");
+    assert.equal(Object.values(db.prepare("PRAGMA integrity_check").get())[0], "ok");
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test(
+  "netvfs journal_cache answers cold PERSIST journal probes without hitting the VFS",
+  { skip: !netvfsSo || !fs.existsSync(netvfsSo) },
+  () => {
+    const dir = tempDir("nv-driver-jcache-");
+    const dbPath = path.join(dir, "jcache.db");
+    const db = openOpenClawDatabaseSync(dbPath, {
+      storageKind: "shared_network",
+      networkJournalMode: "PERSIST",
+      netvfs: { soPath: netvfsSo!, group: 0, journalCache: 1 },
+    });
+    try {
+      db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+      db.prepare("INSERT INTO t(id, v) VALUES(1, 'x')").run();
+      assert.ok(fs.existsSync(`${dbPath}-journal`), "PERSIST should keep the journal file");
+      const before = db.netvfsStats();
+      assert.equal(before.cfg.journal_cache, 1);
+      assert.ok(before.cnt.journal_marks > 0, "expected journal header observations");
+      db.resetNetVfsStats();
+      for (let i = 0; i < 20; i++) {
+        assert.equal((db.prepare("SELECT v FROM t WHERE id = 1").get() as any).v, "x");
+      }
+      const stats = db.netvfsStats();
+      assert.ok(stats.cnt.journal_skips > 0, "expected cached cold journal probes to be skipped");
+      assert.equal(Object.values(db.prepare("PRAGMA integrity_check").get())[0], "ok");
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

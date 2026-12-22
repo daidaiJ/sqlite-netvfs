@@ -8,29 +8,29 @@ This project is a VFS wrapper and validation toolkit; **data safety comes from S
 
 - One writer process/connection group per database (single-writer). RWX/NFS deployments must enforce `replicas: 1` and `strategy: Recreate`, plus fencing at the platform level; never rely on NFS locks to coordinate multiple writers.
 - Storage honors the POSIX file operations SQLite uses (atomic rename within a directory, fsync, advisory locks where required). SSHFS and similar FUSE filesystems without proper lock semantics are rejected.
-- `netvfs.so` wraps the stock `unix` VFS and forwards all file operations; it does not alter SQLite's page format, journal format or locking rules. The only semantic additions are latency injection (staging only) and optional `syncfs()` group commit (`group=1`), which still issues a real sync before acknowledging `xSync`.
+- `netvfs.so` wraps the stock `unix` VFS and forwards all file operations; it does not alter SQLite's page format, journal format or locking rules. The semantic additions are latency injection (staging only), optional `syncfs()` group commit (`group=1`), which still issues a real sync before acknowledging `xSync`, and `journal_cache=1`, an in-process cache of cold retained `-journal` headers for single-writer `PERSIST` workloads. `locking_mode=EXCLUSIVE` is a native SQLite setting and requires one connection per DB.
 
-## 按场景的数据损失窗口（RPO，毫秒级）与坏页/脏页风险
+## Per-scenario data-loss window (RPO, millisecond view) and bad/dirty-page risk
 
-> 口径：以**毫秒（ms）**为单位。表中 “0 ms” 仅指**已验证的进程崩溃（`kill -9`）模型**下，已 ACK 事务在恢复后缺失 0 条（损失窗口 0 ms）；未做断电/存储故障注入的格子标“未测”，不给数字，也不能当作承诺值。“坏页/脏页” = `PRAGMA integrity_check` 失败或残留 journal 导致恢复失败；测试范围内（模拟 7 模式×5 轮 + 多库 4×3 轮 + NFS 7 模式×4 轮 + 经典测试）均为 **0 页**。
+> Convention: values are in **milliseconds (ms)**. “0 ms” in this table means **0 acknowledged transactions missing after recovery in the verified process-crash (`kill -9`) model**; cells without power-loss/storage-fault injection say “not tested” and give no number, and must not be treated as a promise. “Bad/dirty pages” = `PRAGMA integrity_check` failure or failure to recover due to a residual journal; within the tested scope (simulated 7 modes × 5 rounds + multi-DB 4×3 rounds + NFS 7 modes × 4 rounds + classic suite) all observed **0 pages**.
 
-| 场景 | 配置 | 进程崩溃 `kill -9` 数据损失 | 断电 / 节点或存储故障数据损失 | 坏页 / 脏页观测 |
+| Scenario | Config | Process crash `kill -9` data loss | Power loss / node or storage failure data loss | Bad / dirty page observations |
 |---|---|---|---|---|
-| 形态 A：本地热库 + 在线快照到 PVC | 热库 WAL+NORMAL；每 250 ms backup→fsync→原子 rename→目录 fsync | **0 ms**（本地 WAL+NORMAL 5/5 轮通过） | Pod/节点丢失或 `emptyDir` 清空：丢失最后一份已发布快照之后的写入，**RPO ≤ 307 ms**（实测最坏；快照循环为发布后等待 250 ms 再拷贝，拷贝耗时 mean 43.5 ms / max 56.6 ms；最后一份已发布快照滞后 8,049 行 ≈250 ms 的写入量）；断电未测 | 最后一份快照 `integrity_check=ok`；并发在线备份 4/4 快照 `ok`；**0 页**坏页；发布用 fsync+rename，无半写文件 |
-| 形态 C：RWO 块设备单写者，WAL+FULL | WAL，synchronous=FULL | **0 ms**（WAL+FULL 5/5 轮通过） | 未测（无断电注入；取决于块设备是否真正遵守 flush） | **0 页**（模拟+NFS 崩溃测试） |
-| 形态 C：本地/RWO，WAL+NORMAL | WAL，synchronous=NORMAL | **0 ms**（模拟 WAL+NORMAL 5/5；NFS 回环 4/4，仅单客户端） | 未测；SQLite 语义：断电可能丢失最近已提交事务（WAL 不会因此损坏库），窗口取决于 OS 回写/checkpoint，**无法给出毫秒级上界** | 测试范围内 **0 页** |
-| 形态 B：NFS 单写者 PERSIST+FULL | PERSIST，synchronous=FULL，单连接 | **0 ms**（NFS `kill -9` 4/4 通过；已 ACK 行完整） | 未测（无断电/服务端重启注入）；export `sync` + 客户端 fsync 下期望不丢，需目标环境验证 | **0 页**；NFS 7 种模式 ×4 轮 `integrity_check=ok`，无残留脏 journal |
-| 形态 B：NFS 单写者 DELETE+FULL | DELETE，synchronous=FULL | **0 ms**（NFS 4/4 通过） | 未测 | **0 页** |
-| 形态 B：NFS 单写者 PERSIST+FULL+EXCLUSIVE | 单连接独占 | **0 ms**（NFS 4/4 通过） | 未测；注意持锁期间其他连接被拒（`database is locked`） | **0 页** |
-| NFS 单客户端 WAL+NORMAL（**不推荐用于 RWX**） | WAL，NORMAL | **0 ms**（NFS 4/4 通过，仅单客户端实验） | **不可按毫秒承诺**：实测 `WAL+NORMAL` 每事务 0 次 fsync，只写 NFS 客户端页缓存；断电/节点失联可丢失未回写事务，窗口由回写与 checkpoint 决定（可达秒级）；`WAL+NORMAL+EXCLUSIVE` 13.2 万 txn/s 同样只是页缓存速度 | 单客户端 **0 页**；**双客户端**：第二客户端在 `PRAGMA journal_mode=WAL` 报 `disk I/O error` |
-| 组提交 `group=1`（PERSIST/FULL，单/多库） | netvfs syncfs 组提交 | **0 ms**（NFS 4/4、模拟多库 3/3 通过；ACK 在批内 syncfs 返回后） | 未测；断电下批确认顺序未验证 | **0 页** |
-| 两个独立客户端并发写同一库（**禁止**） | DELETE 或 WAL | 不支持：DELETE 场景 B 出现 2/200 次 `disk I/O error`（事务被拒，未静默丢行）；WAL 第二客户端失败 | 不可用 | 该小规模测试中 `integrity_check=ok`，但多写者存在损坏风险，不可依赖 |
-| 故意破坏副本（检测能力） | 翻转数据页 96 字节 | — | — | `PRAGMA integrity_check` 检出损坏（测试通过）；未覆盖所有空闲页/细微位翻转，属自检而非密码学保证 |
-| `synchronous=OFF` / `OFF` 下断电 | — | 未测试 | 未测试；SQLite 文档：断电可能损坏数据库（rollback 模式）或丢事务 | 未测试，不建议用于 PVC |
+| Shape A: local hot DB + online snapshot to PVC | hot WAL+NORMAL; every 250 ms backup→fsync→atomic rename→dir fsync | **0 ms** (local WAL+NORMAL 5/5 rounds pass) | Pod/node loss or `emptyDir` wipe: loses writes after the last published snapshot, **RPO ≤ 307 ms** single-DB prototype (worst measured; the loop waits 250 ms after publish then copies, copy mean 43.5 ms / max 56.6 ms; last published snapshot lags 8,049 rows ≈250 ms of writes); 5-DB OpenClaw-style E2E snapshot cycle 88.9–113.1 ms mean / 90.7–133.9 ms max, bound ≈250 ms + one cycle (~340–400 ms); power loss not tested | Last snapshot `integrity_check=ok`; concurrent online backup 4/4 `ok`; **0** bad pages; publish uses fsync+rename, no half-written files |
+| Shape C: RWO block single writer, WAL+FULL | WAL, synchronous=FULL | **0 ms** (WAL+FULL 5/5 rounds pass) | Not tested (no power-loss injection; depends on block device honoring flush) | **0 pages** (simulated + NFS crash tests) |
+| Shape C: local/RWO, WAL+NORMAL | WAL, synchronous=NORMAL | **0 ms** (simulated WAL+NORMAL 5/5; NFS loopback 4/4, single client only) | Not tested; SQLite semantics: recent committed transactions may be lost on power loss (DB stays intact), window depends on OS writeback/checkpoint, **no ms bound can be given** | **0 pages** within tests |
+| Shape B: NFS single writer PERSIST+FULL | PERSIST, synchronous=FULL, single connection | **0 ms** (NFS `kill -9` 4/4 pass; acked rows intact) | Not tested (no power-loss/server-restart injection); expected not to lose with export `sync` + client fsync; validate on target environment | **0 pages**; NFS 7 modes × 4 rounds `integrity_check=ok`, no dirty residual journal |
+| Shape B: NFS single writer DELETE+FULL | DELETE, synchronous=FULL | **0 ms** (NFS 4/4 pass) | Not tested | **0 pages** |
+| Shape B: NFS single writer PERSIST+FULL+EXCLUSIVE | single connection exclusive | **0 ms** (NFS 4/4 pass) | Not tested; note other connections are rejected while held (`database is locked`) | **0 pages** |
+| NFS single-client WAL+NORMAL (**not recommended for RWX**) | WAL, NORMAL | **0 ms** (NFS 4/4 pass, single-client experiment only) | **No millisecond promise**: measured `WAL+NORMAL` issues 0 fsync/txn, writing only the NFS client page cache; power loss/node disconnect may lose unflushed transactions, window depends on writeback and checkpoint (can reach seconds); `WAL+NORMAL+EXCLUSIVE` at 132k txn/s is likewise page-cache speed | Single client **0 pages**; **two clients**: second client fails at `PRAGMA journal_mode=WAL` with `disk I/O error` |
+| Group commit `group=1` (PERSIST/FULL, single/multi-DB) | netvfs syncfs group commit | **0 ms** (NFS 4/4, simulated multi-DB 3/3 pass; ACK after batch syncfs returns) | Not tested; batch acknowledgement order under power loss unverified | **0 pages** |
+| Two independent clients writing the same DB (**forbidden**) | DELETE or WAL | Unsupported: DELETE scenario B showed 2/200 `disk I/O error` (transactions rejected, no silent row loss); WAL second client fails | Unusable | `integrity_check=ok` in this small test, but multi-writer risks corruption and must not be relied on |
+| Deliberate corruption (detection capability) | flip 96 bytes in a data page | — | — | `PRAGMA integrity_check` detects corruption (test passes); does not cover all free pages/subtle bit flips; self-check, not cryptographic guarantee |
+| `synchronous=OFF` / power loss under OFF | — | Not tested | Not tested; SQLite docs: power loss may corrupt the DB (rollback mode) or lose transactions | Not tested; not recommended for PVCs |
 
-补充：所有 `kill -9` 测试的回滚/恢复由 SQLite 自动完成，未出现需要人工清理的坏页或残留脏页导致打开失败；ACK 行号打印在提交之后，因此崩溃时最多可能看到 1 条未打印 ACK 但已提交的行（测试接受 `acked ≤ max_id ≤ acked+1`），这属于多出 1 行，不是已 ACK 数据丢失。
+Note: all `kill -9` tests rely on SQLite's automatic rollback/recovery; none left bad pages requiring manual cleanup or residual dirty pages that blocked opening. ACK row IDs are printed after commit, so a crash can expose at most one row that was committed but not printed as ACKed (the tests accept `acked ≤ max_id ≤ acked+1`); this is one extra row, not loss of acknowledged data.
 
-口径对比（异步 WAL 段复制 vs 本项目的快照模式）：配套设计文档 `openclaw-sqlite-hot-nfs-s3-io-optimization-design.md`（`daidaiJ/agent-teams-docs`）采用“本地热库 + 每 100 ms 采集并上传 WAL 段（`walIntervalMs=100`）+ 2 s 快照”。其 SIGKILL 实测丢失窗口为 83.7 ms / 90.5 ms（约 84–91 ms，突发写入、尾部丢失），这是**实测窗口**而非“最多 100 ms”的硬上限：文档同时注明峰值写入超过上传吞吐时窗口会拉大，需背压或同步 ACK。本项目形态 A 是该思路的 **仅快照（snapshot-only）** 原型，因此 RPO = 快照间隔 + 快照拷贝耗时（本原型实测最坏 ≈307 ms）。若要把 RPO 压到 100 ms 以内，需要引入异步 WAL 段复制，或把快照间隔降到 100 ms 并在目标存储上重新测量。
+Comparison (async WAL segment replication vs this project's snapshot mode): the companion design document `openclaw-sqlite-hot-nfs-s3-io-optimization-design.md` (`daidaiJ/agent-teams-docs`) uses a local hot DB + collecting and uploading WAL segments every 100 ms (`walIntervalMs=100`) + 2 s snapshots. Its measured SIGKILL loss window is 83.7 ms / 90.5 ms (~84–91 ms, burst writes, tail loss). That is a **measured window**, not a hard “at most 100 ms” cap: the document also notes that the window widens when peak write throughput exceeds upload throughput, requiring backpressure or synchronous ACK. Shape A here is the **snapshot-only** prototype of that idea, so RPO = snapshot interval + snapshot copy time (worst measured ≈307 ms in this prototype). Reducing RPO below 100 ms requires asynchronous WAL segment replication, or a 100 ms snapshot interval re-measured on the target storage.
 
 ## Verified guarantees
 
@@ -45,6 +45,7 @@ This project is a VFS wrapper and validation toolkit; **data safety comes from S
 | Lock contention honors `busy_timeout` | `test_lock_contention_busy_timeout` (second writer fails busy/locked after timeout, succeeds after commit) | pass |
 | `locking_mode=EXCLUSIVE` blocks a second connection | `test_exclusive_guard` (second writer locked out while holder alive; works after release) | pass |
 | Multi-threaded group commit correctness | `test_group_commit_multithread` (4 DBs × 40 commits, group=1: `sync_syncfs>0`, `sync_fsync==0`, row counts and integrity ok) | pass |
+| TS driver options `lockingMode` and `netvfs.journalCache` | `drivers/ts-sqlite/test/driver.test.ts` (Node 24, `NETVFS_SO=... node --test test/*.test.ts`) | pass (10/10 on Ubuntu 24.04 with rebuilt extension) |
 | Process-crash recovery (`kill -9`) | `test_classic.py::test_process_crash_recovery` (DELETE/PERSIST/WAL/group, 2 rounds each); plus full harnesses `scripts/crash.py` (7 modes × 5 rounds), `scripts/crash_multi.py` (4 multi-DB modes × 3 rounds), `scripts/nfs_crash.py` (7 modes × 4 rounds on real NFSv4.2 loopback) | all pass |
 | Crash acceptance criteria | After SIGKILL, reopen with stock VFS: `integrity_check=ok`, row ids contiguous, every ACKed row present, at most one unacknowledged row visible (ACK print happens after commit) | pass |
 | Acknowledged transaction durability under process crash | Verified by the crash tests above with server-side `sync` export on NFS and local ext4; acked rows survive | pass |
@@ -61,15 +62,17 @@ Raw evidence: `benchmarks/results/{crash,crash_multi,nfs_crash,snapshot,race_*}.
 4. **Copy without stopping writers** is not made safe by this project. Always stop writers or use SQLite backup API/snapshot from a consistent source; never copy live `.db` with `-wal`/`-journal` pending.
 5. **OpenClaw end-to-end** (`openclaw doctor --fix`, `--full-integrity-check`, `--session-sqlite`, app behavior on NFS) was not run; only the SQLite/storage layer was validated. Use the staging checklist in `examples/openclaw-migration/README.md`.
 6. **RWO block devices (Ceph RBD/Longhorn)** were not measured; their fsync/syncfs cost and `group=1` benefit may differ from both simulation and loopback NFS.
-7. **Multi-DB snapshot cycle**: the OpenClaw-style E2E sidecar measured 88–98 ms mean / 97–106 ms max per cycle across 5 DBs (state + 4 agents), so its pod-loss RPO bound is roughly 250 ms + one cycle (~350 ms), versus ~307 ms for the single-DB prototype.
+7. **Multi-DB snapshot cycle**: the OpenClaw-style E2E sidecar measured 88.9–113.1 ms mean / 90.7–133.9 ms max per cycle across 5 DBs (state + 4 agents, three runs), so its pod-loss RPO bound is roughly 250 ms + one cycle (~340–400 ms), versus ~307 ms for the single-DB prototype.
 8. **`syncfs` side effects**: `group=1` calls `syncfs` on the filesystem, flushing unrelated dirty files on that mount. It is off by default.
 9. **Corruption detection limits**: `integrity_check` detects many but not all forms of corruption in unused/free pages or subtle bit flips; it is a self-check, not a cryptographic guarantee.
+10. **`journal_cache` and `lockingMode=EXCLUSIVE` limits**: both assume a single writer (`EXCLUSIVE` also one connection per DB). A fresh process performs one real hot-journal probe per DB before the in-process cache takes effect. `journal_cache` only caches state observed by this VFS; multiple writers or external journal manipulation invalidate the assumption. A child-process `kill -9` probe with a hot journal rolled back cleanly (`integrity_check=ok`), but crash recovery with the cache enabled is not part of the repeatable harness yet.
 
 ## Operator checklist for data guarantees
 
 - [ ] Single-writer enforced (workload/pod fencing; `Recreate`; old pod stopped before new mounts).
 - [ ] Correct journal mode for storage class: WAL only on local/RWO single writer; PERSIST/DELETE on single-writer shared mounts; never WAL on RWX.
 - [ ] `synchronous` chosen explicitly: FULL for stricter durability, NORMAL only when losing recent commits after power loss is acceptable.
+- [ ] If enabling `locking_mode=EXCLUSIVE`, verify exactly one connection per DB and stop snapshot sidecars; if enabling `netvfs journal_cache=1`, confirm a single writer and budget one real hot-journal probe per DB after restart.
 - [ ] Backups/snapshots: SQLite backup API or `VACUUM INTO`, `fsync` + atomic rename + dir `fsync`, manifest with sha256, tested restore.
 - [ ] `PRAGMA integrity_check` passes before/after migration; `quick_check` periodically on snapshot copies.
 - [ ] Crash test (process kill) repeated in staging on the target storage before cutover; power-loss test if the storage contract requires it.

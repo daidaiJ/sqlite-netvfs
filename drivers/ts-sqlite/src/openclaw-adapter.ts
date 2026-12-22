@@ -11,6 +11,8 @@ export interface OpenClawAdapterOptions {
   /** Stock OpenClaw uses DELETE on network filesystems; PERSIST measured +52% on NFSv4.2. */
   networkJournalMode?: "DELETE" | "PERSIST";
   synchronous?: "FULL" | "NORMAL";
+  /** Single-connection/single-writer optimisation; holds the database lock across transactions. */
+  lockingMode?: "NORMAL" | "EXCLUSIVE";
   busyTimeoutMs?: number;
   cacheSizeKiB?: number;
   tempStore?: "MEMORY" | "FILE" | "DEFAULT";
@@ -142,6 +144,7 @@ function buildOpenClawPragmas(
   if (target !== ":memory:") {
     pragmas.journalMode = policy;
     pragmas.synchronous = options.synchronous ?? (policy === "WAL" ? "NORMAL" : "FULL");
+    if (options.lockingMode) pragmas.lockingMode = options.lockingMode;
   }
   return pragmas;
 }
@@ -164,6 +167,7 @@ function applyPragmasExec(db: SqliteDriver, pragmas: GroupPragmas): void {
       );
     }
   }
+  if (pragmas.lockingMode) db.exec(`PRAGMA locking_mode = ${pragmas.lockingMode};`);
   if (pragmas.synchronous) db.exec(`PRAGMA synchronous = ${pragmas.synchronous};`);
 }
 

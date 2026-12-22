@@ -10,6 +10,8 @@ export interface GroupPragmas {
   foreignKeys?: boolean;
   mmapSizeBytes?: number;
   journalSizeLimitBytes?: number;
+  /** SQLite locking_mode; EXCLUSIVE suits a single connection/process, single writer. */
+  lockingMode?: "NORMAL" | "EXCLUSIVE";
   extra?: string[];
 }
 
@@ -161,6 +163,7 @@ export class GroupCommitDatabase {
         throw new Error(`requested journal_mode=${p.journalMode} but SQLite kept ${actual || "unknown"}`);
       }
     }
+    if (p.lockingMode) this.#driver.exec(`PRAGMA locking_mode = ${p.lockingMode};`);
     if (p.synchronous) this.#driver.exec(`PRAGMA synchronous = ${p.synchronous};`);
     if (p.journalSizeLimitBytes !== undefined) {
       this.#driver.exec(`PRAGMA journal_size_limit = ${Math.max(0, Math.floor(p.journalSizeLimitBytes))};`);

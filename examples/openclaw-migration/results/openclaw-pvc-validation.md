@@ -44,17 +44,23 @@
 
 ## 5. 端到端负载对比（OpenClaw SQLite 模式模拟）
 
-`drivers/ts-sqlite/bench/openclaw-e2e.ts`，真实 NFSv4.2 回环，两次运行范围（`drivers/ts-sqlite/bench/results/openclaw-e2e-nfs.json`、`-run2.json`）；负载：state.db + 4 个 agent DB、600 会话×20 消息、100 次历史读取、120 turns、15 次 5 会话删除；本地热库形态含 250 ms 周期的独立快照 sidecar。
+`drivers/ts-sqlite/bench/openclaw-e2e.ts`，真实 NFSv4.2 回环，三次顺序运行（`drivers/ts-sqlite/bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`）；负载：state.db + 4 个 agent DB、800 会话×20 消息、100 次历史读取、120 turns、15 次 5 会话删除；本地热库形态含 250 ms 周期的独立快照 sidecar。所有场景以 `integrity_check=ok` 与精确行数校验结束（725 会话 / 14,590 消息）。
 
 | 场景 | 启动 ms | 历史读取 p50 ms | Turns/s（p50 ms） | 删除事务均值 ms |
 |---|---|---|---|---|
-| 原版 NFS DELETE+FULL 同步 | 5.2–5.6 | 0.09–0.10 | 14.8–15.0（64–66） | 13.7–16.7 |
-| 移植 NFS PERSIST+FULL 同步 | 19.1–23.8 | 2.3–2.5 | 19.8–22.6（43–48） | 10.9–12.4 |
-| 移植 NFS PERSIST+FULL + 驱动组提交 | 21.8–22.6 | 2.2–2.6 | **173.4–173.8**（45） | 12.5–14.3 |
-| 本地热库 WAL+NORMAL + 快照 sidecar | 5.5–5.8 | 0.07–0.09 | **1,790–2,070**（0.11–0.17） | 0.24–0.25 |
-| 本地 WAL 参考（RWO） | 5.6–5.7 | 0.07 | 1,693–1,811（0.10–0.17） | 0.23–0.29 |
+| 原版 NFS：DELETE+FULL 同步 | 6.1–8.7 | 0.089–0.159 | 13.6–14.8（66–70） | 13.0–14.6 |
+| 移植 NFS：PERSIST+FULL 同步 | 22.5–26.9 | 2.277–2.413 | 18.5–20.4（47–52） | 11.0–13.2 |
+| 移植 NFS：PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache`（同步） | 6.6–9.4 | 0.061–0.110 | 32.0–36.2（26–29） | 8.1–10.8 |
+| 移植 NFS：PERSIST+FULL + 驱动组提交 | 21.9–26.7 | 2.422–2.542 | 168.8–175.9（44–45） | 13.7–16.5 |
+| 移植 NFS：PERSIST+FULL + 驱动组提交 + EXCLUSIVE | 21.2–22.6 | 0.064–0.116 | 222.0–258.2（29–32） | 9.2–12.0 |
+| 移植 NFS 1+1+1：PERSIST+FULL + 驱动组提交 + EXCLUSIVE + netvfs `journal_cache` | 6.5–7.1 | 0.060–0.063 | **245.0–261.6**（30–32） | 10.2–14.4 |
+| 本地热库 WAL+NORMAL + 快照 sidecar | 6.2–6.7 | 0.065–0.070 | **1,817.8–1,975.5**（0.09） | 0.24–0.25 |
+| 本地 WAL 参考（RWO） | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8（0.08–0.09） | 0.24–0.36 |
 
-快照 sidecar（5 库全量）：均值 88–98 ms / 最大 97–106 ms 每轮；最新快照 `integrity_check=ok`。
+- 读/启动回退根因与修复：PERSIST 保留的 `-journal` 触发每读事务/打开连接的 NFS 热 journal 探测（探针：读取 p50 DELETE 0.010 ms vs PERSIST 1.037 ms；同一连接删除 journal 后 1.025 → 0.010 ms）。适配层集成 `lockingMode: "EXCLUSIVE"` 后同步版启动 6.6–9.4 ms、读 p50 0.061–0.110 ms；扩展 `netvfs journal_cache=1` 缓存已观察到的冷 journal 头（`journal_skips` 同步版每轮 10 次），把启动恢复到 6.5–9.4 ms、读 p50 0.060–0.063 ms。三层 1+1+1 组合 turns 245.0–261.6/s（原版 13.6–14.8/s，约 17–19×）、删除 10.2–14.4 ms，各阶段达到或超过原版并保持 NFS FULL 持久性。
+- `lockingMode=EXCLUSIVE` 仅限每库单连接，会阻塞其他连接/进程（含快照 sidecar）；`journal_cache` 依赖单写者并在进程内缓存 journal 头状态，新进程对每个库仍需一次真实探测。多连接、多主机或外部改写 journal 时不要启用；选项用法见 [`drivers/ts-sqlite/README.zh-CN.md`](../../../drivers/ts-sqlite/README.zh-CN.md)。
+- 快照 sidecar（5 库全量）：三次运行周期均值 88.9–113.1 ms / 最大 90.7–133.9 ms；最新快照 `integrity_check=ok`；250 ms 间隔下多库 Pod 丢失 RPO 约 250 ms + 单轮（~340–400 ms）。
+- 这是访问模式模拟，不是 OpenClaw 二进制实测；H12 仍需在目标环境验证。
 
 ## 6. 仍未验证（上线前在目标环境补测）
 
@@ -62,3 +68,4 @@
 2. 真实跨物理机 NFS/CephFS：网络分区、服务端重启/迁移、`hard` 卡死恢复、`nolock`。
 3. 掉电持久性：`synchronous=NORMAL` 的丢事务边界与组提交在断电下的行为（需要 `dm-flakey`/虚机强制断电）。
 4. RWO 块设备（Ceph RBD/Longhorn）真实 fsync/syncfs 延迟与 `group=1` 收益。
+5. 新增优化在真实调用点与其他 NFS 实现上的表现：`lockingMode: "EXCLUSIVE"` 要求每库单连接，`journal_cache` 依赖单写者且新进程对每库首次探测；需核对 OpenClaw 实际连接模型并复测。

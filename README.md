@@ -9,6 +9,7 @@ SQLite loadable VFS extension and validation toolkit for **SQLite on network-bac
 - **Storage latency modeling** (`sync_us`, `meta_us`, `write_us`, `lock_us`, optional serialized server model) to test pragma/transaction strategies before touching production storage.
 - **VFS operation and byte counters** (`opens`, `deletes`, `reads`, `writes`, `write_bytes`, `syncs`, `fsync`, `syncfs`, `locks`…) exposed via SQL, so per-transaction RPC amplification and write amplification are measurable.
 - **Optional `syncfs(2)` group commit** across multiple databases in one process (disabled by default; evaluate on the target storage first).
+- **Optional cold-journal cache for `PERSIST`** (`journal_cache=1`, disabled by default): under the single-writer assumption, skips repeated NFS hot-journal probes once the VFS has observed the retained `-journal` header is zeroed.
 
 The repository also ships **measured validation results**, crash/integrity tests, a Kubernetes PVC usage guide, a migration runbook, and an **OpenClaw 2.x SQLite migration example**.
 
@@ -19,7 +20,7 @@ The repository also ships **measured validation results**, crash/integrity tests
 ```
 sqlite-netvfs/
 ├─ README.zh-CN.md                 # Chinese README
-├─ netvfs.so                       # prebuilt x86_64 Linux .so (sha256 09d10556…f622c156e)
+├─ netvfs.so                       # prebuilt x86_64 Linux .so (sha256 5908c528…d7fa3bca)
 ├─ src/netvfs.c                    # extension source (C)
 ├─ Makefile                        # build / test / bench targets
 ├─ python/sqlite_netvfs.py         # Python loader + pragma presets
@@ -49,7 +50,7 @@ sqlite-netvfs/
 ```bash
 # 1) Use the prebuilt library (Ubuntu 24.04 / glibc; verify checksum)
 sha256sum netvfs.so
-# 09d1055615726ec916f004fc3ee8db521ed074edd52f37f89bff0fcf622c156e  netvfs.so
+# 5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca  netvfs.so
 
 # 2) Or rebuild from source (downloads SQLite 3.45.1 amalgamation headers)
 make
@@ -108,6 +109,7 @@ Safety findings:
 - **Single writer is mandatory.** Two independent NFS clients writing the same DELETE-mode DB produced `disk I/O error` (B wrote 198/200); a second client on a WAL DB failed at `PRAGMA journal_mode=WAL`. EXCLUSIVE holding blocks a second writer with `database is locked`.
 - **WAL is forbidden on shared/RWX mounts.** It is fast only because NFS client page cache buffers writes (0 fsync/txn under `WAL+NORMAL`); `-shm` is process/host local.
 - **No `noac` or `nolock`.** `noac` cut throughput to 0.4–0.7×; `vers=4.1` ≈ `4.2`; `nolock` is rejected by SQLite's network-storage rules.
+- **PERSIST read cost and fixes.** A retained zeroed `-journal` makes SQLite probe the journal header on each read/open; the extension's `journal_cache` removes repeated probes under one writer, and `locking_mode=EXCLUSIVE` removes repeated per-transaction probes with one connection per DB. A fresh process still performs one real probe per DB.
 - **Crash recovery:** 7 single-DB modes × 5 rounds + 4 multi-DB group modes × 3 rounds + 7 real-NFS modes × 4 rounds `kill -9` all passed (`integrity_check=ok`). Power-loss (cut power) is **not** covered.
 
 Full tables and limitations: [`docs/validation-report.md`](docs/validation-report.md).
@@ -118,7 +120,7 @@ Full tables and limitations: [`docs/validation-report.md`](docs/validation-repor
 
 OpenClaw uses Node's `node:sqlite` `DatabaseSync`. [`drivers/ts-sqlite/`](drivers/ts-sqlite/README.md) provides:
 
-- `openOpenClawDatabaseSync(path, opts)` — `DatabaseSync`-shaped facade with OpenClaw filesystem policy, optional inline `netvfs.so` (`file:...?vfs=netvfs`, counters + extension `group=1`), no env vars.
+- `openOpenClawDatabaseSync(path, opts)` — `DatabaseSync`-shaped facade with OpenClaw filesystem policy, optional inline `netvfs.so` (`file:...?vfs=netvfs`, counters, extension `group=1`, `journalCache`), `lockingMode: "EXCLUSIVE"` option, no env vars.
 - `openOpenClawGroupCommitDatabase(path, opts)` — `write(tx => ...)` batches concurrent callbacks into one transaction / one COMMIT, with per-callback `SAVEPOINT` error isolation.
 
 Measured on real NFSv4.2 loopback (Node 24.14.0, SQLite 3.51.2, 8 async writers, `windowMs=2`, `bench/results/nfs-v42.json`):
@@ -128,6 +130,8 @@ Measured on real NFSv4.2 loopback (Node 24.14.0, SQLite 3.51.2, 8 async writers,
 | DELETE+FULL | 91.1 ops/s | 567.2 ops/s (6.2×, p50 13.8 ms) | 0.375 | 584.8 ops/s |
 | PERSIST+FULL | 126.9 ops/s | 718.4 ops/s (5.7×, p50 9.3 ms) | 0.50 | 656.1 ops/s |
 | WAL+NORMAL | 271.0 ops/s | 1,448.1 ops/s (5.3×) | 0 | 1,384.5 ops/s |
+
+OpenClaw-style E2E on the same NFSv4.2 loopback (`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`, 800 sessions × 20 messages, three runs): stock DELETE+FULL does 13.6–14.8 turns/s with 6.1–8.7 ms startup and 0.089–0.159 ms history-read p50. The ported 1+1+1 stack (PERSIST+FULL + driver group commit + `lockingMode: "EXCLUSIVE"` + `netvfs.journalCache=1`) reaches **245.0–261.6 turns/s**, 6.5–7.1 ms startup, 0.060–0.063 ms read p50 and 10.2–14.4 ms deletes, matching or beating stock on every phase while keeping NFS FULL durability. `EXCLUSIVE` and `journalCache` require a single writer (`EXCLUSIVE` also one connection per DB); a fresh process still probes each DB once. Local-hot WAL + snapshot stays fastest at 1,817.8–1,975.5 turns/s, with a 5-DB snapshot cycle of 88.9–113.1 ms mean / 90.7–133.9 ms max and pod-loss RPO ≈ 250 ms + one cycle.
 
 Details, semantics and limits: [`drivers/ts-sqlite/README.md`](drivers/ts-sqlite/README.md) · [中文](drivers/ts-sqlite/README.zh-CN.md).
 
@@ -157,7 +161,7 @@ Data-loss summary (millisecond view):
 
 | Scenario | Process crash (`kill -9`) | Power loss / storage failure | Bad / dirty pages |
 |---|---|---|---|
-| Local hot WAL+NORMAL + 250 ms snapshot loop | 0 ms | RPO ≤250 ms wait + snapshot copy; worst observed ≈307 ms (copy mean 43.5 / max 56.6 ms; last snapshot lag ≈250 ms of writes); power loss not tested | 0 pages |
+| Local hot WAL+NORMAL + 250 ms snapshot loop | 0 ms | Single-DB prototype RPO ≤307 ms worst observed (copy mean 43.5 / max 56.6 ms); 5-DB OpenClaw-style E2E cycle 88.9–113.1 ms mean / 90.7–133.9 ms max, bound ≈250 ms + one cycle (~340–400 ms); power loss not tested | 0 pages |
 | NFS single writer PERSIST/DELETE + FULL / EXCLUSIVE / group commit | 0 ms | not tested | 0 pages |
 | RWO block WAL+FULL or WAL+NORMAL | 0 ms | not tested; WAL+NORMAL loss window on power loss has no ms bound | 0 pages |
 | NFS WAL+NORMAL (single client only, not for RWX) | 0 ms | not quantifiable: 0 fsync/txn, page-cache writeback window can reach seconds | 0 pages (single client) |
@@ -166,7 +170,7 @@ Data-loss summary (millisecond view):
 
 ## OpenClaw 2.x SQLite migration example
 
-OpenClaw's new SQLite mode (shared state DB + per-agent DBs) has its own filesystem policy: local → WAL, NFS/SMB → rollback (`DELETE`), SSHFS → refused. On a real NFSv4.2 mount, its default DELETE path is the slow one; `PERSIST` measured +52% and `EXCLUSIVE` +2.2×, while local-hot + snapshot is the recommended pattern for RWX.
+OpenClaw's new SQLite mode (shared state DB + per-agent DBs) has its own filesystem policy: local → WAL, NFS/SMB → rollback (`DELETE`), SSHFS → refused. On a real NFSv4.2 mount, its default DELETE path is the slow one; `PERSIST` measured +52% and `EXCLUSIVE` +2.2×, and the full ported 1+1+1 stack reaches 245.0–261.6 turns/s versus stock 13.6–14.8 turns/s, while local-hot + snapshot remains the recommended pattern for RWX.
 
 The example project includes a migration guide, preflight and offline migration tools, and Kubernetes manifests:
 
@@ -183,7 +187,7 @@ The example project includes a migration guide, preflight and offline migration 
 - Prebuilt `netvfs.so` was compiled against SQLite 3.45.1 headers on Ubuntu 24.04 x86_64; validate ABI with `make test` against your SQLite version/runtime before rollout.
 - Validation used a **same-host Docker loopback NFSv4.2** endpoint, not a cross-machine network; latency/throughput and failure modes will differ with real network RTT, server restarts and network partitions.
 - Not verified: power-loss durability, RWO block devices (Ceph RBD/Longhorn), cross-host failover/fencing, OpenClaw binary/doctor end-to-end on NFS, `nolock`.
-- `group=1` is experimental and depends on backend sync cost; default `group=0`. `netvfs_config` is process-global; avoid enabling latency injection in production.
+- `group=1` is experimental and depends on backend sync cost; default `group=0`. `journal_cache` and `lockingMode=EXCLUSIVE` assume a single writer (`EXCLUSIVE` also one connection per DB); a fresh process performs one real hot-journal probe per DB before the cache takes effect. `netvfs_config` is process-global; avoid enabling latency injection in production.
 
 ## License
 

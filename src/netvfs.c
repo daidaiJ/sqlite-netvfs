@@ -11,13 +11,20 @@
 **   3. Optional group-commit mode: concurrent xSync() calls from multiple
 **      databases on the same filesystem are coalesced into a single
 **      syncfs(2) per filesystem per batch, cutting sync round trips.
+**   4. Optional journal-cache mode (journal_cache=1): under rollback modes
+**      that keep a persistent journal file (PERSIST/TRUNCATE), remember
+**      whether the journal header is zeroed after commit and answer the
+**      per-read hot-journal existence probe locally. Safe only with a
+**      single-writer deployment; a fresh process performs one real probe
+**      per database before the cache is populated.
 **
 ** SQL functions registered on every connection that loads the extension:
 **   netvfs_stats()            -> JSON text with config + counters
 **   netvfs_reset()            -> zero counters, returns 1
 **   netvfs_config(key, val)   -> set config key, returns new value
 **   netvfs_config(key)        -> read config key
-** Config keys: sync_us, meta_us, write_us, lock_us, window_us, group, serialize
+** Config keys: sync_us, meta_us, write_us, lock_us, window_us, group,
+**              serialize, journal_cache
 */
 #define _GNU_SOURCE
 #include "sqlite3.h"
@@ -46,9 +53,10 @@ typedef struct NetCfg {
   long long window_us;
   long long group;
   long long serialize;
+  long long journal_cache;
 } NetCfg;
 
-static NetCfg g_cfg = { 0, 0, 0, 0, 500, 0, 0 };
+static NetCfg g_cfg = { 0, 0, 0, 0, 500, 0, 0, 0 };
 
 static struct {
   unsigned long long opens;
@@ -64,6 +72,8 @@ static struct {
   unsigned long long sync_fsync;   /* underlying fsync-style sync calls */
   unsigned long long sync_syncfs;  /* underlying syncfs calls (group mode) */
   unsigned long long group_batches;
+  unsigned long long journal_skips; /* cold-journal probes answered from cache */
+  unsigned long long journal_marks; /* journal header state observations */
 } g_cnt;
 
 #define CNT_ADD(field, v) \
@@ -78,6 +88,103 @@ static pthread_mutex_t g_srv_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_leader = 0;
 static unsigned long long g_epoch = 0;
 static NetFile *g_files = NULL;
+
+/*
+** Per-process rollback-journal header cache. Entry cold=1 means the file
+** exists but its first byte is zero (safe to treat as not hot). Entries are
+** populated by observing journal reads/writes through this VFS, so a fresh
+** process always performs at least one real probe per database.
+*/
+typedef struct JournalEntry {
+  char *path;
+  int cold;
+  struct JournalEntry *next;
+} JournalEntry;
+
+static JournalEntry *g_journals = NULL;
+static int g_journal_count = 0;
+static pthread_mutex_t g_jmu = PTHREAD_MUTEX_INITIALIZER;
+#define JOURNAL_CACHE_MAX 256
+
+static int is_journal_path(const char *z) {
+  size_t n;
+  if (!z) return 0;
+  n = strlen(z);
+  return n >= 8 && strcmp(z + n - 8, "-journal") == 0;
+}
+
+static int journal_is_cached_cold(const char *zPath) {
+  JournalEntry *e;
+  int cold = 0;
+  if (!zPath || !CFG_GET(journal_cache)) return 0;
+  pthread_mutex_lock(&g_jmu);
+  for (e = g_journals; e; e = e->next) {
+    if (strcmp(e->path, zPath) == 0) {
+      cold = e->cold;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_jmu);
+  return cold;
+}
+
+static void journal_note_state(const char *zPath, int cold) {
+  JournalEntry *e, **pp;
+  if (!zPath || !CFG_GET(journal_cache)) return;
+  pthread_mutex_lock(&g_jmu);
+  for (e = g_journals; e; e = e->next) {
+    if (strcmp(e->path, zPath) == 0) break;
+  }
+  if (!e) {
+    if (g_journal_count >= JOURNAL_CACHE_MAX) {
+      /* Drop the oldest (tail) entry to keep the cache bounded. */
+      pp = &g_journals;
+      while (*pp && (*pp)->next) pp = &(*pp)->next;
+      if (*pp) {
+        free((*pp)->path);
+        free(*pp);
+        *pp = NULL;
+        g_journal_count--;
+      }
+    }
+    e = (JournalEntry *)calloc(1, sizeof(JournalEntry));
+    if (!e) {
+      pthread_mutex_unlock(&g_jmu);
+      return;
+    }
+    e->path = strdup(zPath);
+    if (!e->path) {
+      free(e);
+      pthread_mutex_unlock(&g_jmu);
+      return;
+    }
+    e->next = g_journals;
+    g_journals = e;
+    g_journal_count++;
+  }
+  e->cold = cold ? 1 : 0;
+  CNT_ADD(journal_marks, 1);
+  pthread_mutex_unlock(&g_jmu);
+}
+
+static void journal_forget(const char *zPath) {
+  JournalEntry *e, **pp;
+  if (!zPath) return;
+  pthread_mutex_lock(&g_jmu);
+  pp = &g_journals;
+  while (*pp) {
+    e = *pp;
+    if (strcmp(e->path, zPath) == 0) {
+      *pp = e->next;
+      free(e->path);
+      free(e);
+      g_journal_count--;
+      break;
+    }
+    pp = &e->next;
+  }
+  pthread_mutex_unlock(&g_jmu);
+}
 
 /* Offset of the wrapped file object inside the allocation given by SQLite. */
 #define NET_OFFSET ((sizeof(NetFile) + 15) & ~(size_t)15)
@@ -347,8 +454,17 @@ static int nxClose(sqlite3_file *pFile) {
 
 static int nxRead(sqlite3_file *pFile, void *zBuf, int iAmt, sqlite3_int64 iOfst) {
   NetFile *nf = (NetFile *)pFile;
+  int rc;
   CNT_ADD(reads, 1);
-  return nf->real->pMethods->xRead(nf->real, zBuf, iAmt, iOfst);
+  rc = nf->real->pMethods->xRead(nf->real, zBuf, iAmt, iOfst);
+  if (is_journal_path(nf->path) && iOfst == 0 && iAmt >= 1) {
+    if (rc == SQLITE_OK) {
+      journal_note_state(nf->path, ((const unsigned char *)zBuf)[0] == 0);
+    } else if (rc == SQLITE_IOERR_SHORT_READ) {
+      journal_note_state(nf->path, 1);
+    }
+  }
+  return rc;
 }
 
 static int nxWrite(sqlite3_file *pFile, const void *zBuf, int iAmt,
@@ -364,6 +480,10 @@ static int nxWrite(sqlite3_file *pFile, const void *zBuf, int iAmt,
     pthread_mutex_lock(&g_mu);
     nf->writes++;
     pthread_mutex_unlock(&g_mu);
+    if (is_journal_path(nf->path)) {
+      int cold = iOfst == 0 && iAmt >= 1 && ((const unsigned char *)zBuf)[0] == 0;
+      journal_note_state(nf->path, cold);
+    }
   }
   return rc;
 }
@@ -377,6 +497,10 @@ static int nxTruncate(sqlite3_file *pFile, sqlite3_int64 size) {
     pthread_mutex_lock(&g_mu);
     nf->writes++;
     pthread_mutex_unlock(&g_mu);
+    if (is_journal_path(nf->path)) {
+      if (size == 0) journal_note_state(nf->path, 1);
+      else journal_forget(nf->path);
+    }
   }
   return rc;
 }
@@ -518,6 +642,7 @@ static int nxDelete(sqlite3_vfs *pVfs, const char *zName, int syncDir) {
   long long mu = CFG_GET(meta_us);
   CNT_ADD(deletes, 1);
   if (mu > 0) sleep_us(mu);
+  if (is_journal_path(zName)) journal_forget(zName);
   return realv->xDelete(realv, zName, syncDir);
 }
 
@@ -525,6 +650,12 @@ static int nxAccess(sqlite3_vfs *pVfs, const char *zName, int flags, int *pResOu
   sqlite3_vfs *realv = (sqlite3_vfs *)pVfs->pAppData;
   long long mu = CFG_GET(meta_us);
   CNT_ADD(accesses, 1);
+  if (flags == SQLITE_ACCESS_EXISTS && is_journal_path(zName) &&
+      journal_is_cached_cold(zName)) {
+    CNT_ADD(journal_skips, 1);
+    *pResOut = 0;
+    return SQLITE_OK;
+  }
   if (mu > 0) sleep_us(mu);
   return realv->xAccess(realv, zName, flags, pResOut);
 }
@@ -651,20 +782,23 @@ static void fn_stats(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   (void)argv;
   z = sqlite3_mprintf(
       "{\"cfg\":{\"sync_us\":%lld,\"meta_us\":%lld,\"write_us\":%lld,"
-      "\"lock_us\":%lld,\"window_us\":%lld,\"group\":%lld,\"serialize\":%lld},"
+      "\"lock_us\":%lld,\"window_us\":%lld,\"group\":%lld,\"serialize\":%lld,"
+      "\"journal_cache\":%lld},"
       "\"cnt\":{\"opens\":%llu,\"deletes\":%llu,\"accesses\":%llu,"
       "\"reads\":%llu,\"writes\":%llu,\"write_bytes\":%llu,"
       "\"truncates\":%llu,\"locks\":%llu,\"unlocks\":%llu,"
       "\"syncs\":%llu,\"sync_fsync\":%llu,\"sync_syncfs\":%llu,"
-      "\"group_batches\":%llu}}",
+      "\"group_batches\":%llu,\"journal_skips\":%llu,"
+      "\"journal_marks\":%llu}}",
       CFG_GET(sync_us), CFG_GET(meta_us), CFG_GET(write_us),
       CFG_GET(lock_us), CFG_GET(window_us), CFG_GET(group),
-      CFG_GET(serialize),
+      CFG_GET(serialize), CFG_GET(journal_cache),
       CNT_GET(opens), CNT_GET(deletes), CNT_GET(accesses),
       CNT_GET(reads), CNT_GET(writes), CNT_GET(write_bytes),
       CNT_GET(truncates), CNT_GET(locks), CNT_GET(unlocks),
       CNT_GET(syncs), CNT_GET(sync_fsync), CNT_GET(sync_syncfs),
-      CNT_GET(group_batches));
+      CNT_GET(group_batches), CNT_GET(journal_skips),
+      CNT_GET(journal_marks));
   n = (int)strlen(z ? z : "");
   sqlite3_result_text(ctx, z, n, sqlite3_free);
 }
@@ -685,6 +819,8 @@ static void fn_reset(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   g_cnt.sync_fsync = 0;
   g_cnt.sync_syncfs = 0;
   g_cnt.group_batches = 0;
+  g_cnt.journal_skips = 0;
+  g_cnt.journal_marks = 0;
   sqlite3_result_int(ctx, 1);
 }
 
@@ -705,6 +841,7 @@ static void fn_config(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     else if (strcmp(k, "window_us") == 0) CFG_SET(window_us, v);
     else if (strcmp(k, "group") == 0) CFG_SET(group, v ? 1 : 0);
     else if (strcmp(k, "serialize") == 0) CFG_SET(serialize, v ? 1 : 0);
+    else if (strcmp(k, "journal_cache") == 0) CFG_SET(journal_cache, v ? 1 : 0);
     else {
       sqlite3_result_error(ctx, "unknown netvfs config key", -1);
       return;
@@ -717,6 +854,7 @@ static void fn_config(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   else if (strcmp(k, "window_us") == 0) v = CFG_GET(window_us);
   else if (strcmp(k, "group") == 0) v = CFG_GET(group);
   else if (strcmp(k, "serialize") == 0) v = CFG_GET(serialize);
+  else if (strcmp(k, "journal_cache") == 0) v = CFG_GET(journal_cache);
   else {
     sqlite3_result_error(ctx, "unknown netvfs config key", -1);
     return;

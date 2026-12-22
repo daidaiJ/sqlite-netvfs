@@ -1,0 +1,766 @@
+{
+  "tool": "drivers/ts-sqlite/bench/openclaw-e2e.ts",
+  "node": "v24.14.0",
+  "platform": "linux-x64",
+  "sqlite": "3.51.2",
+  "params": {
+    "agents": 4,
+    "sessions": 800,
+    "messagesPerSession": 20,
+    "turns": 120,
+    "turnsConcurrency": 8,
+    "reads": 100,
+    "deletes": 15,
+    "deleteBatch": 5,
+    "windowMs": 2,
+    "maxBatch": 64,
+    "snapshotIntervalMs": 250
+  },
+  "note": "OpenClaw-like workload emulation (shared state DB + per-agent DBs; sync DatabaseSync turns vs TS group-commit adapter). The OpenClaw binary itself was not run.",
+  "scenarios": [
+    {
+      "name": "stock_nfs_delete_full",
+      "label": "Stock OpenClaw on NFS: network policy DELETE + FULL, sync DatabaseSync",
+      "storage": "nfs",
+      "journalMode": "DELETE",
+      "synchronous": "FULL",
+      "mode": "sync",
+      "seedMs": 324.673,
+      "startup": {
+        "openAndQuickCheckMs": 7.098,
+        "databases": 5,
+        "sessions": 800,
+        "messages": 16000
+      },
+      "journalModeActual": "delete",
+      "synchronousActual": 2,
+      "lockingModeActual": "normal",
+      "historyRead": {
+        "count": 100,
+        "meanMs": 0.098,
+        "p50Ms": 0.089,
+        "p95Ms": 0.131,
+        "p99Ms": 0.155,
+        "maxMs": 0.426
+      },
+      "turnWrite": {
+        "wallMs": 8804.796,
+        "turns": 120,
+        "statementsPerTurn": 6,
+        "turnsPerSec": 13.6,
+        "statementsPerSec": 81.8,
+        "latency": {
+          "count": 120,
+          "meanMs": 73.359,
+          "p50Ms": 70.159,
+          "p95Ms": 92.832,
+          "p99Ms": 104.23,
+          "maxMs": 219.638
+        }
+      },
+      "deleteHistory": {
+        "count": 15,
+        "meanMs": 13.784,
+        "p50Ms": 13.346,
+        "p95Ms": 17.119,
+        "p99Ms": 17.119,
+        "maxMs": 17.119,
+        "operations": 15,
+        "batchSize": 5,
+        "removedSessions": 75,
+        "removedMessages": 1650,
+        "sessionsPerSec": 362.7
+      },
+      "final": {
+        "integrity": "ok",
+        "sessions": 725,
+        "messages": 14590,
+        "sessionsCountMismatch": 0,
+        "expectedSessions": 725,
+        "expectedMessages": 14590
+      }
+    },
+    {
+      "name": "ported_nfs_persist_full",
+      "label": "Ported policy on NFS: PERSIST + FULL, sync DatabaseSync",
+      "storage": "nfs",
+      "journalMode": "PERSIST",
+      "synchronous": "FULL",
+      "mode": "sync",
+      "seedMs": 272.561,
+      "startup": {
+        "openAndQuickCheckMs": 22.517,
+        "databases": 5,
+        "sessions": 800,
+        "messages": 16000
+      },
+      "journalModeActual": "persist",
+      "synchronousActual": 2,
+      "lockingModeActual": "normal",
+      "historyRead": {
+        "count": 100,
+        "meanMs": 3.12,
+        "p50Ms": 2.413,
+        "p95Ms": 5.154,
+        "p99Ms": 7.739,
+        "maxMs": 7.928
+      },
+      "turnWrite": {
+        "wallMs": 5868.617,
+        "turns": 120,
+        "statementsPerTurn": 6,
+        "turnsPerSec": 20.4,
+        "statementsPerSec": 122.7,
+        "latency": {
+          "count": 120,
+          "meanMs": 48.897,
+          "p50Ms": 48.27,
+          "p95Ms": 60.58,
+          "p99Ms": 74.193,
+          "maxMs": 81.812
+        }
+      },
+      "deleteHistory": {
+        "count": 15,
+        "meanMs": 13.164,
+        "p50Ms": 13.412,
+        "p95Ms": 15.158,
+        "p99Ms": 15.158,
+        "maxMs": 15.158,
+        "operations": 15,
+        "batchSize": 5,
+        "removedSessions": 75,
+        "removedMessages": 1650,
+        "sessionsPerSec": 379.8
+      },
+      "final": {
+        "integrity": "ok",
+        "sessions": 725,
+        "messages": 14590,
+        "sessionsCountMismatch": 0,
+        "expectedSessions": 725,
+        "expectedMessages": 14590
+      }
+    },
+    {
+      "name": "ported_nfs_persist_full_optimized",
+      "label": "Ported on NFS: PERSIST + FULL + EXCLUSIVE + netvfs journal_cache (sync)",
+      "storage": "nfs",
+      "journalMode": "PERSIST",
+      "synchronous": "FULL",
+      "mode": "sync",
+      "seedMs": 214.756,
+      "startup": {
+        "openAndQuickCheckMs": 6.61,
+        "databases": 5,
+        "sessions": 800,
+        "messages": 16000
+      },
+      "journalModeActual": "persist",
+      "synchronousActual": 2,
+      "lockingModeActual": "exclusive",
+      "historyRead": {
+        "count": 100,
+        "meanMs": 0.07,
+        "p50Ms": 0.061,
+        "p95Ms": 0.105,
+        "p99Ms": 0.142,
+        "maxMs": 0.518
+      },
+      "turnWrite": {
+        "wallMs": 3363.094,
+        "turns": 120,
+        "statementsPerTurn": 6,
+        "turnsPerSec": 35.7,
+        "statementsPerSec": 214.1,
+        "latency": {
+          "count": 120,
+          "meanMs": 28.018,
+          "p50Ms": 27.755,
+          "p95Ms": 34.559,
+          "p99Ms": 39.29,
+          "maxMs": 42.543
+        }
+      },
+      "deleteHistory": {
+        "count": 15,
+        "meanMs": 8.075,
+        "p50Ms": 7.735,
+        "p95Ms": 14.922,
+        "p99Ms": 14.922,
+        "maxMs": 14.922,
+        "operations": 15,
+        "batchSize": 5,
+        "removedSessions": 75,
+        "removedMessages": 1650,
+        "sessionsPerSec": 619.2
+      },
+      "final": {
+        "integrity": "ok",
+        "sessions": 725,
+        "messages": 14590,
+        "sessionsCountMismatch": 0,
+        "expectedSessions": 725,
+        "expectedMessages": 14590
+      },
+      "netvfs": {
+        "cfg": {
+          "sync_us": 0,
+          "meta_us": 0,
+          "write_us": 0,
+          "lock_us": 0,
+          "window_us": 500,
+          "group": 0,
+          "serialize": 0,
+          "journal_cache": 1
+        },
+        "cnt": {
+          "opens": 20,
+          "deletes": 0,
+          "accesses": 40,
+          "reads": 1356,
+          "writes": 10296,
+          "write_bytes": 18000552,
+          "truncates": 0,
+          "locks": 40,
+          "unlocks": 20,
+          "syncs": 3033,
+          "sync_fsync": 3033,
+          "sync_syncfs": 0,
+          "group_batches": 0,
+          "journal_skips": 10,
+          "journal_marks": 7875
+        }
+      }
+    },
+    {
+      "name": "ported_nfs_persist_group_commit",
+      "label": "Ported on NFS: PERSIST + FULL + TS driver group commit",
+      "storage": "nfs",
+      "journalMode": "PERSIST",
+      "synchronous": "FULL",
+      "mode": "group",
+      "seedMs": 266.495,
+      "startup": {
+        "openAndQuickCheckMs": 25.473,
+        "databases": 5,
+        "sessions": 800,
+        "messages": 16000
+      },
+      "journalModeActual": "persist",
+      "synchronousActual": 2,
+      "lockingModeActual": "normal",
+      "historyRead": {
+        "count": 100,
+        "meanMs": 3.186,
+        "p50Ms": 2.422,
+        "p95Ms": 6.101,
+        "p99Ms": 12.793,
+        "maxMs": 13.043
+      },
+      "turnWrite": {
+        "wallMs": 682.19,
+        "turns": 120,
+        "statementsPerTurn": 6,
+        "turnsPerSec": 175.9,
+        "statementsPerSec": 1055.4,
+        "latency": {
+          "count": 120,
+          "meanMs": 44.808,
+          "p50Ms": 44.605,
+          "p95Ms": 64.022,
+          "p99Ms": 72.323,
+          "maxMs": 77.329
+        },
+        "groupStats": {
+          "state": {
+            "batches": 15,
+            "commits": 15,
+            "ops": 120,
+            "failedOps": 0,
+            "failedBatches": 0,
+            "maxBatchObserved": 8,
+            "avgBatchSize": 8,
+            "batchLatencyMsMean": 8.857703266666311,
+            "batchLatencyMsMax": 14.3290960000013
+          },
+          "agents": [
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 8.740898066666706,
+              "batchLatencyMsMax": 10.69617599999765
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 10.06096920000006,
+              "batchLatencyMsMax": 15.994066999999632
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 7.921634466666484,
+              "batchLatencyMsMax": 11.658988999999565
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 7.282964866667074,
+              "batchLatencyMsMax": 8.827124999999796
+            }
+          ]
+        }
+      },
+      "deleteHistory": {
+        "count": 15,
+        "meanMs": 13.652,
+        "p50Ms": 13.518,
+        "p95Ms": 16.703,
+        "p99Ms": 16.703,
+        "maxMs": 16.703,
+        "operations": 15,
+        "batchSize": 5,
+        "removedSessions": 75,
+        "removedMessages": 1650,
+        "sessionsPerSec": 366.2
+      },
+      "final": {
+        "integrity": "ok",
+        "sessions": 725,
+        "messages": 14590,
+        "sessionsCountMismatch": 0,
+        "expectedSessions": 725,
+        "expectedMessages": 14590
+      }
+    },
+    {
+      "name": "ported_nfs_persist_group_commit_exclusive",
+      "label": "Ported on NFS: PERSIST + FULL + TS driver group commit + locking_mode=EXCLUSIVE",
+      "storage": "nfs",
+      "journalMode": "PERSIST",
+      "synchronous": "FULL",
+      "mode": "group",
+      "seedMs": 241.021,
+      "startup": {
+        "openAndQuickCheckMs": 22.602,
+        "databases": 5,
+        "sessions": 800,
+        "messages": 16000
+      },
+      "journalModeActual": "persist",
+      "synchronousActual": 2,
+      "lockingModeActual": "exclusive",
+      "historyRead": {
+        "count": 100,
+        "meanMs": 0.072,
+        "p50Ms": 0.065,
+        "p95Ms": 0.086,
+        "p99Ms": 0.153,
+        "maxMs": 0.47
+      },
+      "turnWrite": {
+        "wallMs": 488.513,
+        "turns": 120,
+        "statementsPerTurn": 6,
+        "turnsPerSec": 245.6,
+        "statementsPerSec": 1473.9,
+        "latency": {
+          "count": 120,
+          "meanMs": 32.171,
+          "p50Ms": 31.867,
+          "p95Ms": 45.979,
+          "p99Ms": 53.276,
+          "maxMs": 57.565
+        },
+        "groupStats": {
+          "state": {
+            "batches": 15,
+            "commits": 15,
+            "ops": 120,
+            "failedOps": 0,
+            "failedBatches": 0,
+            "maxBatchObserved": 8,
+            "avgBatchSize": 8,
+            "batchLatencyMsMean": 5.682333599999887,
+            "batchLatencyMsMax": 7.466229000001476
+          },
+          "agents": [
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 5.364433333333485,
+              "batchLatencyMsMax": 7.798621000001731
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 6.298939800000516,
+              "batchLatencyMsMax": 9.146949000001769
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 6.528245466666703,
+              "batchLatencyMsMax": 15.312094000000798
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 6.189233333332716,
+              "batchLatencyMsMax": 9.153462000002037
+            }
+          ]
+        }
+      },
+      "deleteHistory": {
+        "count": 15,
+        "meanMs": 11.689,
+        "p50Ms": 11.566,
+        "p95Ms": 16.278,
+        "p99Ms": 16.278,
+        "maxMs": 16.278,
+        "operations": 15,
+        "batchSize": 5,
+        "removedSessions": 75,
+        "removedMessages": 1650,
+        "sessionsPerSec": 427.8
+      },
+      "final": {
+        "integrity": "ok",
+        "sessions": 725,
+        "messages": 14590,
+        "sessionsCountMismatch": 0,
+        "expectedSessions": 725,
+        "expectedMessages": 14590
+      }
+    },
+    {
+      "name": "ported_nfs_persist_group_commit_full",
+      "label": "Ported 1+1+1 on NFS: PERSIST + FULL + group commit + EXCLUSIVE + netvfs journal_cache",
+      "storage": "nfs",
+      "journalMode": "PERSIST",
+      "synchronous": "FULL",
+      "mode": "group",
+      "seedMs": 187.847,
+      "startup": {
+        "openAndQuickCheckMs": 7.136,
+        "databases": 5,
+        "sessions": 800,
+        "messages": 16000
+      },
+      "journalModeActual": "persist",
+      "synchronousActual": 2,
+      "lockingModeActual": "exclusive",
+      "historyRead": {
+        "count": 100,
+        "meanMs": 0.071,
+        "p50Ms": 0.06,
+        "p95Ms": 0.087,
+        "p99Ms": 0.385,
+        "maxMs": 0.503
+      },
+      "turnWrite": {
+        "wallMs": 465.089,
+        "turns": 120,
+        "statementsPerTurn": 6,
+        "turnsPerSec": 258,
+        "statementsPerSec": 1548.1,
+        "latency": {
+          "count": 120,
+          "meanMs": 30.626,
+          "p50Ms": 30.52,
+          "p95Ms": 43.996,
+          "p99Ms": 47.341,
+          "maxMs": 47.652
+        },
+        "groupStats": {
+          "state": {
+            "batches": 15,
+            "commits": 15,
+            "ops": 120,
+            "failedOps": 0,
+            "failedBatches": 0,
+            "maxBatchObserved": 8,
+            "avgBatchSize": 8,
+            "batchLatencyMsMean": 6.332027799999438,
+            "batchLatencyMsMax": 11.300713999997242
+          },
+          "agents": [
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 5.7191009333335385,
+              "batchLatencyMsMax": 8.913330999999744
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 5.761493933332773,
+              "batchLatencyMsMax": 8.38588399999935
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 5.442978999999953,
+              "batchLatencyMsMax": 8.152808999999252
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 5.261080666667113,
+              "batchLatencyMsMax": 9.085887000001094
+            }
+          ]
+        }
+      },
+      "deleteHistory": {
+        "count": 15,
+        "meanMs": 11.727,
+        "p50Ms": 11.497,
+        "p95Ms": 18.04,
+        "p99Ms": 18.04,
+        "maxMs": 18.04,
+        "operations": 15,
+        "batchSize": 5,
+        "removedSessions": 75,
+        "removedMessages": 1650,
+        "sessionsPerSec": 426.4
+      },
+      "final": {
+        "integrity": "ok",
+        "sessions": 725,
+        "messages": 14590,
+        "sessionsCountMismatch": 0,
+        "expectedSessions": 725,
+        "expectedMessages": 14590
+      },
+      "netvfs": {
+        "cfg": {
+          "sync_us": 0,
+          "meta_us": 0,
+          "write_us": 0,
+          "lock_us": 0,
+          "window_us": 500,
+          "group": 0,
+          "serialize": 0,
+          "journal_cache": 1
+        },
+        "cnt": {
+          "opens": 40,
+          "deletes": 0,
+          "accesses": 80,
+          "reads": 2067,
+          "writes": 13835,
+          "write_bytes": 25821344,
+          "truncates": 0,
+          "locks": 80,
+          "unlocks": 50,
+          "syncs": 3491,
+          "sync_fsync": 3491,
+          "sync_syncfs": 0,
+          "group_batches": 0,
+          "journal_skips": 20,
+          "journal_marks": 10176
+        }
+      }
+    },
+    {
+      "name": "ported_local_hot_snapshot",
+      "label": "Ported shape A: local hot WAL+NORMAL + 250 ms snapshot sidecar to NFS",
+      "storage": "local",
+      "journalMode": "WAL",
+      "synchronous": "NORMAL",
+      "mode": "sync",
+      "seedMs": 81.348,
+      "startup": {
+        "openAndQuickCheckMs": 6.282,
+        "databases": 5,
+        "sessions": 800,
+        "messages": 16000
+      },
+      "journalModeActual": "wal",
+      "synchronousActual": 1,
+      "lockingModeActual": "normal",
+      "historyRead": {
+        "count": 100,
+        "meanMs": 0.08,
+        "p50Ms": 0.065,
+        "p95Ms": 0.11,
+        "p99Ms": 0.301,
+        "maxMs": 0.644
+      },
+      "turnWrite": {
+        "wallMs": 62.81,
+        "turns": 120,
+        "statementsPerTurn": 6,
+        "turnsPerSec": 1910.5,
+        "statementsPerSec": 11463.2,
+        "latency": {
+          "count": 120,
+          "meanMs": 0.381,
+          "p50Ms": 0.09,
+          "p95Ms": 0.151,
+          "p99Ms": 4.427,
+          "maxMs": 23.559
+        }
+      },
+      "snapshot": {
+        "cycles": 2,
+        "snapshots": 10,
+        "meanMs": 96.63633,
+        "maxMs": 103.160214,
+        "errors": []
+      },
+      "deleteHistory": {
+        "count": 15,
+        "meanMs": 0.241,
+        "p50Ms": 0.229,
+        "p95Ms": 0.452,
+        "p99Ms": 0.452,
+        "maxMs": 0.452,
+        "operations": 15,
+        "batchSize": 5,
+        "removedSessions": 75,
+        "removedMessages": 1650,
+        "sessionsPerSec": 20737.6
+      },
+      "final": {
+        "integrity": "ok",
+        "sessions": 725,
+        "messages": 14590,
+        "sessionsCountMismatch": 0,
+        "expectedSessions": 725,
+        "expectedMessages": 14590
+      },
+      "snapshotVerify": {
+        "files": 10,
+        "latestState": "state-000001.db",
+        "integrity": "ok",
+        "sessions": 800
+      }
+    },
+    {
+      "name": "ported_local_rwo_wal",
+      "label": "Reference RWO/local WAL+NORMAL without snapshot",
+      "storage": "local",
+      "journalMode": "WAL",
+      "synchronous": "NORMAL",
+      "mode": "sync",
+      "seedMs": 69.021,
+      "startup": {
+        "openAndQuickCheckMs": 6.151,
+        "databases": 5,
+        "sessions": 800,
+        "messages": 16000
+      },
+      "journalModeActual": "wal",
+      "synchronousActual": 1,
+      "lockingModeActual": "normal",
+      "historyRead": {
+        "count": 100,
+        "meanMs": 0.077,
+        "p50Ms": 0.065,
+        "p95Ms": 0.096,
+        "p99Ms": 0.329,
+        "maxMs": 0.477
+      },
+      "turnWrite": {
+        "wallMs": 43.215,
+        "turns": 120,
+        "statementsPerTurn": 6,
+        "turnsPerSec": 2776.8,
+        "statementsPerSec": 16661,
+        "latency": {
+          "count": 120,
+          "meanMs": 0.358,
+          "p50Ms": 0.084,
+          "p95Ms": 0.128,
+          "p99Ms": 5.203,
+          "maxMs": 23.006
+        }
+      },
+      "deleteHistory": {
+        "count": 15,
+        "meanMs": 0.243,
+        "p50Ms": 0.222,
+        "p95Ms": 0.345,
+        "p99Ms": 0.345,
+        "maxMs": 0.345,
+        "operations": 15,
+        "batchSize": 5,
+        "removedSessions": 75,
+        "removedMessages": 1650,
+        "sessionsPerSec": 20595.6
+      },
+      "final": {
+        "integrity": "ok",
+        "sessions": 725,
+        "messages": 14590,
+        "sessionsCountMismatch": 0,
+        "expectedSessions": 725,
+        "expectedMessages": 14590
+      }
+    }
+  ]
+}

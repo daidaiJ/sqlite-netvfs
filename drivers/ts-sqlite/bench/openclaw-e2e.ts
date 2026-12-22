@@ -29,6 +29,7 @@ interface Args {
   snapshotIntervalMs: number;
   jsonOut: string | null;
   keep: boolean;
+  netvfsSo: string | null;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -48,6 +49,7 @@ function parseArgs(argv: string[]): Args {
     snapshotIntervalMs: 250,
     jsonOut: null,
     keep: false,
+    netvfsSo: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -66,10 +68,11 @@ function parseArgs(argv: string[]): Args {
     else if (a === "--max-batch") args.maxBatch = Number(next());
     else if (a === "--snapshot-interval-ms") args.snapshotIntervalMs = Number(next());
     else if (a === "--json") args.jsonOut = next();
+    else if (a === "--netvfs-so") args.netvfsSo = next();
     else if (a === "--keep") args.keep = true;
     else if (a === "--help" || a === "-h") {
       console.log(
-        "usage: node bench/openclaw-e2e.ts --nfs-dir DIR --local-dir DIR [--agents N] [--sessions N] [--messages-per-session N] [--turns N] [--turns-concurrency N] [--reads N] [--deletes N] [--delete-batch N] [--window-ms N] [--max-batch N] [--snapshot-interval-ms N] [--json FILE] [--keep]",
+        "usage: node bench/openclaw-e2e.ts --nfs-dir DIR --local-dir DIR [--netvfs-so FILE] [--agents N] [--sessions N] [--messages-per-session N] [--turns N] [--turns-concurrency N] [--reads N] [--deletes N] [--delete-batch N] [--window-ms N] [--max-batch N] [--snapshot-interval-ms N] [--json FILE] [--keep]",
       );
       process.exit(0);
     } else {
@@ -230,11 +233,30 @@ function rawDriver(db: AnyDb): SqliteDriver {
 }
 
 function openDb(dbPath: string, kind: "local" | "shared_network", scenario: Scenario, args: Args): AnyDb {
+  if (scenario.netvfs && !args.netvfsSo) {
+    throw new Error(`${scenario.name}: --netvfs-so is required`);
+  }
   const base = {
     storageKind: kind,
     networkJournalMode: scenario.journalMode === "PERSIST" ? ("PERSIST" as const) : ("DELETE" as const),
     synchronous: scenario.synchronous,
     busyTimeoutMs: 30000,
+    lockingMode: scenario.lockingMode,
+    ...(scenario.netvfs
+      ? {
+          netvfs: {
+            soPath: args.netvfsSo!,
+            group: 0 as const,
+            journalCache: scenario.netvfs.journalCache ?? 0,
+            syncUs: 0,
+            metaUs: 0,
+            writeUs: 0,
+            lockUs: 0,
+            windowUs: 500,
+            serialize: 0 as const,
+          },
+        }
+      : {}),
   };
   if (scenario.mode === "group") {
     return openOpenClawGroupCommitDatabase(dbPath, {
@@ -254,6 +276,8 @@ interface Scenario {
   synchronous: "FULL" | "NORMAL";
   mode: "sync" | "group";
   snapshot: boolean;
+  lockingMode?: "NORMAL" | "EXCLUSIVE";
+  netvfs?: { journalCache?: 0 | 1 };
 }
 
 const SCENARIOS: Scenario[] = [
@@ -276,6 +300,17 @@ const SCENARIOS: Scenario[] = [
     snapshot: false,
   },
   {
+    name: "ported_nfs_persist_full_optimized",
+    label: "Ported on NFS: PERSIST + FULL + EXCLUSIVE + netvfs journal_cache (sync)",
+    store: "nfs",
+    journalMode: "PERSIST",
+    synchronous: "FULL",
+    mode: "sync",
+    snapshot: false,
+    lockingMode: "EXCLUSIVE",
+    netvfs: { journalCache: 1 },
+  },
+  {
     name: "ported_nfs_persist_group_commit",
     label: "Ported on NFS: PERSIST + FULL + TS driver group commit",
     store: "nfs",
@@ -283,6 +318,27 @@ const SCENARIOS: Scenario[] = [
     synchronous: "FULL",
     mode: "group",
     snapshot: false,
+  },
+  {
+    name: "ported_nfs_persist_group_commit_exclusive",
+    label: "Ported on NFS: PERSIST + FULL + TS driver group commit + locking_mode=EXCLUSIVE",
+    store: "nfs",
+    journalMode: "PERSIST",
+    synchronous: "FULL",
+    mode: "group",
+    snapshot: false,
+    lockingMode: "EXCLUSIVE",
+  },
+  {
+    name: "ported_nfs_persist_group_commit_full",
+    label: "Ported 1+1+1 on NFS: PERSIST + FULL + group commit + EXCLUSIVE + netvfs journal_cache",
+    store: "nfs",
+    journalMode: "PERSIST",
+    synchronous: "FULL",
+    mode: "group",
+    snapshot: false,
+    lockingMode: "EXCLUSIVE",
+    netvfs: { journalCache: 1 },
   },
   {
     name: "ported_local_hot_snapshot",
@@ -455,6 +511,7 @@ async function runScenario(scenario: Scenario, args: Args, sqliteVersion: string
   };
   result.journalModeActual = String(rawState.prepare("PRAGMA journal_mode").get().journal_mode);
   result.synchronousActual = Number(rawState.prepare("PRAGMA synchronous").get().synchronous);
+  result.lockingModeActual = String(rawState.prepare("PRAGMA locking_mode").get().locking_mode);
 
   // ---- History read: list recent sessions + load one session's last 50 messages ----
   const readLatencies: number[] = [];
@@ -702,6 +759,7 @@ async function runScenario(scenario: Scenario, args: Args, sqliteVersion: string
   ) {
     throw new Error(`${scenario.name}: count mismatch at end`);
   }
+  if (rawState.netvfs) result.netvfs = rawState.netvfsStats();
   await closeAll(handle.state, handle.agents);
   if (scenario.snapshot) {
     result.snapshotVerify = verifyLatestSnapshot(snapDir);
@@ -765,7 +823,8 @@ async function main(): Promise<void> {
       "OpenClaw-like workload emulation (shared state DB + per-agent DBs; sync DatabaseSync turns vs TS group-commit adapter). The OpenClaw binary itself was not run.",
     scenarios: [] as unknown[],
   };
-  for (const scenario of SCENARIOS) {
+  const scenarios = SCENARIOS.filter((s) => !s.netvfs || args.netvfsSo);
+  for (const scenario of scenarios) {
     const entry = await runScenario(scenario, args, sqliteVersion);
     (env.scenarios as unknown[]).push(entry);
     console.error(`done ${scenario.name}`);

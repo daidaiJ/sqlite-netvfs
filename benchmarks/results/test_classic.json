@@ -2,8 +2,8 @@
   "tool": "tests/test_classic.py",
   "python": "3.12.3",
   "sqlite": "3.45.1",
-  "netvfs_so": "/home/extvdiadmin/sqlite-netvfs-project/netvfs.so",
-  "netvfs_so_sha256": "09d1055615726ec916f004fc3ee8db521ed074edd52f37f89bff0fcf622c156e",
+  "netvfs_so": "/tmp/snv-work/netvfs.so",
+  "netvfs_so_sha256": "5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca",
   "platform": "linux",
   "total": 11,
   "passed": 11,
@@ -12,52 +12,52 @@
     {
       "name": "test_acid_commit_rollback",
       "ok": true,
-      "ms": 41.1
+      "ms": 32.9
     },
     {
       "name": "test_savepoints_and_constraints",
       "ok": true,
-      "ms": 35.2
+      "ms": 55.0
     },
     {
       "name": "test_backup_restore",
       "ok": true,
-      "ms": 35.6
+      "ms": 140.9
     },
     {
       "name": "test_online_backup_concurrent_writer",
       "ok": true,
-      "ms": 156.6
+      "ms": 139.3
     },
     {
       "name": "test_vacuum_and_page_size",
       "ok": true,
-      "ms": 262.2
+      "ms": 225.8
     },
     {
       "name": "test_journal_modes_and_checkpoint",
       "ok": true,
-      "ms": 297.5
+      "ms": 294.1
     },
     {
       "name": "test_corruption_detection",
       "ok": true,
-      "ms": 20.5
+      "ms": 17.5
     },
     {
       "name": "test_lock_contention_busy_timeout",
       "ok": true,
-      "ms": 165.1
+      "ms": 166.9
     },
     {
       "name": "test_exclusive_guard",
       "ok": true,
-      "ms": 166.4
+      "ms": 169.2
     },
     {
       "name": "test_group_commit_multithread",
       "ok": true,
-      "ms": 1049.1
+      "ms": 1018.8
     },
     {
       "name": "test_process_crash_recovery",
@@ -71,7 +71,7 @@
         ],
         "rounds": 2
       },
-      "ms": 2095.4
+      "ms": 2093.3
     }
   ]
 }

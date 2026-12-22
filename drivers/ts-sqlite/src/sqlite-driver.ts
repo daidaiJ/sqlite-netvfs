@@ -13,6 +13,8 @@ export interface NetVfsOptions {
   windowUs?: number;
   group?: 0 | 1;
   serialize?: 0 | 1;
+  /** Single-writer journal-header cache (netvfs extension); 0 = off. */
+  journalCache?: 0 | 1;
 }
 
 export interface SqliteDriverOptions {
@@ -34,6 +36,7 @@ const NETVFS_KEYS: Array<[string, keyof Omit<NetVfsOptions, "soPath">]> = [
   ["window_us", "windowUs"],
   ["group", "group"],
   ["serialize", "serialize"],
+  ["journal_cache", "journalCache"],
 ];
 
 function toVfsUri(path: string): string {
@@ -73,6 +76,7 @@ export function configureNetVfs(db: { prepare: (sql: string) => any }, options: 
     window_us: 500,
     group: 0,
     serialize: 0,
+    journal_cache: 0,
   };
   for (const [sqlKey, prop] of NETVFS_KEYS) {
     const value = options[prop] ?? defaults[sqlKey];

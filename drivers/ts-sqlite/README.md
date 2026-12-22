@@ -59,11 +59,12 @@ await gc.close();
 | `storageKind` | auto-detect from `/proc/self/mountinfo` / `statfs` | `local` → `WAL`, `shared_network` → `DELETE`/`PERSIST`, `unsupported` (SSHFS) → throw |
 | `networkJournalMode` | `"DELETE"` (stock OpenClaw) | use `"PERSIST"` for single-writer NFS; measured 145.8 vs 95.8 txn/s on NFSv4.2 |
 | `synchronous` | `NORMAL` for WAL, `FULL` otherwise | SQLite synchronous mode |
+| `lockingMode` | `"NORMAL"` | `"EXCLUSIVE"` keeps the database lock across transactions; single connection per DB only (blocks other connections/processes and snapshot sidecars) |
 | `busyTimeoutMs` | `30000` | `PRAGMA busy_timeout` |
 | `cacheSizeKiB` | `65536` | negative `PRAGMA cache_size` |
 | `tempStore` | `"MEMORY"` | `PRAGMA temp_store` |
 | `foreignKeys` | `true` | `PRAGMA foreign_keys` |
-| `netvfs` | none | `{ soPath, syncUs?, metaUs?, writeUs?, lockUs?, windowUs?, group?, serialize? }`; values are applied via `netvfs_config()` SQL (the extension reads no env vars) |
+| `netvfs` | none | `{ soPath, syncUs?, metaUs?, writeUs?, lockUs?, windowUs?, group?, serialize?, journalCache? }`; values are applied via `netvfs_config()` SQL (the extension reads no env vars) |
 | `windowMs` / `maxBatch` | `2` / `64` | group-commit coalescing window and batch cap |
 | `driverOptions` | `{}` | extra node:sqlite `DatabaseSync` options (`readOnly`, `timeout`, ...) |
 
@@ -76,6 +77,7 @@ await gc.close();
 - Every callback runs inside its own `SAVEPOINT`. If a callback throws, its savepoint is rolled back and only that caller's promise rejects; other callbacks still commit together. If `COMMIT` itself fails, every successful caller in that batch receives the error.
 - Operations in the same batch share one transaction and can see each other's writes (read-your-own-batch); use separate `GroupCommitDatabase` instances if batches need isolation.
 - `netvfs group=1` and driver-level group commit are different layers: `group=1` only coalesces VFS `xSync` calls with `syncfs(2)` across database files in one process; the TS driver merges multiple SQL callbacks into one SQLite transaction/commit. Use `group=0` with the driver's group commit.
+- `netvfs.journalCache=1` is a single-writer optimisation for `PERSIST` journals: the extension remembers when the retained `-journal` header is zeroed and answers `xAccess`-based hot-journal probes locally, avoiding NFS metadata reads on the read path. A fresh process performs one real probe per database before the cache is populated; do not use it with multiple writers or external journal manipulation.
 
 ## Benchmarks
 
@@ -117,23 +119,28 @@ Interpretation:
 
 ## OpenClaw-like end-to-end workload
 
-`bench/openclaw-e2e.ts` models the OpenClaw SQLite mode on the real NFSv4.2 loopback: a shared `state.db` (`sessions`, `messages`, `meta`) plus 4 per-agent DBs (`memory`, `agent_state`), seeded with 600 sessions × 20 messages. Timed phases: startup (open 5 DBs + `quick_check`), history read (100× recent-session list + last 50 messages), 120 agent turns (each turn = 4 state statements + 2 agent statements), and 15 history-delete operations (5 sessions + their messages per transaction). The local-hot scenario runs a separate snapshot sidecar that snapshots all 5 DBs to NFS with `VACUUM INTO` every 250 ms. All scenarios finish with `integrity_check=ok` and exact row-count checks.
+`bench/openclaw-e2e.ts` models the OpenClaw SQLite mode on the real NFSv4.2 loopback: a shared `state.db` (`sessions`, `messages`, `meta`) plus 4 per-agent DBs (`memory`, `agent_state`), seeded with 800 sessions × 20 messages. Timed phases: startup (open 5 DBs + `quick_check`), history read (100× recent-session list + last 50 messages), 120 agent turns (each turn = 4 state statements + 2 agent statements), and 15 history-delete operations (5 sessions + their messages per transaction). The local-hot scenario runs a separate snapshot sidecar that snapshots all 5 DBs to NFS with `VACUUM INTO` every 250 ms. All scenarios finish with `integrity_check=ok` and exact row-count checks.
 
-Source: `bench/results/openclaw-e2e-nfs.json` and `-run2.json` (Node 24.14.0, SQLite 3.51.2, container NFSv4.2 loopback; ranges show two runs):
+Source: `bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json` (Node 24.14.0, SQLite 3.51.2, container NFSv4.2 loopback; ranges show three sequential runs):
 
 | Scenario | Startup (ms) | History read p50 (ms) | Turns/s (p50 ms) | Delete 5-session txn mean (ms) |
 |---|---|---|---|---|
-| Stock NFS: DELETE+FULL, sync `DatabaseSync` | 5.2–5.6 | 0.09–0.10 | 14.8–15.0 (64–66) | 13.7–16.7 |
-| Ported NFS: PERSIST+FULL, sync | 19.1–23.8 | 2.3–2.5 | 19.8–22.6 (43–48) | 10.9–12.4 |
-| Ported NFS: PERSIST+FULL + driver group commit | 21.8–22.6 | 2.2–2.6 | **173.4–173.8** (45) | 12.5–14.3 |
-| Ported local hot (WAL+NORMAL) + snapshot sidecar to NFS | 5.5–5.8 | 0.07–0.09 | **1,790–2,070** (0.11–0.17) | 0.24–0.25 |
-| Local WAL reference (no snapshot, RWO shape) | 5.6–5.7 | 0.07 | 1,693–1,811 (0.10–0.17) | 0.23–0.29 |
+| Stock NFS: DELETE+FULL, sync `DatabaseSync` | 6.1–8.7 | 0.089–0.159 | 13.6–14.8 (66–70) | 13.0–14.6 |
+| Ported NFS: PERSIST+FULL, sync | 22.5–26.9 | 2.277–2.413 | 18.5–20.4 (47–52) | 11.0–13.2 |
+| Ported NFS: PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache` (sync) | 6.6–9.4 | 0.061–0.110 | 32.0–36.2 (26–29) | 8.1–10.8 |
+| Ported NFS: PERSIST+FULL + driver group commit | 21.9–26.7 | 2.422–2.542 | 168.8–175.9 (44–45) | 13.7–16.5 |
+| Ported NFS: PERSIST+FULL + driver group commit + EXCLUSIVE | 21.2–22.6 | 0.064–0.116 | 222.0–258.2 (29–32) | 9.2–12.0 |
+| Ported NFS 1+1+1: PERSIST+FULL + group commit + EXCLUSIVE + netvfs `journal_cache` | 6.5–7.1 | 0.060–0.063 | **245.0–261.6** (30–32) | 10.2–14.4 |
+| Ported local hot (WAL+NORMAL) + snapshot sidecar to NFS | 6.2–6.7 | 0.065–0.070 | **1,817.8–1,975.5** (0.09) | 0.24–0.25 |
+| Local WAL reference (no snapshot, RWO shape) | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8 (0.08–0.09) | 0.24–0.36 |
 
 Observations:
 
-- PERSIST on NFS improves turns by ~34–51% and deletes by ~15–25%, but startup and read-only queries pay extra NFS metadata checks (startup +14–18 ms for 5 DBs; read p50 +2.2 ms vs DELETE). For read-heavy workloads, shape A (local hot) avoids that penalty.
-- Driver group commit raises turn throughput **7.7–11.6× vs stock** (8 concurrent turns → 15 state batches of 8 ops + 15 agent batches of 2 ops for 120 turns) while keeping PERSIST write policy. Sequential delete operations are slightly slower than plain PERSIST because each waits a 2 ms window.
-- The snapshot sidecar measured **88–98 ms mean / 97–106 ms max per cycle** for all 5 DBs on NFS; the latest snapshot verified `integrity_check=ok`. With a 250 ms cycle this implies a pod-loss RPO of roughly 250 ms + cycle time (~350 ms) for multi-DB deployments, compared with ~307 ms for the single-DB snapshot prototype.
+- Root cause of the PERSIST read penalty: PERSIST keeps a zeroed `-journal` file, so SQLite opens and reads its header to check for a hot journal at each read transaction/open. An NFS probe measured read p50 0.010 ms (DELETE) vs 1.037 ms (PERSIST); unlinking the journal on the same connection dropped 1.025 → 0.010 ms, and open + `quick_check` averaged 0.27 vs 2.7 ms per DB. `DELETE` removes the file, leaving a cached negative lookup.
+- `locking_mode=EXCLUSIVE` removes repeated per-transaction locking and hot-journal checks after the first transaction: sync turns rise from 18.5–20.4 to 32.0–36.2 and group-commit turns from 168.8–175.9 to 222.0–258.2, and read p50 drops to 0.06–0.12 ms. Startup still pays one probe per DB (21–23 ms).
+- `netvfs journal_cache=1` removes those startup/read probes once the journal header state has been observed in-process; it needs the extension counters (`journal_skips` = 10/20 per run) and restores startup to 6.5–9.4 ms and read p50 to 0.06 ms. With all three layers (policy + group commit + EXCLUSIVE + journal_cache) startup 6.5–7.1 ms, read p50 0.060–0.063 ms, turns 245.0–261.6/s (≈17–19× stock) and delete 10.2–14.4 ms, matching or beating stock on every phase while keeping NFS FULL durability. The sync variant with EXCLUSIVE + journal_cache also beats stock on writes, reads and deletes.
+- A fresh process still performs one real hot-journal probe per DB; the cache is populated by VFS-observed journal writes/reads in that process. `EXCLUSIVE` and `journal_cache` assume one writer; do not use them with multiple connections per DB, snapshot sidecars, or multiple hosts.
+- The local-hot shape remains fastest overall, but has a different durability contract: the 5-DB snapshot cycle measured **88.9–113.1 ms mean / 90.7–133.9 ms max** across the three runs (latest snapshot `integrity_check=ok`), giving a pod-loss RPO of roughly 250 ms + one cycle (~340–400 ms).
 - This is workload emulation, not the OpenClaw binary; the real `openclaw doctor`/Gateway end-to-end path remains H12.
 
 ## Tests
@@ -143,7 +150,7 @@ node --test test/*.test.ts                       # Node 24
 NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # also runs netvfs tests (Linux)
 ```
 
-Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application and SSHFS rejection, group-commit batching and row integrity, savepoint error isolation, async-callback rejection, clean close/reopen integrity, WAL checkpoint, adapter behavior, inline netvfs counters, and inline `netvfs group=1` syncfs path.
+Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application and SSHFS rejection, group-commit batching and row integrity, savepoint error isolation, async-callback rejection, clean close/reopen integrity, WAL checkpoint, `lockingMode=EXCLUSIVE`, adapter behavior, inline netvfs counters, `journal_cache`, and inline `netvfs group=1` syncfs path.
 
 ## Files
 
@@ -164,4 +171,6 @@ drivers/ts-sqlite/
 - OpenClaw's `sqlite-wal.ts` uses a synchronous `DatabaseSync` API; the group-commit driver requires changing write call sites to `await db.write(tx => ...)` (the synchronous facade remains available for a drop-in swap without group commit).
 - `node:sqlite` is still marked experimental by Node; validate against your Node/OpenClaw version.
 - Group commit is single-process and single-writer. It does not make multi-writer network filesystems safe; keep `replicas: 1`, `Recreate`, and the single-writer constraints from `../../docs/pvc-guide.md`.
+- `lockingMode: "EXCLUSIVE"` holds the database lock across transactions and prevents other connections/processes (including snapshot sidecars) from opening the DB; use it only when each database has exactly one connection.
+- `netvfs.journalCache` relies on the single-writer invariant and caches journal-header state in process memory; a fresh process performs one real hot-journal probe per DB. It skips only journals observed cold through this VFS and never masks a hot/uncommitted journal.
 - Payloads here are small single-row inserts. Multi-statement callbacks work but each batch is still bounded by `maxBatch` and one commit; measure your workload before choosing `windowMs`.

@@ -57,11 +57,12 @@ await gc.close();
 | `storageKind` | 从 `/proc/self/mountinfo` / `statfs` 自动检测 | `local` → `WAL`，`shared_network` → `DELETE`/`PERSIST`，`unsupported`（SSHFS）→ 抛错 |
 | `networkJournalMode` | `"DELETE"`（OpenClaw 原行为） | 单写者 NFS 建议 `"PERSIST"`；真实 NFSv4.2 实测 145.8 vs 95.8 txn/s |
 | `synchronous` | WAL 默认 `NORMAL`，其余 `FULL` | SQLite synchronous 级别 |
+| `lockingMode` | `"NORMAL"` | `"EXCLUSIVE"` 在事务间保持数据库锁；仅限每库单连接（会阻塞其他连接/进程与快照 sidecar） |
 | `busyTimeoutMs` | `30000` | `PRAGMA busy_timeout` |
 | `cacheSizeKiB` | `65536` | 取负设置 `PRAGMA cache_size` |
 | `tempStore` | `"MEMORY"` | `PRAGMA temp_store` |
 | `foreignKeys` | `true` | `PRAGMA foreign_keys` |
-| `netvfs` | 无 | `{ soPath, syncUs?, metaUs?, writeUs?, lockUs?, windowUs?, group?, serialize? }`；参数全部通过 SQL `netvfs_config()` 设置（扩展不读环境变量） |
+| `netvfs` | 无 | `{ soPath, syncUs?, metaUs?, writeUs?, lockUs?, windowUs?, group?, serialize?, journalCache? }`；参数全部通过 SQL `netvfs_config()` 设置（扩展不读环境变量） |
 | `windowMs` / `maxBatch` | `2` / `64` | 组提交聚合窗口与单批上限 |
 | `driverOptions` | `{}` | 透传 node:sqlite `DatabaseSync` 选项（`readOnly`、`timeout` 等） |
 
@@ -74,6 +75,7 @@ await gc.close();
 - 每个回调在自己的 `SAVEPOINT` 中运行。回调抛错只回滚该 savepoint，并只拒绝该调用者的 Promise；其余回调仍一起提交。若 `COMMIT` 本身失败，该批所有成功调用者都收到错误。
 - 同一批的操作共享一个事务，彼此可见对方的写入；若需要批次隔离，请使用独立的 `GroupCommitDatabase` 实例。
 - `netvfs group=1` 与驱动层组提交处于不同层：`group=1` 只在 VFS 层用 `syncfs(2)` 合并进程内多个数据库文件的 `xSync`；TS 驱动把多个 SQL 回调合并成一个 SQLite 事务/提交。两者同时使用时保持 `group=0`。
+- `netvfs.journalCache=1` 是面向 `PERSIST` journal 的单写者优化：扩展记录保留的 `-journal` 头已清零的状态，在读取路径本地应答 `xAccess` 热 journal 探测，避免 NFS 元数据读取。新进程在缓存填充前仍对每个库执行一次真实探测；多写者或外部改写 journal 时勿用。
 
 ## 压测
 
@@ -113,23 +115,28 @@ node bench/bench.ts --rounds 100 --writers 8 --window-ms 2 --max-batch 64 \
 
 ## OpenClaw 风格端到端负载
 
-`bench/openclaw-e2e.ts` 在真实 NFSv4.2 回环上模拟 OpenClaw SQLite 模式：共享 `state.db`（`sessions`、`messages`、`meta`）+ 4 个 per-agent DB（`memory`、`agent_state`），初始 600 个会话 × 20 条消息。计时阶段：启动（打开 5 个库 + `quick_check`）、历史读取（100 次最近会话列表 + 最近 50 条消息）、120 个 agent turn（每 turn 4 条 state 语句 + 2 条 agent 语句）、15 次历史删除（每事务删 5 个会话及其消息）。本地热库场景额外启动独立快照 sidecar 进程，每 250 ms 用 `VACUUM INTO` 把 5 个库快照到 NFS。全部场景以 `integrity_check=ok` 与精确行数校验结束。
+`bench/openclaw-e2e.ts` 在真实 NFSv4.2 回环上模拟 OpenClaw SQLite 模式：共享 `state.db`（`sessions`、`messages`、`meta`）+ 4 个 per-agent DB（`memory`、`agent_state`），初始 800 个会话 × 20 条消息。计时阶段：启动（打开 5 个库 + `quick_check`）、历史读取（100 次最近会话列表 + 最近 50 条消息）、120 个 agent turn（每 turn 4 条 state 语句 + 2 条 agent 语句）、15 次历史删除（每事务删 5 个会话及其消息）。本地热库场景额外启动独立快照 sidecar 进程，每 250 ms 用 `VACUUM INTO` 把 5 个库快照到 NFS。全部场景以 `integrity_check=ok` 与精确行数校验结束。
 
-来源：`bench/results/openclaw-e2e-nfs.json` 与 `-run2.json`（Node 24.14.0、SQLite 3.51.2、容器内 NFSv4.2 回环；范围为两次运行）：
+来源：`bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`（Node 24.14.0、SQLite 3.51.2、容器内 NFSv4.2 回环；范围为三次顺序运行）：
 
 | 场景 | 启动 (ms) | 历史读取 p50 (ms) | Turns/s（p50 ms） | 删除 5 会话事务均值 (ms) |
 |---|---|---|---|---|
-| 原版 NFS：DELETE+FULL，同步 `DatabaseSync` | 5.2–5.6 | 0.09–0.10 | 14.8–15.0（64–66） | 13.7–16.7 |
-| 移植 NFS：PERSIST+FULL，同步 | 19.1–23.8 | 2.3–2.5 | 19.8–22.6（43–48） | 10.9–12.4 |
-| 移植 NFS：PERSIST+FULL + 驱动组提交 | 21.8–22.6 | 2.2–2.6 | **173.4–173.8**（45） | 12.5–14.3 |
-| 移植本地热库（WAL+NORMAL）+ 快照 sidecar 到 NFS | 5.5–5.8 | 0.07–0.09 | **1,790–2,070**（0.11–0.17） | 0.24–0.25 |
-| 本地 WAL 参考（无快照，RWO 形态） | 5.6–5.7 | 0.07 | 1,693–1,811（0.10–0.17） | 0.23–0.29 |
+| 原版 NFS：DELETE+FULL，同步 `DatabaseSync` | 6.1–8.7 | 0.089–0.159 | 13.6–14.8（66–70） | 13.0–14.6 |
+| 移植 NFS：PERSIST+FULL，同步 | 22.5–26.9 | 2.277–2.413 | 18.5–20.4（47–52） | 11.0–13.2 |
+| 移植 NFS：PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache`（同步） | 6.6–9.4 | 0.061–0.110 | 32.0–36.2（26–29） | 8.1–10.8 |
+| 移植 NFS：PERSIST+FULL + 驱动组提交 | 21.9–26.7 | 2.422–2.542 | 168.8–175.9（44–45） | 13.7–16.5 |
+| 移植 NFS：PERSIST+FULL + 驱动组提交 + EXCLUSIVE | 21.2–22.6 | 0.064–0.116 | 222.0–258.2（29–32） | 9.2–12.0 |
+| 移植 NFS 1+1+1：PERSIST+FULL + 驱动组提交 + EXCLUSIVE + netvfs `journal_cache` | 6.5–7.1 | 0.060–0.063 | **245.0–261.6**（30–32） | 10.2–14.4 |
+| 移植本地热库（WAL+NORMAL）+ 快照 sidecar 到 NFS | 6.2–6.7 | 0.065–0.070 | **1,817.8–1,975.5**（0.09） | 0.24–0.25 |
+| 本地 WAL 参考（无快照，RWO 形态） | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8（0.08–0.09） | 0.24–0.36 |
 
 观察：
 
-- NFS 上 PERSIST 让 turns 提升约 34–51%、删除提升约 15–25%，但启动与只读查询要付额外的 NFS 元数据检查（5 个库启动 +14–18 ms；读取 p50 比 DELETE 多约 2.2 ms）。读多写少的负载优先用形态 A（本地热库）。
-- 驱动组提交把 turn 吞吐提升到原版的 **7.7–11.6×**（8 并发 turn → 120 turn 产生 15 个 state 批次×8 操作 + 15 个 agent 批次×2 操作），同时保持 PERSIST 写策略。顺序删除操作比纯 PERSIST 略慢，因为每个操作要等 2 ms 窗口。
-- 快照 sidecar 对全部 5 个库的一轮快照在 NFS 上实测 **均值 88–98 ms / 最大 97–106 ms**；最新快照 `integrity_check=ok`。250 ms 间隔下，多库部署的 Pod 丢失 RPO 约为 250 ms + 单轮快照耗时（~350 ms），单库原型为 ~307 ms。
+- PERSIST 读取惩罚根因：PERSIST 保留清零的 `-journal`，SQLite 每个读事务/打开连接都要打开并读取 journal 头检查热 journal。NFS 探针实测读取 p50 DELETE 0.010 ms vs PERSIST 1.037 ms；同一连接删除 journal 后 1.025 → 0.010 ms，打开 + `quick_check` 平均 0.27 vs 2.7 ms/库。DELETE 删除文件后走缓存负查找。
+- `locking_mode=EXCLUSIVE` 在首个事务后保持锁并跳过重复 per-transaction 锁与热 journal 检查：同步 turns 18.5–20.4 → 32.0–36.2，组提交 turns 168.8–175.9 → 222.0–258.2，读取 p50 降到 0.06–0.12 ms；启动仍需每库一次探测（21–23 ms）。
+- `netvfs journal_cache=1` 在进程内观察到 journal 头状态后跳过启动/读取探测（扩展计数器 `journal_skips` 每次运行 10/20），启动回到 6.5–9.4 ms、读取 p50 0.06 ms。三层叠加（策略 + 组提交 + EXCLUSIVE + journal_cache）启动 6.5–7.1 ms、读取 p50 0.060–0.063 ms、turns 245.0–261.6/s（约为原版 17–19×）、删除 10.2–14.4 ms，各阶段达到或超过原版且保持 NFS FULL 持久性。同步版 EXCLUSIVE + journal_cache 也在写、读、删除上超过原版。
+- 新进程仍对每个库执行一次真实热 journal 探测；缓存由该进程内 VFS 观察到的 journal 读写在内存维护。`EXCLUSIVE` 与 `journal_cache` 均为单写者假设；每库多连接、快照 sidecar 或多主机时勿用。
+- 本地热库形态整体仍最快，但持久性契约不同：三次运行的 5 库快照周期 **均值 88.9–113.1 ms / 最大 90.7–133.9 ms**（最新快照 `integrity_check=ok`），Pod 丢失 RPO 约 250 ms + 单轮（~340–400 ms）。
 - 这是负载模拟，不是 OpenClaw 二进制实测；真实 `openclaw doctor`/Gateway 全链路仍属 H12。
 
 ## 测试
@@ -139,7 +146,7 @@ node --test test/*.test.ts                       # Node 24
 NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # 额外运行 netvfs 测试（Linux）
 ```
 
-覆盖：`DatabaseSync` 接口兼容、OpenClaw 策略/PRAGMA 应用与 SSHFS 拒绝、组提交聚合与行完整性、savepoint 错误隔离、异步回调拒绝、关闭/重开完整性、WAL checkpoint、适配器行为、内联 netvfs 计数器，以及内联 `netvfs group=1` syncfs 路径。
+覆盖：`DatabaseSync` 接口兼容、OpenClaw 策略/PRAGMA 应用与 SSHFS 拒绝、组提交聚合与行完整性、savepoint 错误隔离、异步回调拒绝、关闭/重开完整性、WAL checkpoint、`lockingMode=EXCLUSIVE`、适配器行为、内联 netvfs 计数器、`journal_cache`，以及内联 `netvfs group=1` syncfs 路径。
 
 ## 目录
 
@@ -160,4 +167,6 @@ drivers/ts-sqlite/
 - OpenClaw 的 `sqlite-wal.ts` 使用同步 `DatabaseSync` 接口；启用驱动组提交需要把写调用点改为 `await db.write(tx => ...)`（同步门面仍可直接替换，只是不含组提交）。
 - `node:sqlite` 在 Node 中仍标记为实验特性；请在你的 Node/OpenClaw 版本上复测。
 - 组提交限定单进程、单写者，不会让多写者网络文件系统变安全；继续遵守 `replicas: 1`、`Recreate` 与 `../../docs/zh-CN/pvc-guide.md` 中的单写者约束。
+- `lockingMode: "EXCLUSIVE"` 在事务间保持数据库锁，会阻止其他连接/进程（含快照 sidecar）打开该库；仅当每个库只有一个连接时使用。
+- `netvfs.journalCache` 依赖单写者约束并在进程内缓存 journal 头状态；新进程对每个库执行一次真实热 journal 探测。它只跳过通过本 VFS 观察到已清零的 journal，不会掩盖热/未提交 journal。
 - 压测负载为小行单条插入；多语句回调可用，但每批仍受 `maxBatch` 与一次提交约束，请按实际负载选择 `windowMs`。

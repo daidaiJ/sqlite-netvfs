@@ -7,7 +7,7 @@ All numbers come from the scripts in `scripts/` and raw JSON in `benchmarks/resu
 1. **Latency-injection profile** (single host, `netvfs` injects per-op latency): `sync_us=5000`, `meta_us=1000`, `write_us=10`, `lock_us=200`, `window_us=500`.
 2. **Real NFSv4.2 loopback** (Ubuntu host, Docker containers sharing host kernel): `nfs-server` exporting `/export` (`rw,sync,no_subtree_check,fsid=0,no_root_squash,insecure`) + clients mounted with `vers=4.2,hard,timeo=600,retrans=2`, separate netns per client. Same-host loopback, not cross-machine network.
 
-Host: Ubuntu 24.04, kernel 6.17.0-14-generic, 16 vCPU Xeon Gold 5320, 62 GiB RAM, `/dev/sda2` ext4; Python 3.12.3 bundled SQLite 3.45.1; gcc 13.3.0. Prebuilt `netvfs.so` sha256 `09d1055615726ec916f004fc3ee8db521ed074edd52f37f89bff0fcf622c156e`.
+Host: Ubuntu 24.04, kernel 6.17.0-14-generic, 16 vCPU Xeon Gold 5320, 62 GiB RAM, `/dev/sda2` ext4; Python 3.12.3 bundled SQLite 3.45.1; gcc 13.3.0. Prebuilt `netvfs.so` sha256 `5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca`.
 
 ## 1. Real NFSv4.2 operation latency (`nfs_raw.json`)
 
@@ -140,7 +140,7 @@ The throughput difference is run-to-run noise (disk/scheduling); the point is wr
 | H3 | synchronous levels | simulated + real NFS | FULL/NORMAL compared; power-loss not tested |
 | H4 | batching / group commit | verified | batch rows +92× (sim) / +41× (NFS); group benefits simulation only; NFS keep off |
 | H5 | checkpoint / journal strategy | simulated + real NFS | PERSIST slower in sim, faster on NFS (+52% vs DELETE); checkpoint scan not exhaustive |
-| H6 | locking_mode=EXCLUSIVE | verified | sim +48%; NFS PERSIST 145.8→315.1 (2.2×), DELETE 95.8→259.6 |
+| H6 | locking_mode=EXCLUSIVE | verified + integrated | sim +48%; NFS PERSIST 145.8→315.1 (2.2×), DELETE 95.8→259.6; adapter option + E2E group commit 168.8–175.9→222.0–258.2 turns/s |
 | H7 | page_size | simulated + real NFS | 64K no win for small txns, write amplification |
 | H8 | cache/mmap/temp_store | not A/B'd | fixed cache_size/temp_store in benchmarks; mmap disabled for shared mounts |
 | H9 | busy_timeout / tx modes / multi-writer | partial + two-client race | single-writer and conflicts tested; full concurrent app workload not benchmarked |
@@ -152,17 +152,23 @@ The throughput difference is run-to-run noise (disk/scheduling); the point is wr
 
 ## 11. OpenClaw-style end-to-end workload (emulation)
 
-`drivers/ts-sqlite/bench/openclaw-e2e.ts` (real NFSv4.2 loopback, two runs, source `drivers/ts-sqlite/bench/results/openclaw-e2e-nfs*.json`): shared state DB + 4 per-agent DBs, 600 sessions × 20 messages; timed startup (open 5 DBs + `quick_check`), history read (recent sessions + last 50 messages × 100), 120 turns (4 state + 2 agent statements each, 8 concurrent async), and 15 history deletes (5 sessions + messages per transaction). The local-hot shape adds a separate snapshot sidecar that snapshots all 5 DBs to NFS every 250 ms.
+`drivers/ts-sqlite/bench/openclaw-e2e.ts` (real NFSv4.2 loopback, three sequential runs, sources `drivers/ts-sqlite/bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`): shared state DB + 4 per-agent DBs, 800 sessions × 20 messages; timed startup (open 5 DBs + `quick_check`), history read (recent sessions + last 50 messages × 100), 120 turns (4 state + 2 agent statements each, 8 concurrent async), and 15 history deletes (5 sessions + messages per transaction). The local-hot shape adds a separate snapshot sidecar that snapshots all 5 DBs to NFS every 250 ms.
 
 | Scenario | Startup ms | History read p50 ms | Turns/s (p50 ms) | Delete txn mean ms |
 |---|---|---|---|---|
-| Stock NFS: DELETE+FULL sync | 5.2–5.6 | 0.09–0.10 | 14.8–15.0 (64–66) | 13.7–16.7 |
-| Ported NFS: PERSIST+FULL sync | 19.1–23.8 | 2.3–2.5 | 19.8–22.6 (43–48) | 10.9–12.4 |
-| Ported NFS: PERSIST+FULL + TS driver group commit | 21.8–22.6 | 2.2–2.6 | **173.4–173.8** (45) | 12.5–14.3 |
-| Local hot WAL+NORMAL + snapshot sidecar to NFS | 5.5–5.8 | 0.07–0.09 | **1,790–2,070** (0.11–0.17) | 0.24–0.25 |
-| Local WAL reference (RWO) | 5.6–5.7 | 0.07 | 1,693–1,811 (0.10–0.17) | 0.23–0.29 |
+| Stock NFS: DELETE+FULL sync | 6.1–8.7 | 0.089–0.159 | 13.6–14.8 (66–70) | 13.0–14.6 |
+| Ported NFS: PERSIST+FULL sync | 22.5–26.9 | 2.277–2.413 | 18.5–20.4 (47–52) | 11.0–13.2 |
+| Ported NFS: PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache` sync | 6.6–9.4 | 0.061–0.110 | 32.0–36.2 (26–29) | 8.1–10.8 |
+| Ported NFS: PERSIST+FULL + TS driver group commit | 21.9–26.7 | 2.422–2.542 | 168.8–175.9 (44–45) | 13.7–16.5 |
+| Ported NFS: PERSIST+FULL + group commit + EXCLUSIVE | 21.2–22.6 | 0.064–0.116 | 222.0–258.2 (29–32) | 9.2–12.0 |
+| Ported NFS 1+1+1: PERSIST+FULL + group commit + EXCLUSIVE + netvfs `journal_cache` | 6.5–7.1 | 0.060–0.063 | **245.0–261.6** (30–32) | 10.2–14.4 |
+| Local hot WAL+NORMAL + snapshot sidecar to NFS | 6.2–6.7 | 0.065–0.070 | **1,817.8–1,975.5** (0.09) | 0.24–0.25 |
+| Local WAL reference (RWO) | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8 (0.08–0.09) | 0.24–0.36 |
 
-Snapshot sidecar (all 5 DBs): 88–98 ms mean / 97–106 ms max per cycle; latest snapshot `integrity_check=ok`. With a 250 ms interval the multi-DB pod-loss RPO bound is roughly 250 ms + one cycle (~350 ms). PERSIST improves writes by 34–51% and deletes by 15–25% but adds ~14–18 ms startup and ~2.2 ms read p50 on NFS (journal metadata checks); shape A avoids that. Driver group commit gives 7.7–11.6× turn throughput vs stock; sequential deletes are slightly slower due to the 2 ms window. This is workload emulation of the access pattern, not the OpenClaw binary.
+- Root cause of the PERSIST read penalty: PERSIST retains a zeroed `-journal`, so SQLite opens and reads its header to check for a hot journal on each read transaction/connection open. Probe: read p50 DELETE 0.010 ms vs PERSIST 1.037 ms; unlinking the journal on the same connection dropped 1.025 → 0.010 ms; open + `quick_check` averaged 0.27 vs 2.7 ms per DB.
+- Fixes in the ported stack: `lockingMode: "EXCLUSIVE"` (adapter pragma; holds the lock across transactions) cuts sync turns to 32.0–36.2 and group turns to 222.0–258.2 and read p50 to 0.06–0.12 ms, but startup still probes each DB once (21–23 ms). `netvfs journal_cache=1` caches observed cold journal headers and skips `xAccess` probes (counters: 10 skips sync, 20 skips group per run), restoring startup to 6.5–9.4 ms and read p50 to 0.06 ms. The 1+1+1 combination matches or beats stock on every phase (turns 245.0–261.6/s, ≈17–19× stock) while retaining NFS FULL durability.
+- Both optimisations assume one writer and one connection per DB; a fresh process still performs one real hot-journal probe per DB before caching. No hot journal was masked in a child-process `kill -9` test (hot journal rolled back, `integrity_check=ok`).
+- Snapshot sidecar (all 5 DBs, three runs): 88.9–113.1 ms mean / 90.7–133.9 ms max per cycle; latest snapshot `integrity_check=ok`. With a 250 ms interval the multi-DB pod-loss RPO bound is roughly 250 ms + one cycle (~340–400 ms). This is workload emulation of the access pattern, not the OpenClaw binary.
 
 ## 12. Future validation items
 
@@ -170,7 +176,7 @@ Snapshot sidecar (all 5 DBs): 88–98 ms mean / 97–106 ms max per cycle; lates
 - **Real OpenClaw binary end-to-end**: run `openclaw doctor --fix`, `--full-integrity-check`, `--session-sqlite`, Gateway concurrent sessions, and snapshot restore on the target NFS/PVC (H12).
 - **Route OpenClaw write call sites through the TS group-commit driver**: patch the actual Kysely/sqlite wrapper, verify transaction semantics, and re-run the E2E harness.
 - **Power-loss / NFS server restart / cross-host network** (dm-flakey, server reboot, network partition), RWO block devices (Ceph RBD/Longhorn) latency and `group=1` behavior.
-- **Read-side journal overhead**: root cause confirmed with an NFS probe. Under `PERSIST` the `-journal` file stays after commit, so SQLite must open and read its header at each read transaction to check for a hot journal; under `DELETE` the file is absent and the lookup is a cached negative. Same DB, read p50: DELETE 0.010 ms, PERSIST 1.037 ms; after unlinking the journal on the same connection it dropped 1.025 → 0.010 ms; open + `quick_check` averaged 0.27 vs 2.7 ms per database. Mitigations (for example avoiding the hot-journal probe on read connections) remain to be evaluated.
+- **Read-side journal overhead**: root cause confirmed and mitigated in the ported stack (`lockingMode: "EXCLUSIVE"` + `netvfs journal_cache=1`; see §11). Remaining: first hot-journal probe per DB after a process restart still requires one real NFS probe (cache is in-process); validate the optimisation against the real OpenClaw call sites and other NFS server/client implementations.
 
 ## Limits
 

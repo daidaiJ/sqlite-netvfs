@@ -126,17 +126,20 @@ The gain comes from sharing one COMMIT across multiple concurrent writers, not f
 
 ### 3.5 End-to-end workload comparison (OpenClaw SQLite-mode emulation)
 
-`drivers/ts-sqlite/bench/openclaw-e2e.ts` builds a representative OpenClaw SQLite-mode workload: shared `state.db` (sessions/messages/meta) + 4 per-agent DBs, seeded with 600 sessions × 20 messages. Timed phases: startup (open 5 DBs + `quick_check`), history reads (recent-session list + last 50 messages of one session, 100 times), 120 turns (4 state statements + 2 agent statements each, 8 concurrent async), and 15 history-delete operations (5 sessions + their messages per transaction). Ranges from two runs on the real NFSv4.2 loopback (`drivers/ts-sqlite/bench/results/openclaw-e2e-nfs.json`, `-run2.json`):
+`drivers/ts-sqlite/bench/openclaw-e2e.ts` builds a representative OpenClaw SQLite-mode workload: shared `state.db` (sessions/messages/meta) + 4 per-agent DBs, seeded with 800 sessions × 20 messages. Timed phases: startup (open 5 DBs + `quick_check`), history reads (recent-session list + last 50 messages of one session, 100 times), 120 turns (4 state statements + 2 agent statements each, 8 concurrent async), and 15 history-delete operations (5 sessions + their messages per transaction). Ranges from three sequential runs on the real NFSv4.2 loopback (`drivers/ts-sqlite/bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`):
 
 | Scenario | Startup ms | History read p50 ms | Turns/s (p50 ms) | Delete 5-session txn mean ms |
 |---|---|---|---|---|
-| Stock NFS: DELETE+FULL, sync `DatabaseSync` | 5.2–5.6 | 0.09–0.10 | 14.8–15.0 (64–66) | 13.7–16.7 |
-| Ported NFS: PERSIST+FULL, sync | 19.1–23.8 | 2.3–2.5 | 19.8–22.6 (43–48) | 10.9–12.4 |
-| Ported NFS: PERSIST+FULL + TS driver group commit | 21.8–22.6 | 2.2–2.6 | **173.4–173.8** (45) | 12.5–14.3 |
-| Ported local hot WAL+NORMAL + snapshot sidecar to NFS | 5.5–5.8 | 0.07–0.09 | **1,790–2,070** (0.11–0.17) | 0.24–0.25 |
-| Local WAL reference (RWO shape) | 5.6–5.7 | 0.07 | 1,693–1,811 (0.10–0.17) | 0.23–0.29 |
+| Stock NFS: DELETE+FULL, sync `DatabaseSync` | 6.1–8.7 | 0.089–0.159 | 13.6–14.8 (66–70) | 13.0–14.6 |
+| Ported NFS: PERSIST+FULL, sync | 22.5–26.9 | 2.277–2.413 | 18.5–20.4 (47–52) | 11.0–13.2 |
+| Ported NFS: PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache`, sync | 6.6–9.4 | 0.061–0.110 | 32.0–36.2 (26–29) | 8.1–10.8 |
+| Ported NFS: PERSIST+FULL + TS driver group commit | 21.9–26.7 | 2.422–2.542 | 168.8–175.9 (44–45) | 13.7–16.5 |
+| Ported NFS: PERSIST+FULL + group commit + EXCLUSIVE | 21.2–22.6 | 0.064–0.116 | 222.0–258.2 (29–32) | 9.2–12.0 |
+| Ported NFS 1+1+1: PERSIST+FULL + group commit + EXCLUSIVE + netvfs `journal_cache` | 6.5–7.1 | 0.060–0.063 | **245.0–261.6** (30–32) | 10.2–14.4 |
+| Ported local hot WAL+NORMAL + snapshot sidecar to NFS | 6.2–6.7 | 0.065–0.070 | **1,817.8–1,975.5** (0.09) | 0.24–0.25 |
+| Local WAL reference (RWO shape) | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8 (0.08–0.09) | 0.24–0.36 |
 
-Takeaways: PERSIST improves writes by 34–51% and deletes by 15–25%, but read-only queries and startup pay extra NFS metadata checks (~2.2 ms per read p50, ~19 ms startup for 5 DBs); shape A wins for read-heavy workloads. Driver group commit raises turn throughput to 7.7–11.6× stock, while sequential deletes are slightly slower because of the 2 ms coalescing window. The snapshot sidecar's full 5-DB cycle measured 88–98 ms mean / 97–106 ms max, giving a multi-DB pod-loss RPO of roughly 250 ms + one cycle (~350 ms). This is workload emulation, not the OpenClaw binary; the full `openclaw doctor` path remains H12.
+Takeaways: the slow path was PERSIST read/startup, where the retained `-journal` triggers an NFS hot-journal probe on every read transaction (probe: DELETE read p50 0.010 ms vs PERSIST 1.037 ms; unlinking the journal on the same connection dropped 1.025→0.010 ms). Integrating `locking_mode=EXCLUSIVE` in the adapter raises group-commit turns from 168.8–175.9 to 222.0–258.2 and cuts read p50 to 0.06–0.12 ms; extension `netvfs journal_cache=1` caches cold journal headers and restores startup to 6.5–9.4 ms and read p50 to 0.06 ms (single writer, one connection per DB; a fresh process still probes once per DB). The 1+1+1 combination runs startup 6.5–7.1 ms, turns 245.0–261.6/s (≈17–19× stock), delete 10.2–14.4 ms, meeting or beating stock on every phase while keeping NFS FULL durability. Snapshot sidecar: 88.9–113.1 ms mean / 90.7–133.9 ms max per 5-DB cycle, giving a multi-DB pod-loss RPO of roughly 250 ms + one cycle (~340–400 ms). This is workload emulation, not the OpenClaw binary; the full `openclaw doctor` path remains H12.
 
 ---
 

@@ -9,6 +9,7 @@
 - **存储延迟建模**（`sync_us`、`meta_us`、`write_us`、`lock_us`，可选串行化服务端模型）：在接触生产存储前验证 PRAGMA 与事务策略。
 - **VFS 操作与字节计数**（`opens`、`deletes`、`reads`、`writes`、`write_bytes`、`syncs`、`fsync`、`syncfs`、`locks` 等），可通过 SQL 查询，用于量化每事务的 RPC 放大和写放大。
 - **可选的 `syncfs(2)` 组提交**（同一进程内的多个数据库；默认关闭，先在目标存储上评估）。
+- **可选的 `PERSIST` 冷 journal 缓存**（`journal_cache=1`，默认关闭）：在单写者假设下，VFS 观察到保留的 `-journal` 头已清零后，跳过重复的 NFS 热 journal 探测。
 
 仓库同时提供**实测验证结果**、崩溃/完整性测试、Kubernetes PVC 使用指南、迁移手册，以及 **OpenClaw 2.x SQLite 迁移示例**。
 
@@ -19,7 +20,7 @@
 ```
 sqlite-netvfs/
 ├─ README.md / README.zh-CN.md    # 英文 / 中文说明
-├─ netvfs.so                       # 预编译 x86_64 Linux .so（sha256 09d10556…f622c156e）
+├─ netvfs.so                       # 预编译 x86_64 Linux .so（sha256 5908c528…d7fa3bca）
 ├─ src/netvfs.c                    # 扩展源码（C）
 ├─ Makefile                        # 构建 / 测试 / 压测目标
 ├─ python/sqlite_netvfs.py         # Python 加载器 + PRAGMA 预设
@@ -49,7 +50,7 @@ sqlite-netvfs/
 ```bash
 # 1) 使用预编译库（Ubuntu 24.04 / glibc；先校验 sha256）
 sha256sum netvfs.so
-# 09d1055615726ec916f004fc3ee8db521ed074edd52f37f89bff0fcf622c156e  netvfs.so
+# 5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca  netvfs.so
 
 # 2) 或从源码重建（会下载 SQLite 3.45.1 amalgamation 头文件）
 make
@@ -108,6 +109,7 @@ SELECT netvfs_reset();
 - **必须单写者。** 两个独立 NFS 客户端并发写同一个 DELETE 库时出现 `disk I/O error`（B 写入 198/200）；WAL 库第二个客户端在 `PRAGMA journal_mode=WAL` 失败；EXCLUSIVE 持锁时第二写者被 `database is locked` 拒绝。
 - **共享/RWX 挂载禁用 WAL。** WAL 之所以快，是因为 NFS 客户端页缓存缓冲了写入（`WAL+NORMAL` 每事务 0 次 fsync）；`-shm` 只在进程/主机本地有效。
 - **不要用 `noac` 或 `nolock`。** `noac` 吞吐降到 0.4–0.7×；`vers=4.1` ≈ `4.2`；`nolock` 被 SQLite 的网络存储规则拒绝。
+- **PERSIST 读开销与修复。** 保留的清零 `-journal` 会让 SQLite 每次读取/打开都探测 journal 头；扩展的 `journal_cache` 在单写者下消除重复探测，`locking_mode=EXCLUSIVE` 在每库单连接下消除每事务重复探测。新进程对每个库仍执行一次真实探测。
 - **崩溃恢复：** 7 种单库模式 × 5 轮 + 4 种多库组提交模式 × 3 轮 + 7 种真实 NFS 模式 × 4 轮 `kill -9` 全部通过（`integrity_check=ok`）。**未覆盖断电**。
 
 完整表格与限制见 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md)。
@@ -118,7 +120,7 @@ SELECT netvfs_reset();
 
 OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sqlite/`](drivers/ts-sqlite/README.zh-CN.md) 提供：
 
-- `openOpenClawDatabaseSync(path, opts)`：与 `DatabaseSync` 同形的同步门面，套用 OpenClaw 文件系统策略；可选内联 `netvfs.so`（`file:...?vfs=netvfs`、计数器与扩展 `group=1`），不读环境变量。
+- `openOpenClawDatabaseSync(path, opts)`：与 `DatabaseSync` 同形的同步门面，套用 OpenClaw 文件系统策略；可选内联 `netvfs.so`（`file:...?vfs=netvfs`、计数器、扩展 `group=1`、`journalCache`）与 `lockingMode: "EXCLUSIVE"` 选项，不读环境变量。
 - `openOpenClawGroupCommitDatabase(path, opts)`：`write(tx => ...)` 把并发回调合并为一个事务/一次 COMMIT，每个回调带独立 `SAVEPOINT` 做错误隔离。
 
 真实 NFSv4.2 回环实测（Node 24.14.0、SQLite 3.51.2、8 个异步写者、`windowMs=2`，`bench/results/nfs-v42.json`）：
@@ -128,6 +130,8 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 | DELETE+FULL | 91.1 ops/s | 567.2 ops/s（6.2×，p50 13.8 ms） | 0.375 | 584.8 ops/s |
 | PERSIST+FULL | 126.9 ops/s | 718.4 ops/s（5.7×，p50 9.3 ms） | 0.50 | 656.1 ops/s |
 | WAL+NORMAL | 271.0 ops/s | 1,448.1 ops/s（5.3×） | 0 | 1,384.5 ops/s |
+
+同一 NFSv4.2 回环上的 OpenClaw 风格端到端负载（`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`，800 会话×20 消息，三次运行）：原版 DELETE+FULL 为 13.6–14.8 turns/s、启动 6.1–8.7 ms、历史读取 p50 0.089–0.159 ms。移植版 1+1+1 组合（PERSIST+FULL + 驱动组提交 + `lockingMode: "EXCLUSIVE"` + `netvfs.journalCache=1`）达到 **245.0–261.6 turns/s**、启动 6.5–7.1 ms、读取 p50 0.060–0.063 ms、删除 10.2–14.4 ms，各阶段达到或超过原版并保持 NFS FULL 持久性。`EXCLUSIVE` 与 `journalCache` 要求单写者（`EXCLUSIVE` 还要求每库单连接）；新进程仍对每个库探测一次。本地热库 WAL + 快照仍最快：1,817.8–1,975.5 turns/s，5 库快照周期均值 88.9–113.1 ms / 最大 90.7–133.9 ms，Pod 丢失 RPO ≈ 250 ms + 单轮。
 
 语义、限制与完整数据：[`drivers/ts-sqlite/README.zh-CN.md`](drivers/ts-sqlite/README.zh-CN.md) · [English](drivers/ts-sqlite/README.md)。
 
@@ -157,7 +161,7 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 
 | 场景 | 进程崩溃（`kill -9`） | 断电 / 存储故障 | 坏页 / 脏页 |
 |---|---|---|---|
-| 本地热库 WAL+NORMAL + 250 ms 快照循环 | 0 ms | RPO = 250 ms 等待 + 快照拷贝，最坏观测 ≈307 ms（拷贝 mean 43.5 / max 56.6 ms；最后快照滞后 ≈250 ms 写入量）；断电未测 | 0 页 |
+| 本地热库 WAL+NORMAL + 250 ms 快照循环 | 0 ms | 单库原型最坏观测 RPO ≤307 ms（拷贝 mean 43.5 / max 56.6 ms）；5 库 OpenClaw 风格 E2E 周期均值 88.9–113.1 ms / 最大 90.7–133.9 ms，上界 ≈250 ms + 单轮（~340–400 ms）；断电未测 | 0 页 |
 | NFS 单写者 PERSIST/DELETE + FULL / EXCLUSIVE / 组提交 | 0 ms | 未测 | 0 页 |
 | RWO 块设备 WAL+FULL 或 WAL+NORMAL | 0 ms | 未测；WAL+NORMAL 断电丢失窗口没有毫秒级上界 | 0 页 |
 | NFS WAL+NORMAL（仅单客户端，禁用于 RWX） | 0 ms | 无法量化：每事务 0 次 fsync，页缓存回写窗口可达秒级 | 0 页（单客户端） |
@@ -166,7 +170,7 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 
 ## OpenClaw 2.x SQLite 迁移示例
 
-OpenClaw 新版 SQLite 模式（共享 state 库 + 每 agent 独立库）有自己的文件系统策略：本地 → WAL，NFS/SMB → rollback（`DELETE`），SSHFS → 拒绝。在真实 NFSv4.2 挂载上，其默认 DELETE 路径最慢；实测 `PERSIST` +52%、`EXCLUSIVE` +2.2×，而 RWX 推荐“本地热库 + 快照”。
+OpenClaw 新版 SQLite 模式（共享 state 库 + 每 agent 独立库）有自己的文件系统策略：本地 → WAL，NFS/SMB → rollback（`DELETE`），SSHFS → 拒绝。在真实 NFSv4.2 挂载上，其默认 DELETE 路径最慢；实测 `PERSIST` +52%、`EXCLUSIVE` +2.2×，移植版 1+1+1 组合达到 245.0–261.6 turns/s（原版 13.6–14.8 turns/s），而 RWX 推荐“本地热库 + 快照”。
 
 示例项目包含迁移指南、预检与离线迁移工具、Kubernetes 清单：
 
@@ -183,7 +187,7 @@ OpenClaw 新版 SQLite 模式（共享 state 库 + 每 agent 独立库）有自�
 - 预编译 `netvfs.so` 基于 Ubuntu 24.04 x86_64 上的 SQLite 3.45.1 头文件编译；上线前请用 `make test` 在你的运行环境验证 ABI。
 - 验证使用**同主机 Docker 回环 NFSv4.2** 端点，不是跨机网络；真实网络 RTT、服务端重启与网络分区下的延迟/吞吐和故障模式会不同。
 - 未验证：断电持久性、RWO 块设备（Ceph RBD/Longhorn）、跨主机故障切换/fencing、OpenClaw 二进制/doctor 在 NFS 上的端到端链路、`nolock`。
-- `group=1` 为实验项，取决于后端同步成本；默认 `group=0`。`netvfs_config` 为进程级全局配置；生产环境不要开启延迟注入。
+- `group=1` 为实验项，取决于后端同步成本；默认 `group=0`。`journal_cache` 与 `lockingMode=EXCLUSIVE` 假设单写者（`EXCLUSIVE` 还要求每库单连接）；新进程在缓存生效前对每个库执行一次真实热 journal 探测。`netvfs_config` 为进程级全局配置；生产环境不要开启延迟注入。
 
 ## 许可证
 
