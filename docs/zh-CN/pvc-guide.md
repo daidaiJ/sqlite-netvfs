@@ -31,6 +31,7 @@ python3 examples/openclaw-migration/tools/openclaw_preflight.py /data
 - 备选：Litestream/LTX sidecar 做持续复制。
 - 清单示例：`examples/k8s/local-hot-snapshot.yaml`（通用）以及 `examples/openclaw-migration/k8s/openclaw-local-hot-snapshot.yaml`。
 - 权衡：RPO = 快照间隔 + 拷贝耗时（250 ms + 均值 43.5 ms / 最大 56.6 ms；非优雅 Pod 丢失时最坏观测 ≤307 ms）；`emptyDir` 随 Pod 调度迁移丢失，必须测试恢复路径；全量快照成本 = 整库大小 × 频率。
+- 按需模式：将 `SNAPSHOT_INTERVAL` 设为 `0` 可关闭周期快照，sidecar 仅在收到 `SIGUSR1` 和优雅退出（`SIGTERM`/`SIGINT`）时发布快照。它去掉周期快照开销，代价是 RPO 变为距上次发布快照的时间；只有能接受强杀后丢失上次快照之后写入的部署才适用。
 
 ### B. RWX / NFS 上直接运行 live SQLite（仅单写者）
 

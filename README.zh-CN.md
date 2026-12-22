@@ -138,7 +138,18 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 
 跨节点 k3s 验证是部署基线（`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`）：Ubuntu 节点 `10.254.254.105` 提供 NFSv4.2，Pod 固定调度在 CentOS worker `10.254.254.103`，连续 8 次运行，全部 `integrity_check=ok`。原版 OpenClaw NFS 基线（DELETE+FULL、同步 `DatabaseSync`）为 34.3–114.6 turns/s（中位 80.3，波动大）；`PERSIST+FULL` 42.5–77.2（51.1，约 0.64×）；`PERSIST+FULL+EXCLUSIVE+journal_cache` 87.7–130.2（102.2，约 1.3×）；驱动组提交 161.9–688.5（465.2，约 5.8×）；组提交 + `EXCLUSIVE` 425.7–1090.6（687.1，约8.6×）；直连 NFS 全优化 425.3–1000.5（603.5，约 7.5×）；本地热库 WAL+NORMAL + 250 ms 快照 1,706.8–2,357.6（2,102.2，约 26×）；**1+1+1 全优化叠加（本地热库 + 组提交 `windowMs=0` + `netvfs.so` + 250 ms 快照）2,332.2–2,765.9（2,518.2，约 31×）**。运行间波动较大，请使用中位数与范围。完整矩阵与分层指南：[`docs/zh-CN/adoption-guide.md`](docs/zh-CN/adoption-guide.md) 及 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md) §12。
 
-**相对本地 SQLite 的性能开销：** 同一跨节点实验里，Pod 本地无快照 `WAL+NORMAL` 参考中位 3,418.6 turns/s（约 43× 原版 NFS 基线）；`1+1+1` 全优化叠加中位 2,518.2 turns/s（约 31×），约为本地无快照性能的 74%（衰减约 26%），同时提供 PVC 持久化、在线快照与恢复能力（Pod 丢失 RPO ≈ 250 ms + 单轮快照周期，中位上界约 305 ms，最坏观测约 370 ms）。带 PVC 持久化的全优化方案保住了本地 SQLite 约四分之三的吞吐。
+**相对本地 SQLite 的端到端实测：** 同一跨节点实验里，Pod 本地无快照 `WAL+NORMAL` 参考中位 3,418.6 turns/s（约 43× 原版 NFS 基线）；`1+1+1` 全优化叠加中位 2,518.2 turns/s（约 31×），约为该本地参考的 74%（低约 26%），同时提供 PVC 持久化与快照恢复（Pod 丢失 RPO ≈ 250 ms + 单轮快照周期，中位上界约 305 ms，最坏观测约 370 ms）。这组数字是端到端场景对比，不是纯快照 A/B：本地参考使用同步驱动，没有组提交、扩展和快照，且运行间波动大（1,496.3–3,525.9）；差距不能全部归因于快照。独立的本地快照 A/B（`benchmarks/results/snapshot.json`）中，开启 250 ms 定期快照的写入 32,380.7 tps，无快照 26,369.1 tps，定期快照未显示吞吐回归；跨节点 E2E 的写阶段仅约 43–51 ms，250 ms 周期快照在计时窗口内未触发，快照耗时与吞吐也无明显相关。
+
+**全异步/按需快照模式：** 快照 sidecar 本就是独立进程，不阻塞写事务；如果需要完全去掉周期定时器，将 `SNAPSHOT_INTERVAL` 设为 `0`（K8s 示例与 E2E `--snapshot-interval-ms 0` 均支持）。此时 sidecar 只在收到 `SIGUSR1`（E2E 为 IPC `snapshot`）或优雅退出（`SIGTERM`/`SIGINT`）时发布快照；RPO 变为距上次快照的时间，强杀进程可能丢失上次快照之后的全部写入。
+
+同步策略可类比 MySQL 的 WAL/binlog 刷盘选项，但每档约束以 SQLite 语义为准：
+
+| 模式 | 配置 | 类比 | 实际持久性边界 |
+|---|---|---|---|
+| 提交同步 + 周期快照 | 热库 `synchronous=FULL`；`SNAPSHOT_INTERVAL=250ms` | 类似 `innodb_flush_log_at_trx_commit=1` + 周期全量备份 | 进程崩溃不丢本地已提交事务；PVC RPO ≈ 间隔 + 拷贝；断电取决于本地盘与快照 `fsync` |
+| 当前默认（组提交 + 周期快照） | 热库 `WAL+NORMAL`；`SNAPSHOT_INTERVAL=250ms` | 类似 `innodb_flush_log_at_trx_commit=2` + 周期备份 | `kill -9` 不丢已提交；突然断电可能丢失最近本地提交；PVC RPO ≈ 250 ms + 单轮 |
+| 全异步/按需快照 | `SNAPSHOT_INTERVAL=0`；`SIGUSR1` 或优雅退出触发 | 类似 `=0`/按需刷盘 | 强杀丢失上次快照之后的全部写入；优雅退出发布最终快照 |
+| 异步 WAL 段复制（**未实现**） | 持续上传本地 WAL 段 + 周期基线快照 | 类似 binlog 异步复制 / 调整 `sync_binlog` | 设计目标是把 RPO 压到上传间隔；需实现背压、尾部重放与恢复演练 |
 
 语义、限制与完整数据：[`drivers/ts-sqlite/README.zh-CN.md`](drivers/ts-sqlite/README.zh-CN.md) · [English](drivers/ts-sqlite/README.md)。
 

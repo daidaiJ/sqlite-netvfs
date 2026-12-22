@@ -31,6 +31,7 @@ python3 examples/openclaw-migration/tools/openclaw_preflight.py /data
 - Alternatives: Litestream/LTX sidecar for continuous replication.
 - Manifest example: `examples/k8s/local-hot-snapshot.yaml` (generic) and `examples/openclaw-migration/k8s/openclaw-local-hot-snapshot.yaml`.
 - Trade-offs: RPO = snapshot interval + copy time (250 ms + 43.5 ms mean / 56.6 ms max; ≤307 ms worst observed on ungraceful pod loss); `emptyDir` is lost on pod relocation, so restore path must be tested; snapshots cost full DB size × frequency if using full backups.
+- On-demand mode: set `SNAPSHOT_INTERVAL=0` to disable periodic snapshots; the sidecar publishes only on `SIGUSR1` and on graceful exit (`SIGTERM`/`SIGINT`). This removes periodic snapshot work at the cost of unbounded RPO (time since the last published snapshot), so use it only when the deployment accepts losing writes after the last snapshot on a hard kill.
 
 ### B. RWX / NFS live SQLite (single writer only)
 

@@ -18,8 +18,11 @@ metadata:
   name: sqlite-snapshot-loop
 data:
   snapshot_loop.py: |
-    import glob, os, sqlite3, time
+    import glob, os, signal, sqlite3, threading
 
+    # SNAPSHOT_INTERVAL > 0: periodic snapshots.
+    # SNAPSHOT_INTERVAL=0: on-demand mode (no timer); snapshot on SIGUSR1 and
+    # on graceful exit (SIGTERM/SIGINT). RPO equals time since the last snapshot.
     SRC = os.environ.get("DB_PATH", "/hot/app.db")
     OUT = os.environ.get("SNAPSHOT_DIR", "/snapshots")
     INTERVAL = float(os.environ.get("SNAPSHOT_INTERVAL", "0.25"))
@@ -35,7 +38,14 @@ data:
                 pass
         return max(nums) + 1 if nums else 0
     seq = next_seq()
-    while True:
+    stop = threading.Event()
+    snap_now = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    signal.signal(signal.SIGUSR1, lambda *_: snap_now.set())
+
+    def snapshot_once():
+        global seq
         try:
             tmp = os.path.join(OUT, f".tmp-{os.getpid()}-{seq}.db")
             final = os.path.join(OUT, f"full-{seq:08d}.db")
@@ -55,9 +65,20 @@ data:
             seq += 1
             for old in sorted(glob.glob(os.path.join(OUT, "full-*.db")))[:-KEEP]:
                 os.unlink(old)
-        except Exception as exc:  # keep retrying on transient errors
+        except Exception as exc:
             print("snapshot failed:", exc, flush=True)
-        time.sleep(INTERVAL)
+
+    if INTERVAL > 0:
+        while not stop.is_set():
+            snapshot_once()
+            stop.wait(INTERVAL)
+    else:
+        while not stop.is_set():
+            snap_now.wait(0.2)
+            if snap_now.is_set():
+                snap_now.clear()
+                snapshot_once()
+    snapshot_once()
 ---
 apiVersion: apps/v1
 kind: Deployment

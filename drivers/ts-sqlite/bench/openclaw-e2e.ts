@@ -153,16 +153,19 @@ async function runSnapshotWorker(spec: SnapshotSpec): Promise<void> {
     }
     seq++;
   };
-  snapshotOnce();
-  const timer = setInterval(() => {
-    if (!stopped) snapshotOnce();
-  }, spec.intervalMs);
+  let timer: ReturnType<typeof setInterval> | null = null;
+  if (spec.intervalMs > 0) {
+    snapshotOnce();
+    timer = setInterval(() => {
+      if (!stopped) snapshotOnce();
+    }, spec.intervalMs);
+  }
   let finished = false;
   const finish = (): void => {
     if (finished) return;
     finished = true;
     stopped = true;
-    clearInterval(timer);
+    if (timer) clearInterval(timer);
     snapshotOnce();
     for (const item of dbs) item.db.close();
     const sorted = [...latencies].sort((a, b) => a - b);
@@ -177,7 +180,8 @@ async function runSnapshotWorker(spec: SnapshotSpec): Promise<void> {
     process.exit(0);
   };
   process.on("message", (message) => {
-    if (message === "stop") finish();
+    if (message === "snapshot") snapshotOnce();
+    else if (message === "stop") finish();
   });
   process.on("SIGTERM", finish);
   process.stdout.write("READY\n");
