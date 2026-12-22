@@ -1,0 +1,164 @@
+# sqlite-netvfs
+
+SQLite loadable VFS extension and validation toolkit for **SQLite on network-backed Kubernetes PVCs** (NFS/CephFS RWX, Ceph RBD/Longhorn RWO, and local-hot + snapshot patterns).
+
+`netvfs.so` wraps the stock `unix` VFS and adds:
+
+- **Storage latency modeling** (`sync_us`, `meta_us`, `write_us`, `lock_us`, optional serialized server model) to test pragma/transaction strategies before touching production storage.
+- **VFS operation and byte counters** (`opens`, `deletes`, `reads`, `writes`, `write_bytes`, `syncs`, `fsync`, `syncfs`, `locks`…) exposed via SQL, so per-transaction RPC amplification and write amplification are measurable.
+- **Optional `syncfs(2)` group commit** across multiple databases in one process (disabled by default; evaluate on the target storage first).
+
+The repository also ships **measured validation results**, crash/integrity tests, a Kubernetes PVC usage guide, a migration runbook, and an **OpenClaw 2.x SQLite migration example**.
+
+---
+
+## Repository layout
+
+```
+sqlite-netvfs/
+├─ netvfs.so                       # prebuilt x86_64 Linux .so (sha256 09d10556…f622c156e)
+├─ src/netvfs.c                    # extension source (C)
+├─ Makefile                        # build / test / bench targets
+├─ python/sqlite_netvfs.py         # Python loader + pragma presets
+├─ tests/
+│  ├─ test_smoke.py                # extension load, counters, latency, group commit
+│  └─ test_classic.py              # classic SQLite ACID/locking/backup/recovery suite
+├─ scripts/                        # benchmark + crash + snapshot + real-NFS harness
+├─ benchmarks/results/             # raw JSON results (simulated + real NFSv4.2)
+├─ docs/
+│  ├─ pvc-guide.md                 # how to choose and configure a PVC pattern
+│  ├─ migration-runbook.md         # safe switch / migration / rollback checklist
+│  ├─ validation-report.md         # measured results and H1-H14 coverage
+│  ├─ data-guarantees.md           # what is verified, what is not
+│  └─ nfs-lab.md                   # reproduce the NFSv4.2 test endpoint with Docker
+└─ examples/
+   ├─ python_open.py
+   ├─ k8s/                         # generic PVC manifests (RWO, RWX NFS, local-hot)
+   └─ openclaw-migration/           # OpenClaw 2.x migration guide, tools, manifests
+```
+
+---
+
+## Quick start
+
+```bash
+# 1) Use the prebuilt library (Ubuntu 24.04 / glibc; verify checksum)
+sha256sum netvfs.so
+# 09d1055615726ec916f004fc3ee8db521ed074edd52f37f89bff0fcf622c156e  netvfs.so
+
+# 2) Or rebuild from source (downloads SQLite 3.45.1 amalgamation headers)
+make
+
+# 3) Run smoke + classic SQLite tests
+make test
+
+# 4) Demo
+python3 examples/python_open.py /tmp/demo.db
+```
+
+Load from Python:
+
+```python
+import sys; sys.path.insert(0, "python")
+import sqlite_netvfs as nv
+
+conn = nv.connect("/mnt/pvc/state.db", preset="rwx_nfs_single_writer")
+conn.execute("INSERT INTO kv(id, v) VALUES(1, x'00')")
+print(nv.stats(conn)["cnt"])   # per-connection view of process-wide counters
+```
+
+SQL functions available on connections that load the extension:
+
+```sql
+SELECT netvfs_config('sync_us', 5000);   -- staging latency injection
+SELECT netvfs_config('group', 0);        -- keep 0 unless target storage proves a win
+SELECT netvfs_stats();                   -- JSON cfg + counters
+SELECT netvfs_reset();
+```
+
+Requirements: Linux x86_64/glibc, SQLite with `ENABLE_LOAD_EXTENSION` (tested with 3.45.1). The library is linked with `-Wl,-z,nodelete`: without it, `dlclose` on the first connection would unregister the process-wide VFS and the next connection crashes.
+
+---
+
+## What we measured (SQLite 3.45.1, Ubuntu 24.04, 16 vCPU, ext4)
+
+Two environments: (a) VFS latency injection with the fixed profile `sync=5ms, meta=1ms, lock=0.2ms, write=10µs`; (b) a **real NFSv4.2 endpoint** built with Docker on the same host (`nfs-server` + two independent-netns clients, `vers=4.2,hard,timeo=600,retrans=2`). Results are relative indicators; re-test on the production endpoint before rollout.
+
+| Workload | Result | Source |
+|---|---|---|
+| Simulated network baseline: DELETE+FULL autocommit | 39.4 txn/s, p50 24.56ms, 3 fsync + journal create/delete + locks per txn | `benchmarks/results/bench.json` |
+| Batch 100 rows/txn (simulated) | 3,633–3,752 rows/s (≈92× single-row) | `bench.json` |
+| Real NFS baseline: DELETE+FULL autocommit | 95.8 txn/s, p50 10.18ms (3-rep median 90.0) | `nfs_single.json`, `nfs_quick_v42.json` |
+| Real NFS: PERSIST+FULL autocommit | **145.8 txn/s (+52% vs DELETE)**; create+fsync+unlink p50 5.61ms is expensive on NFS | `nfs_single.json`, `nfs_raw.json` |
+| Real NFS: PERSIST+FULL+EXCLUSIVE | **315.1 txn/s (2.2×), p50 2.63ms** | `nfs_single.json` |
+| Real NFS: PERSIST+EXCLUSIVE batch100 | **12,918 rows/s** | `nfs_single.json` |
+| Local hot DB (WAL+NORMAL) + 250ms online snapshot | 26k–32k txn/s local; snapshot mean 43.5ms / max 56.6ms, `integrity_check=ok`, RPO≈250 ms | `snapshot.json` |
+| `group=1` (syncfs) on simulated serialized RPC | 3.00→0.49 syncs/txn; 65.2→150.4 txn/s | `bench.json` |
+| `group=1` on real NFSv4.2 (8 threads × 8 DBs) | PERSIST +24%, DELETE −10%, WAL −23%; `syncfs` p50 1.38ms vs `fsync` 0.33ms → **keep off** | `nfs_multi.json`, `nfs_raw.json` |
+
+Safety findings:
+
+- **Single writer is mandatory.** Two independent NFS clients writing the same DELETE-mode DB produced `disk I/O error` (B wrote 198/200); a second client on a WAL DB failed at `PRAGMA journal_mode=WAL`. EXCLUSIVE holding blocks a second writer with `database is locked`.
+- **WAL is forbidden on shared/RWX mounts.** It is fast only because NFS client page cache buffers writes (0 fsync/txn under `WAL+NORMAL`); `-shm` is process/host local.
+- **No `noac` or `nolock`.** `noac` cut throughput to 0.4–0.7×; `vers=4.1` ≈ `4.2`; `nolock` is rejected by SQLite's network-storage rules.
+- **Crash recovery:** 7 single-DB modes × 5 rounds + 4 multi-DB group modes × 3 rounds + 7 real-NFS modes × 4 rounds `kill -9` all passed (`integrity_check=ok`). Power-loss (cut power) is **not** covered.
+
+Full tables and limitations: [`docs/validation-report.md`](docs/validation-report.md).
+
+---
+
+## PVC usage guide (summary)
+
+| Storage | Pattern | Starting config |
+|---|---|---|
+| **RWX (NFS/CephFS)** | **Preferred:** local hot DB (`emptyDir`/local PV) + online snapshots or Litestream/LTX to the PVC | hot: `WAL`, `synchronous=NORMAL`, `busy_timeout=30000`, `temp_store=MEMORY`; snapshot: backup API → fsync → atomic rename → fsync dir |
+| **RWX, live SQLite required** | Single writer only (`replicas:1`, `strategy: Recreate`); prefer `PERSIST`; batch writes | `journal_mode=PERSIST`, `synchronous=FULL`, `busy_timeout=30000`, `temp_store=MEMORY`, `cache_size=-65536`; `EXCLUSIVE` only with one connection per DB |
+| **RWO block PVC** (Ceph RBD / Longhorn / iSCSI) | Single pod writer | `journal_mode=WAL`, `synchronous=NORMAL` (or `FULL`), `busy_timeout=30000`, `Recreate`, node fencing |
+
+Details, manifests and FAQ: [`docs/pvc-guide.md`](docs/pvc-guide.md) · manifests in [`examples/k8s/`](examples/k8s/).
+
+Migration/switch/rollback checklist: [`docs/migration-runbook.md`](docs/migration-runbook.md).
+
+---
+
+## Data guarantees & classic SQLite tests
+
+- `tests/test_classic.py` (`make test-classic`) verifies through `netvfs`: ACID commit/rollback, savepoints, constraint atomicity, foreign keys, DELETE/TRUNCATE/PERSIST/WAL modes, WAL checkpoint, `integrity_check`/`quick_check`, corrupted-page detection, online backup/restore, concurrent backup snapshots, `VACUUM`/`VACUUM INTO`/8K pages, lock contention + `busy_timeout`, EXCLUSIVE guard, multi-thread group commit, and `kill -9` recovery for DELETE/PERSIST/WAL/group modes.
+- Crash harnesses: `scripts/crash.py`, `scripts/crash_multi.py`, `scripts/nfs_crash.py`; snapshot consistency prototype: `scripts/snapshot.py`.
+- What is and isn't guaranteed (process crash vs power loss, single writer, RPO in milliseconds): [`docs/data-guarantees.md`](docs/data-guarantees.md).
+
+Data-loss summary (millisecond view):
+
+| Scenario | Process crash (`kill -9`) | Power loss / storage failure | Bad / dirty pages |
+|---|---|---|---|
+| Local hot WAL+NORMAL + 250 ms snapshots | 0 ms | RPO ≤ 250 ms on pod/node loss (worst observed ≈307 ms incl. snapshot copy); power loss not tested | 0 pages |
+| NFS single writer PERSIST/DELETE + FULL / EXCLUSIVE / group commit | 0 ms | not tested | 0 pages |
+| RWO block WAL+FULL or WAL+NORMAL | 0 ms | not tested; WAL+NORMAL loss window on power loss has no ms bound | 0 pages |
+| NFS WAL+NORMAL (single client only, not for RWX) | 0 ms | not quantifiable: 0 fsync/txn, page-cache writeback window can reach seconds | 0 pages (single client) |
+
+---
+
+## OpenClaw 2.x SQLite migration example
+
+OpenClaw's new SQLite mode (shared state DB + per-agent DBs) has its own filesystem policy: local → WAL, NFS/SMB → rollback (`DELETE`), SSHFS → refused. On a real NFSv4.2 mount, its default DELETE path is the slow one; `PERSIST` measured +52% and `EXCLUSIVE` +2.2×, while local-hot + snapshot is the recommended pattern for RWX.
+
+The example project includes a migration guide, preflight and offline migration tools, and Kubernetes manifests:
+
+- [`examples/openclaw-migration/README.md`](examples/openclaw-migration/README.md)
+- `examples/openclaw-migration/tools/openclaw_preflight.py` — filesystem/policy check + per-DB integrity/journal inspection
+- `examples/openclaw-migration/tools/openclaw_migrate.py` — offline backup-API migration with fsync/atomic rename/manifest/row-count verification
+- `examples/openclaw-migration/k8s/` — RWO block, RWX NFS single-writer, local-hot + snapshot manifests
+- [`examples/openclaw-migration/results/openclaw-pvc-validation.md`](examples/openclaw-migration/results/openclaw-pvc-validation.md)
+
+---
+
+## Limits and disclaimers
+
+- Prebuilt `netvfs.so` was compiled against SQLite 3.45.1 headers on Ubuntu 24.04 x86_64; validate ABI with `make test` against your SQLite version/runtime before rollout.
+- Validation used a **same-host Docker loopback NFSv4.2** endpoint, not a cross-machine network; latency/throughput and failure modes will differ with real network RTT, server restarts and network partitions.
+- Not verified: power-loss durability, RWO block devices (Ceph RBD/Longhorn), cross-host failover/fencing, OpenClaw binary/doctor end-to-end on NFS, `nolock`.
+- `group=1` is experimental and depends on backend sync cost; default `group=0`. `netvfs_config` is process-global; avoid enabling latency injection in production.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

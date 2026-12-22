@@ -1,0 +1,47 @@
+# OpenClaw 2.x SQLite mode on an RWO block PVC (single Gateway writer).
+# Keep replicas=1 + strategy=Recreate so two pods never mount the same DB.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openclaw-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: ceph-rbd        # replace with your block storage class
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openclaw
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: openclaw
+  template:
+    metadata:
+      labels:
+        app: openclaw
+    spec:
+      containers:
+        - name: openclaw
+          image: your-openclaw-image:2.x   # replace with your OpenClaw image
+          env:
+            - name: OPENCLAW_SQLITE_BUSY_TIMEOUT_MS
+              value: "30000"
+            # Point OpenClaw at the mounted data directory using the config
+            # mechanism supported by your build.
+          volumeMounts:
+            - name: data
+              mountPath: /data/openclaw
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: openclaw-data
+# RWO block device: OpenClaw detects a local filesystem (ext4/xfs) and uses
+# WAL. Keep synchronous=NORMAL or FULL per your durability target. The PVC
+# must not be mounted by a second node/pod at the same time.

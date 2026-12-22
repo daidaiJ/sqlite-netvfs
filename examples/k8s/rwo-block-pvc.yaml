@@ -1,0 +1,50 @@
+# Pattern B: RWO block PVC (Ceph RBD / Longhorn / iSCSI / NVMe-oF) - single writer.
+# Keep replicas=1 and strategy=Recreate so two pods never mount the same DB.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sqlite-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: ceph-rbd        # replace with your block storage class
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sqlite-app
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: sqlite-app
+  template:
+    metadata:
+      labels:
+        app: sqlite-app
+    spec:
+      containers:
+        - name: app
+          image: your-app:latest   # replace with your application image
+          env:
+            - name: DB_PATH
+              value: /data/app.db
+            # Starting pragmas (verify on your storage; see docs/pvc-guide.md):
+            #   PRAGMA journal_mode=WAL;
+            #   PRAGMA synchronous=NORMAL;   -- or FULL for stricter durability
+            #   PRAGMA busy_timeout=30000;
+            #   PRAGMA temp_store=MEMORY;
+            #   PRAGMA cache_size=-65536;
+            # Optional, only if the app uses one connection per database:
+            #   PRAGMA locking_mode=EXCLUSIVE;
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: sqlite-data

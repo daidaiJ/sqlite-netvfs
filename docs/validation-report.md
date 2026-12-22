@@ -1,0 +1,154 @@
+# Validation report
+
+All numbers come from the scripts in `scripts/` and raw JSON in `benchmarks/results/`. Two environments:
+
+1. **Latency-injection profile** (single host, `netvfs` injects per-op latency): `sync_us=5000`, `meta_us=1000`, `write_us=10`, `lock_us=200`, `window_us=500`.
+2. **Real NFSv4.2 loopback** (Ubuntu host, Docker containers sharing host kernel): `nfs-server` exporting `/export` (`rw,sync,no_subtree_check,fsid=0,no_root_squash,insecure`) + clients mounted with `vers=4.2,hard,timeo=600,retrans=2`, separate netns per client. Same-host loopback, not cross-machine network.
+
+Host: Ubuntu 24.04, kernel 6.17.0-14-generic, 16 vCPU Xeon Gold 5320, 62 GiB RAM, `/dev/sda2` ext4; Python 3.12.3 bundled SQLite 3.45.1; gcc 13.3.0. Prebuilt `netvfs.so` sha256 `09d1055615726ec916f004fc3ee8db521ed074edd52f37f89bff0fcf622c156e`.
+
+## 1. Real NFSv4.2 operation latency (`nfs_raw.json`)
+
+| Operation (4KB) | p50 ms | p95 ms | mean ms |
+|---|---|---|---|
+| pwrite + fsync | 0.330 | 2.967 | 0.720 |
+| pwrite + fdatasync | 0.342 | 2.964 | 0.662 |
+| pwrite + syncfs | 1.380 | 3.938 | 1.941 |
+| create + write + fsync + unlink | **5.607** | 10.189 | 6.572 |
+
+`create+fsync+unlink` is ~17× the cost of a single fsync; `syncfs` is ~4.2× fsync. This explains why avoiding journal create/delete (`PERSIST`) matters on NFS and why `syncfs` group commit is expensive here.
+
+## 2. Single connection — latency-injection profile (`bench.json`)
+
+| Scenario | txn/s | p50 ms | p99 ms | syncs/txn | Notes |
+|---|---|---|---|---|---|
+| Local unix WAL+NORMAL autocommit | 88,331 | 0.01 | 0.04 | — | reference |
+| Local unix DELETE+FULL autocommit | 236.1 | 4.27 | 8.23 | — | reference |
+| netvfs DELETE+FULL autocommit (baseline) | 39.4 | 24.56 | 32.90 | 3.0 | open 1, delete 1, access 2, lock 3, unlock 2, 10.07 writes, 17.2KB |
+| netvfs DELETE+NORMAL autocommit | 48.8 | 19.16 | 43.52 | 2.0 | |
+| netvfs PERSIST+FULL autocommit | 29.7 | 29.99 | 140.24 | 4.0 | slower than DELETE under this profile (4 syncs) |
+| netvfs PERSIST+NORMAL autocommit | 40.6 | 23.94 | 29.29 | 3.0 | |
+| netvfs PERSIST+FULL+EXCLUSIVE autocommit | 44.0 | 22.16 | 30.52 | 4.0 | writes 7.34, 9.6KB |
+| netvfs DELETE+FULL+EXCLUSIVE autocommit | 43.8 | 22.33 | 27.24 | 4.0 | |
+| netvfs DELETE+FULL batch100 | 36.3 commits/s (3,633 rows/s) | 26.79 | 33.46 | 3.0 | |
+| netvfs PERSIST+FULL+EXCLUSIVE batch100 | 37.5 commits/s (3,752 rows/s) | 25.64 | 30.96 | 4.0 | |
+| netvfs WAL+NORMAL autocommit | 5,659 | 0.16 | 0.46 | 0.0 | reference only; not for shared mounts |
+| netvfs WAL+FULL autocommit | 135.9 | 7.02 | 11.51 | 1.0 | |
+| netvfs PERSIST+FULL+EXCLUSIVE ps=64K autocommit | 40.9 | 23.83 | 28.74 | 4.0 | write bytes 131.6KB/txn |
+| netvfs PERSIST+FULL+EXCLUSIVE ps=64K batch100 | 38.6 commits/s | 24.74 | 31.95 | 4.0 | write bytes 261.6KB/txn |
+
+Zero-delay wrapper overhead on local disk: DELETE+FULL 248→269 txn/s (noise), WAL+NORMAL 96.8k→88.3k txn/s (~−9%).
+
+## 3. Single connection — real NFSv4.2 (`nfs_single.json`)
+
+`netvfs` latency knobs all zero (counters only) unless noted.
+
+| Scenario | vfs | txn/s | rows/s | p50 ms | p95 ms | p99 ms | syncs/txn | Notes |
+|---|---|---|---|---|---|---|---|---|
+| DELETE+FULL autocommit | netvfs | 95.8 | 95.8 | 10.18 | 15.79 | 17.13 | 3.0 | open 1, delete 1, access 2, lock 3, unlock 2, 10.07 writes, 17.2KB |
+| DELETE+NORMAL autocommit | netvfs | 101.0 | 101.0 | 9.66 | 13.42 | 17.78 | 2.0 | |
+| PERSIST+FULL autocommit | netvfs | 145.8 | 145.8 | 6.77 | 9.80 | 11.20 | 4.0 | open 2, access 2, 11.07 writes, 17.2KB; no delete |
+| PERSIST+NORMAL autocommit | netvfs | 127.0 | 127.0 | 7.25 | 11.30 | 29.82 | 3.0 | |
+| PERSIST+FULL+EXCLUSIVE autocommit | netvfs | 315.1 | 318.3 | 2.63 | 5.09 | 6.13 | 4.0 | write 7.31, 9.5KB; no lock/access calls |
+| DELETE+FULL+EXCLUSIVE autocommit | netvfs | 259.6 | 262.2 | 3.81 | 7.98 | 8.96 | 4.0 | |
+| DELETE+FULL batch100 | netvfs | 84.9 commits/s | 8,494 | 11.29 | 15.33 | 17.24 | 3.0 | |
+| PERSIST+FULL+EXCLUSIVE batch100 | netvfs | 129.2 commits/s | 12,918 | 7.43 | 11.25 | 11.78 | 4.0 | |
+| WAL+NORMAL autocommit | netvfs | 324.9 | 324.9 | 2.28 | 5.37 | 6.44 | 0.0 | 2.26 writes, no fsync (NFS page cache) |
+| WAL+FULL autocommit | netvfs | 180.1 | 180.1 | 5.51 | 8.92 | 9.68 | 1.0 | |
+| WAL+NORMAL+EXCLUSIVE autocommit | netvfs | 131,896 | 133,216 | 0.006 | 0.015 | 0.019 | 0.0 | pure page cache; not durable |
+| WAL+NORMAL+EXCLUSIVE batch100 | netvfs | 5,480 commits/s | 548,014 | 0.18 | 0.23 | 0.27 | 0.0 | |
+| PERSIST+FULL+EXCL autocommit ps=64K | netvfs | 213.7 | 215.9 | 5.16 | 6.86 | 7.93 | 4.0 | 32% slower than 4K |
+| PERSIST+FULL+EXCL batch100 ps=64K | netvfs | 152.8 commits/s | 15,281 | 6.07 | 10.18 | 11.77 | 4.0 | +18% rows vs 4K but much larger writes |
+| DELETE+FULL autocommit | unix | 81.5 | 81.5 | 10.59 | 15.36 | 52.89 | — | native VFS reference |
+| DELETE+FULL batch100 | unix | 79.5 commits/s | 7,951 | 11.55 | 18.77 | 27.03 | — | native VFS reference |
+| WAL+NORMAL autocommit | unix | 280.7 | 280.7 | 2.34 | 7.50 | 8.10 | — | native VFS reference |
+
+### Repeatability check (`nfs_quick_v42.json`, 3 reps medians)
+
+| Scenario | txn/s median (range) | p50 ms median | rows/s median |
+|---|---|---|---|
+| DELETE+FULL autocommit | 90.0 (77.0–94.8) | 10.38 | 90.0 |
+| PERSIST+FULL+EXCLUSIVE autocommit | 223.4 (191.9–283.9) | 4.39 | 223.4 |
+| DELETE+FULL batch100 | 80.5 (74.4–88.9) | 11.83 | 8,049.6 |
+| WAL+NORMAL autocommit | 263.6 (202.9–329.7) | 4.13 | 263.6 |
+
+## 4. Multi-database concurrency and group commit (`nfs_multi.json`, 8 threads × 8 DBs × 80 commits)
+
+| Scenario | group | txn/s | p50 ms | p99 ms | syncs total | fsync | syncfs | batches | syncs/txn |
+|---|---|---|---|---|---|---|---|---|---|
+| PERSIST+FULL | 0 | 116.0 | 60.78 | 160.72 | 1,920 | 1,920 | 0 | 0 | 3.00 |
+| PERSIST+FULL | 1 | 144.3 | 55.39 | 81.75 | 1,920 | 0 | 1,479 | 1,479 | 2.31 |
+| DELETE+FULL | 0 | 150.7 | 52.03 | 82.26 | 1,920 | 1,920 | 0 | 0 | 3.00 |
+| DELETE+FULL | 1 | 135.0 | 58.62 | 92.13 | 1,920 | 0 | 1,518 | 1,518 | 2.37 |
+| WAL+NORMAL | 0 | 1,144.7 | 5.23 | 11.67 | 24 | 24 | 0 | 0 | 0.04 |
+| WAL+NORMAL | 1 | 885.8 | 6.07 | 17.32 | 24 | 0 | 16 | 16 | 0.03 |
+
+Simulated multi-DB group commit (`bench.json`, 8 threads × 8 DBs): group=0 serialize=1 65.2 txn/s; group=1 serialize=1 150.4 txn/s; syncs/txn 3.00→0.49. On real NFS loopback the 500µs window coalesces far less (2.3 syncfs/txn) and `syncfs` itself costs 4.2× `fsync`, so gains are inconsistent → default `group=0`.
+
+## 5. Crash recovery
+
+- Simulated local single DB (`crash.json`): DELETE+FULL, PERSIST+FULL, PERSIST+FULL+EXCL, PERSIST+FULL group, WAL+NORMAL, WAL+FULL, WAL+NORMAL group: **5/5 rounds each**.
+- Simulated local multi DB (`crash_multi.json`): 8 threads × 8 DBs, PERSIST FULL no-group, PERSIST FULL group, group+serialize, WAL NORMAL group: **3/3 rounds each**.
+- Real NFSv4.2 (`nfs_crash.json`): DELETE, PERSIST, PERSIST+EXCL, WAL NORMAL, WAL FULL, PERSIST group, WAL group: **4/4 rounds each**.
+- Acceptance: `PRAGMA integrity_check = ok`, rows contiguous from 1, every ACKed row present, at most one unacknowledged row visible (ACK print race). Process crash only; power-loss not covered.
+
+## 6. Two independent NFS clients (`race_*.json`)
+
+| Scenario | Result | Integrity |
+|---|---|---|
+| DELETE+FULL, two clients × 200 rows concurrent | A 200/200; B 198/200 (ids 1000,1001: `OperationalError: disk I/O error`) | `ok`, 398 rows |
+| WAL+NORMAL, two clients × 150 rows concurrent | A 150/150; B failed at `PRAGMA journal_mode=WAL` with `disk I/O error` | `ok`, 150 rows |
+| PERSIST+FULL + EXCLUSIVE holder (6s), second client write | second client rejected at `PRAGMA journal_mode=PERSIST`: `database is locked` | `ok`, 1 row |
+
+## 7. Mount option variants (`nfs_quick_v41.json`, `nfs_quick_noac.json`)
+
+| Scenario (median) | 4.2 default (3 reps) | 4.1 (2 reps) | 4.2 + `noac` (2 reps) |
+|---|---|---|---|
+| DELETE+FULL autocommit txn/s | 90.0 | 96.2 | 39.9 |
+| PERSIST+FULL+EXCLUSIVE autocommit txn/s | 223.4 | 251.6 | 159.1 |
+| DELETE+FULL batch100 rows/s | 8,049.6 | 8,761.0 | 2,397.6 |
+| WAL+NORMAL autocommit txn/s | 263.6 | 220.5 | 132.8 |
+
+`vers=4.1` ≈ `4.2`; `noac` is 0.4–0.7× default throughput. `nolock` not tested (rejected as unsafe).
+
+## 8. Local hot DB + online snapshot (`snapshot.json`)
+
+| Metric (2s window) | No snapshots | Snapshot every ~250ms |
+|---|---|---|
+| Writer commits | 52,741 (26,369 txn/s) | 64,770 (32,381 txn/s) |
+| Snapshots | 0 | 7 |
+| Snapshot time mean / max | — | 43.5 / 56.6 ms |
+| Last snapshot integrity | — | `ok` |
+| Snapshot lag | — | 8,049 rows ≈ 250 ms of writes (worst observed window ≈307 ms including snapshot copy) |
+
+The throughput difference is run-to-run noise (disk/scheduling); the point is writer stays at local-disk speed while snapshots are published with RPO ≈ interval (250 ms; worst observed ≈307 ms).
+
+## 9. Classic SQLite behavior suite (`test_classic.json`)
+
+`tests/test_classic.py` covers ACID commit/rollback, savepoints and constraint atomicity, foreign keys, journal modes (DELETE/TRUNCATE/PERSIST/WAL) and WAL CHECKPOINT(TRUNCATE), integrity/quick check, corrupted-page detection, online backup/restore, concurrent backup consistency, `VACUUM`/`VACUUM INTO`/8K pages, lock contention with `busy_timeout`, EXCLUSIVE guard, multi-threaded group commit correctness, and `kill -9` recovery across DELETE/PERSIST/WAL/group modes. Expect all PASS; raw report in `benchmarks/results/test_classic.json`.
+
+## 10. H1–H14 coverage
+
+| ID | Item | Status | Evidence |
+|---|---|---|---|
+| H1 | NFS baseline & policy | simulated + real NFS | DELETE FULL 39.4 (sim) / 95.8 (NFS); 3 fsync + journal + locks per txn |
+| H2 | Forced WAL boundary | simulated + real NFS | single-client works (NFS WAL+NORMAL 324.9 txn/s, 0 fsync); two-client WAL fails; not for RWX |
+| H3 | synchronous levels | simulated + real NFS | FULL/NORMAL compared; power-loss not tested |
+| H4 | batching / group commit | verified | batch rows +92× (sim) / +41× (NFS); group benefits simulation only; NFS keep off |
+| H5 | checkpoint / journal strategy | simulated + real NFS | PERSIST slower in sim, faster on NFS (+52% vs DELETE); checkpoint scan not exhaustive |
+| H6 | locking_mode=EXCLUSIVE | verified | sim +48%; NFS PERSIST 145.8→315.1 (2.2×), DELETE 95.8→259.6 |
+| H7 | page_size | simulated + real NFS | 64K no win for small txns, write amplification |
+| H8 | cache/mmap/temp_store | not A/B'd | fixed cache_size/temp_store in benchmarks; mmap disabled for shared mounts |
+| H9 | busy_timeout / tx modes / multi-writer | partial + two-client race | single-writer and conflicts tested; full concurrent app workload not benchmarked |
+| H10 | local hot + snapshot | prototype verified | 26k–32k txn/s local, snapshot 43.5ms mean, integrity ok, RPO≤250 ms (worst observed ≈307 ms); Litestream sidecar not deployed |
+| H11 | page-frame log / group commit prototype | group commit done | `syncfs` group commit implemented and tested; page-frame log (LTX/gzip replay) not implemented |
+| H12 | OpenClaw doctor paths | **not verified** | no OpenClaw binary; needs staging test |
+| H13 | multi-client failure modes | real NFS two-client | DELETE I/O errors; WAL second client fails; EXCLUSIVE blocks; SSHFS refusal from OpenClaw |
+| H14 | NFS mount options | partial real NFS | 4.1≈4.2, `noac` slow; `nolock` untested/rejected |
+
+## Limits
+
+- The real NFS endpoint is same-host loopback through Docker containers; it exercises the kernel NFS server/client and real protocol path, but has no physical network RTT, server restart, or network partition.
+- No power-loss injection (`dm-flakey`, VM power cut) was performed; `synchronous=NORMAL` durability under power loss and group commit ordering under power loss remain unverified.
+- No RWO block device (Ceph RBD / Longhorn) benchmark; no OpenClaw binary or real workload trace; no Litestream sidecar benchmark.
+- All absolute throughput numbers depend on this host/disk and are not capacity planning figures for production storage.

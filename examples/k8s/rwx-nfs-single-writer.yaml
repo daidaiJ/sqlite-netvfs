@@ -1,0 +1,50 @@
+# Pattern C: RWX NFS/CephFS PVC - single writer only.
+# SQLite over a shared filesystem is not safe with multiple writers; never use
+# a RollingUpdate here. The measured NFSv4.2 default is PERSIST + FULL.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sqlite-data-nfs
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: nfs-csi        # replace with your RWX storage class
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sqlite-app-nfs
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: sqlite-app-nfs
+  template:
+    metadata:
+      labels:
+        app: sqlite-app-nfs
+    spec:
+      containers:
+        - name: app
+          image: your-app:latest   # replace with your application image
+          env:
+            - name: DB_PATH
+              value: /data/app.db
+            # Starting pragmas (see docs/pvc-guide.md):
+            #   PRAGMA journal_mode=PERSIST;   -- measured faster than DELETE on NFSv4.2
+            #   PRAGMA synchronous=FULL;
+            #   PRAGMA busy_timeout=30000;
+            #   PRAGMA temp_store=MEMORY;
+            #   PRAGMA cache_size=-65536;
+            # Do not use WAL, nolock or noac on a shared RWX mount.
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: sqlite-data-nfs

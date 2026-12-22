@@ -1,0 +1,921 @@
+[
+  {
+    "name": "nfs_delete_full_auto",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "delete",
+      "synchronous": 2,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 100,
+    "wall_s": 1.0441,
+    "tps": 95.8,
+    "rows_per_s": 95.8,
+    "commit_ms": {
+      "mean": 10.438,
+      "p50": 10.18,
+      "p95": 15.788,
+      "p99": 17.132,
+      "max": 17.198
+    },
+    "stats_delta": {
+      "opens": 100,
+      "deletes": 100,
+      "accesses": 200,
+      "reads": 200,
+      "writes": 1007,
+      "write_bytes": 1721072,
+      "truncates": 0,
+      "locks": 300,
+      "unlocks": 200,
+      "syncs": 300,
+      "sync_fsync": 300,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 1.0,
+      "deletes": 1.0,
+      "accesses": 2.0,
+      "reads": 2.0,
+      "writes": 10.07,
+      "write_bytes": 17210.72,
+      "truncates": 0.0,
+      "locks": 3.0,
+      "unlocks": 2.0,
+      "syncs": 3.0,
+      "sync_fsync": 3.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_delete_normal_auto",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "DELETE",
+      "sync": "NORMAL",
+      "exclusive": 0,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "delete",
+      "synchronous": 1,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 100,
+    "wall_s": 0.9902,
+    "tps": 101.0,
+    "rows_per_s": 101.0,
+    "commit_ms": {
+      "mean": 9.9,
+      "p50": 9.662,
+      "p95": 13.418,
+      "p99": 17.78,
+      "max": 18.167
+    },
+    "stats_delta": {
+      "opens": 100,
+      "deletes": 100,
+      "accesses": 200,
+      "reads": 200,
+      "writes": 1007,
+      "write_bytes": 1721072,
+      "truncates": 0,
+      "locks": 300,
+      "unlocks": 200,
+      "syncs": 200,
+      "sync_fsync": 200,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 1.0,
+      "deletes": 1.0,
+      "accesses": 2.0,
+      "reads": 2.0,
+      "writes": 10.07,
+      "write_bytes": 17210.72,
+      "truncates": 0.0,
+      "locks": 3.0,
+      "unlocks": 2.0,
+      "syncs": 2.0,
+      "sync_fsync": 2.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_persist_full_auto",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "PERSIST",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "persist",
+      "synchronous": 2,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 100,
+    "wall_s": 0.6858,
+    "tps": 145.8,
+    "rows_per_s": 145.8,
+    "commit_ms": {
+      "mean": 6.856,
+      "p50": 6.77,
+      "p95": 9.8,
+      "p99": 11.202,
+      "max": 13.223
+    },
+    "stats_delta": {
+      "opens": 200,
+      "deletes": 0,
+      "accesses": 200,
+      "reads": 300,
+      "writes": 1107,
+      "write_bytes": 1723872,
+      "truncates": 0,
+      "locks": 300,
+      "unlocks": 200,
+      "syncs": 400,
+      "sync_fsync": 400,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 2.0,
+      "deletes": 0.0,
+      "accesses": 2.0,
+      "reads": 3.0,
+      "writes": 11.07,
+      "write_bytes": 17238.72,
+      "truncates": 0.0,
+      "locks": 3.0,
+      "unlocks": 2.0,
+      "syncs": 4.0,
+      "sync_fsync": 4.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_persist_normal_auto",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "PERSIST",
+      "sync": "NORMAL",
+      "exclusive": 0,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "persist",
+      "synchronous": 1,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 100,
+    "wall_s": 0.7873,
+    "tps": 127.0,
+    "rows_per_s": 127.0,
+    "commit_ms": {
+      "mean": 7.871,
+      "p50": 7.246,
+      "p95": 11.302,
+      "p99": 29.82,
+      "max": 38.681
+    },
+    "stats_delta": {
+      "opens": 200,
+      "deletes": 0,
+      "accesses": 200,
+      "reads": 300,
+      "writes": 1107,
+      "write_bytes": 1723872,
+      "truncates": 0,
+      "locks": 300,
+      "unlocks": 200,
+      "syncs": 300,
+      "sync_fsync": 300,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 2.0,
+      "deletes": 0.0,
+      "accesses": 2.0,
+      "reads": 3.0,
+      "writes": 11.07,
+      "write_bytes": 17238.72,
+      "truncates": 0.0,
+      "locks": 3.0,
+      "unlocks": 2.0,
+      "syncs": 3.0,
+      "sync_fsync": 3.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_persist_full_excl_auto",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "PERSIST",
+      "sync": "FULL",
+      "exclusive": 1,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "persist",
+      "synchronous": 2,
+      "page_size": 4096,
+      "locking_mode": "exclusive"
+    },
+    "total_rows": 101,
+    "wall_s": 0.3173,
+    "tps": 315.1,
+    "rows_per_s": 318.3,
+    "commit_ms": {
+      "mean": 3.172,
+      "p50": 2.63,
+      "p95": 5.089,
+      "p99": 6.13,
+      "max": 8.831
+    },
+    "stats_delta": {
+      "opens": 0,
+      "deletes": 0,
+      "accesses": 0,
+      "reads": 100,
+      "writes": 731,
+      "write_bytes": 953072,
+      "truncates": 0,
+      "locks": 0,
+      "unlocks": 0,
+      "syncs": 400,
+      "sync_fsync": 400,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 0.0,
+      "deletes": 0.0,
+      "accesses": 0.0,
+      "reads": 1.0,
+      "writes": 7.31,
+      "write_bytes": 9530.72,
+      "truncates": 0.0,
+      "locks": 0.0,
+      "unlocks": 0.0,
+      "syncs": 4.0,
+      "sync_fsync": 4.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_delete_full_excl_auto",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 1,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "delete",
+      "synchronous": 2,
+      "page_size": 4096,
+      "locking_mode": "exclusive"
+    },
+    "total_rows": 101,
+    "wall_s": 0.3853,
+    "tps": 259.6,
+    "rows_per_s": 262.2,
+    "commit_ms": {
+      "mean": 3.851,
+      "p50": 3.809,
+      "p95": 7.976,
+      "p99": 8.963,
+      "max": 8.974
+    },
+    "stats_delta": {
+      "opens": 0,
+      "deletes": 0,
+      "accesses": 0,
+      "reads": 100,
+      "writes": 731,
+      "write_bytes": 953072,
+      "truncates": 0,
+      "locks": 0,
+      "unlocks": 0,
+      "syncs": 400,
+      "sync_fsync": 400,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 0.0,
+      "deletes": 0.0,
+      "accesses": 0.0,
+      "reads": 1.0,
+      "writes": 7.31,
+      "write_bytes": 9530.72,
+      "truncates": 0.0,
+      "locks": 0.0,
+      "unlocks": 0.0,
+      "syncs": 4.0,
+      "sync_fsync": 4.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_delete_full_batch100",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 100,
+      "page_size": null,
+      "commits": 60
+    },
+    "actual": {
+      "journal_mode": "delete",
+      "synchronous": 2,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 6000,
+    "wall_s": 0.7063,
+    "tps": 84.9,
+    "rows_per_s": 8494.4,
+    "commit_ms": {
+      "mean": 11.769,
+      "p50": 11.294,
+      "p95": 15.327,
+      "p99": 17.24,
+      "max": 17.706
+    },
+    "stats_delta": {
+      "opens": 60,
+      "deletes": 60,
+      "accesses": 120,
+      "reads": 120,
+      "writes": 1160,
+      "write_bytes": 2981840,
+      "truncates": 0,
+      "locks": 180,
+      "unlocks": 120,
+      "syncs": 180,
+      "sync_fsync": 180,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 1.0,
+      "deletes": 1.0,
+      "accesses": 2.0,
+      "reads": 2.0,
+      "writes": 19.33,
+      "write_bytes": 49697.33,
+      "truncates": 0.0,
+      "locks": 3.0,
+      "unlocks": 2.0,
+      "syncs": 3.0,
+      "sync_fsync": 3.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_persist_full_excl_batch100",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "PERSIST",
+      "sync": "FULL",
+      "exclusive": 1,
+      "batch": 100,
+      "page_size": null,
+      "commits": 60
+    },
+    "actual": {
+      "journal_mode": "persist",
+      "synchronous": 2,
+      "page_size": 4096,
+      "locking_mode": "exclusive"
+    },
+    "total_rows": 6000,
+    "wall_s": 0.4645,
+    "tps": 129.2,
+    "rows_per_s": 12918.2,
+    "commit_ms": {
+      "mean": 7.738,
+      "p50": 7.43,
+      "p95": 11.25,
+      "p99": 11.775,
+      "max": 12.086
+    },
+    "stats_delta": {
+      "opens": 0,
+      "deletes": 0,
+      "accesses": 0,
+      "reads": 60,
+      "writes": 1220,
+      "write_bytes": 2983520,
+      "truncates": 0,
+      "locks": 0,
+      "unlocks": 0,
+      "syncs": 240,
+      "sync_fsync": 240,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 0.0,
+      "deletes": 0.0,
+      "accesses": 0.0,
+      "reads": 1.0,
+      "writes": 20.33,
+      "write_bytes": 49725.33,
+      "truncates": 0.0,
+      "locks": 0.0,
+      "unlocks": 0.0,
+      "syncs": 4.0,
+      "sync_fsync": 4.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_wal_normal_auto",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "WAL",
+      "sync": "NORMAL",
+      "exclusive": 0,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "wal",
+      "synchronous": 1,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 100,
+    "wall_s": 0.3078,
+    "tps": 324.9,
+    "rows_per_s": 324.9,
+    "commit_ms": {
+      "mean": 3.076,
+      "p50": 2.281,
+      "p95": 5.372,
+      "p99": 6.439,
+      "max": 9.522
+    },
+    "stats_delta": {
+      "opens": 0,
+      "deletes": 0,
+      "accesses": 0,
+      "reads": 0,
+      "writes": 226,
+      "write_bytes": 465560,
+      "truncates": 0,
+      "locks": 0,
+      "unlocks": 0,
+      "syncs": 0,
+      "sync_fsync": 0,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 0.0,
+      "deletes": 0.0,
+      "accesses": 0.0,
+      "reads": 0.0,
+      "writes": 2.26,
+      "write_bytes": 4655.6,
+      "truncates": 0.0,
+      "locks": 0.0,
+      "unlocks": 0.0,
+      "syncs": 0.0,
+      "sync_fsync": 0.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_wal_full_auto",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "WAL",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "wal",
+      "synchronous": 2,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 100,
+    "wall_s": 0.5552,
+    "tps": 180.1,
+    "rows_per_s": 180.1,
+    "commit_ms": {
+      "mean": 5.55,
+      "p50": 5.514,
+      "p95": 8.915,
+      "p99": 9.68,
+      "max": 10.598
+    },
+    "stats_delta": {
+      "opens": 0,
+      "deletes": 0,
+      "accesses": 0,
+      "reads": 0,
+      "writes": 226,
+      "write_bytes": 465560,
+      "truncates": 0,
+      "locks": 0,
+      "unlocks": 0,
+      "syncs": 100,
+      "sync_fsync": 100,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 0.0,
+      "deletes": 0.0,
+      "accesses": 0.0,
+      "reads": 0.0,
+      "writes": 2.26,
+      "write_bytes": 4655.6,
+      "truncates": 0.0,
+      "locks": 0.0,
+      "unlocks": 0.0,
+      "syncs": 1.0,
+      "sync_fsync": 1.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_wal_normal_excl_auto",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "WAL",
+      "sync": "NORMAL",
+      "exclusive": 1,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "wal",
+      "synchronous": 1,
+      "page_size": 4096,
+      "locking_mode": "exclusive"
+    },
+    "total_rows": 101,
+    "wall_s": 0.0008,
+    "tps": 131896.5,
+    "rows_per_s": 133215.5,
+    "commit_ms": {
+      "mean": 0.007,
+      "p50": 0.006,
+      "p95": 0.015,
+      "p99": 0.019,
+      "max": 0.022
+    },
+    "stats_delta": {
+      "opens": 0,
+      "deletes": 0,
+      "accesses": 0,
+      "reads": 0,
+      "writes": 226,
+      "write_bytes": 465560,
+      "truncates": 0,
+      "locks": 0,
+      "unlocks": 0,
+      "syncs": 0,
+      "sync_fsync": 0,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 0.0,
+      "deletes": 0.0,
+      "accesses": 0.0,
+      "reads": 0.0,
+      "writes": 2.26,
+      "write_bytes": 4655.6,
+      "truncates": 0.0,
+      "locks": 0.0,
+      "unlocks": 0.0,
+      "syncs": 0.0,
+      "sync_fsync": 0.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_wal_normal_excl_batch100",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "WAL",
+      "sync": "NORMAL",
+      "exclusive": 1,
+      "batch": 100,
+      "page_size": null,
+      "commits": 60
+    },
+    "actual": {
+      "journal_mode": "wal",
+      "synchronous": 1,
+      "page_size": 4096,
+      "locking_mode": "exclusive"
+    },
+    "total_rows": 6000,
+    "wall_s": 0.0109,
+    "tps": 5480.1,
+    "rows_per_s": 548014.1,
+    "commit_ms": {
+      "mean": 0.182,
+      "p50": 0.177,
+      "p95": 0.228,
+      "p99": 0.271,
+      "max": 0.289
+    },
+    "stats_delta": {
+      "opens": 0,
+      "deletes": 0,
+      "accesses": 0,
+      "reads": 0,
+      "writes": 1120,
+      "write_bytes": 2307200,
+      "truncates": 0,
+      "locks": 0,
+      "unlocks": 0,
+      "syncs": 0,
+      "sync_fsync": 0,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 0.0,
+      "deletes": 0.0,
+      "accesses": 0.0,
+      "reads": 0.0,
+      "writes": 18.67,
+      "write_bytes": 38453.33,
+      "truncates": 0.0,
+      "locks": 0.0,
+      "unlocks": 0.0,
+      "syncs": 0.0,
+      "sync_fsync": 0.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_persist_full_excl_auto_ps64k",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "PERSIST",
+      "sync": "FULL",
+      "exclusive": 1,
+      "batch": 1,
+      "page_size": 65536,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "persist",
+      "synchronous": 2,
+      "page_size": 65536,
+      "locking_mode": "exclusive"
+    },
+    "total_rows": 101,
+    "wall_s": 0.4679,
+    "tps": 213.7,
+    "rows_per_s": 215.9,
+    "commit_ms": {
+      "mean": 4.677,
+      "p50": 5.163,
+      "p95": 6.855,
+      "p99": 7.928,
+      "max": 7.98
+    },
+    "stats_delta": {
+      "opens": 0,
+      "deletes": 0,
+      "accesses": 0,
+      "reads": 100,
+      "writes": 700,
+      "write_bytes": 13163200,
+      "truncates": 0,
+      "locks": 0,
+      "unlocks": 0,
+      "syncs": 400,
+      "sync_fsync": 400,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 0.0,
+      "deletes": 0.0,
+      "accesses": 0.0,
+      "reads": 1.0,
+      "writes": 7.0,
+      "write_bytes": 131632.0,
+      "truncates": 0.0,
+      "locks": 0.0,
+      "unlocks": 0.0,
+      "syncs": 4.0,
+      "sync_fsync": 4.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "nfs_persist_full_excl_batch100_ps64k",
+    "vfs": "netvfs",
+    "requested": {
+      "journal": "PERSIST",
+      "sync": "FULL",
+      "exclusive": 1,
+      "batch": 100,
+      "page_size": 65536,
+      "commits": 60
+    },
+    "actual": {
+      "journal_mode": "persist",
+      "synchronous": 2,
+      "page_size": 65536,
+      "locking_mode": "exclusive"
+    },
+    "total_rows": 6000,
+    "wall_s": 0.3927,
+    "tps": 152.8,
+    "rows_per_s": 15280.7,
+    "commit_ms": {
+      "mean": 6.542,
+      "p50": 6.071,
+      "p95": 10.184,
+      "p99": 11.77,
+      "max": 12.246
+    },
+    "stats_delta": {
+      "opens": 0,
+      "deletes": 0,
+      "accesses": 0,
+      "reads": 60,
+      "writes": 633,
+      "write_bytes": 15697080,
+      "truncates": 0,
+      "locks": 0,
+      "unlocks": 0,
+      "syncs": 240,
+      "sync_fsync": 240,
+      "sync_syncfs": 0,
+      "group_batches": 0
+    },
+    "stats_per_commit": {
+      "opens": 0.0,
+      "deletes": 0.0,
+      "accesses": 0.0,
+      "reads": 1.0,
+      "writes": 10.55,
+      "write_bytes": 261618.0,
+      "truncates": 0.0,
+      "locks": 0.0,
+      "unlocks": 0.0,
+      "syncs": 4.0,
+      "sync_fsync": 4.0,
+      "sync_syncfs": 0.0,
+      "group_batches": 0.0
+    }
+  },
+  {
+    "name": "unix_delete_full_auto",
+    "vfs": "unix(default)",
+    "requested": {
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "delete",
+      "synchronous": 2,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 100,
+    "wall_s": 1.2276,
+    "tps": 81.5,
+    "rows_per_s": 81.5,
+    "commit_ms": {
+      "mean": 12.273,
+      "p50": 10.59,
+      "p95": 15.363,
+      "p99": 52.886,
+      "max": 85.818
+    },
+    "stats_delta": null,
+    "stats_per_commit": null
+  },
+  {
+    "name": "unix_delete_full_batch100",
+    "vfs": "unix(default)",
+    "requested": {
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 100,
+      "page_size": null,
+      "commits": 60
+    },
+    "actual": {
+      "journal_mode": "delete",
+      "synchronous": 2,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 6000,
+    "wall_s": 0.7546,
+    "tps": 79.5,
+    "rows_per_s": 7951.4,
+    "commit_ms": {
+      "mean": 12.573,
+      "p50": 11.554,
+      "p95": 18.765,
+      "p99": 27.025,
+      "max": 28.701
+    },
+    "stats_delta": null,
+    "stats_per_commit": null
+  },
+  {
+    "name": "unix_wal_normal_auto",
+    "vfs": "unix(default)",
+    "requested": {
+      "journal": "WAL",
+      "sync": "NORMAL",
+      "exclusive": 0,
+      "batch": 1,
+      "page_size": null,
+      "commits": 100
+    },
+    "actual": {
+      "journal_mode": "wal",
+      "synchronous": 1,
+      "page_size": 4096,
+      "locking_mode": "normal"
+    },
+    "total_rows": 100,
+    "wall_s": 0.3563,
+    "tps": 280.7,
+    "rows_per_s": 280.7,
+    "commit_ms": {
+      "mean": 3.561,
+      "p50": 2.344,
+      "p95": 7.496,
+      "p99": 8.102,
+      "max": 8.329
+    },
+    "stats_delta": null,
+    "stats_per_commit": null
+  }
+]

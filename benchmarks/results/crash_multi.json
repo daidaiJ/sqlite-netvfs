@@ -1,0 +1,1214 @@
+[
+  {
+    "name": "mm_persist_full_nogroup",
+    "journal": "PERSIST",
+    "sync": "FULL",
+    "group": 0,
+    "serialize": 0,
+    "rounds": 3,
+    "passed": 3,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "pass": true,
+        "acked": [
+          22,
+          22,
+          21,
+          21,
+          22,
+          22,
+          22,
+          22
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 22,
+            "rows": 22,
+            "max_id": 22,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 22,
+            "rows": 22,
+            "max_id": 22,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 21,
+            "rows": 21,
+            "max_id": 21,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 21,
+            "rows": 21,
+            "max_id": 21,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 22,
+            "rows": 22,
+            "max_id": 22,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 22,
+            "rows": 22,
+            "max_id": 22,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 22,
+            "rows": 22,
+            "max_id": 22,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 22,
+            "rows": 22,
+            "max_id": 22,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "pass": true,
+        "acked": [
+          51,
+          51,
+          50,
+          51,
+          51,
+          52,
+          51,
+          51
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 51,
+            "rows": 51,
+            "max_id": 51,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 51,
+            "rows": 51,
+            "max_id": 51,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 50,
+            "rows": 51,
+            "max_id": 51,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 51,
+            "rows": 51,
+            "max_id": 51,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 51,
+            "rows": 51,
+            "max_id": 51,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 52,
+            "rows": 52,
+            "max_id": 52,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 51,
+            "rows": 51,
+            "max_id": 51,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 51,
+            "rows": 51,
+            "max_id": 51,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "pass": true,
+        "acked": [
+          81,
+          81,
+          81,
+          81,
+          81,
+          81,
+          81,
+          80
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 81,
+            "rows": 82,
+            "max_id": 82,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 81,
+            "rows": 81,
+            "max_id": 81,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 81,
+            "rows": 81,
+            "max_id": 81,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 81,
+            "rows": 82,
+            "max_id": 82,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 81,
+            "rows": 81,
+            "max_id": 81,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 81,
+            "rows": 82,
+            "max_id": 82,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 81,
+            "rows": 81,
+            "max_id": 81,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 80,
+            "rows": 81,
+            "max_id": 81,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "mm_persist_full_group",
+    "journal": "PERSIST",
+    "sync": "FULL",
+    "group": 1,
+    "serialize": 0,
+    "rounds": 3,
+    "passed": 3,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "pass": true,
+        "acked": [
+          15,
+          15,
+          15,
+          15,
+          15,
+          15,
+          15,
+          15
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 15,
+            "rows": 15,
+            "max_id": 15,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 15,
+            "rows": 15,
+            "max_id": 15,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 15,
+            "rows": 15,
+            "max_id": 15,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 15,
+            "rows": 15,
+            "max_id": 15,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 15,
+            "rows": 15,
+            "max_id": 15,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 15,
+            "rows": 15,
+            "max_id": 15,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 15,
+            "rows": 15,
+            "max_id": 15,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 15,
+            "rows": 15,
+            "max_id": 15,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "pass": true,
+        "acked": [
+          27,
+          27,
+          27,
+          27,
+          27,
+          27,
+          27,
+          27
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 27,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 27,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 27,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 27,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 27,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 27,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 27,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 27,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "pass": true,
+        "acked": [
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 40,
+            "rows": 40,
+            "max_id": 40,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 40,
+            "rows": 40,
+            "max_id": 40,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 40,
+            "rows": 40,
+            "max_id": 40,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 40,
+            "rows": 40,
+            "max_id": 40,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 40,
+            "rows": 40,
+            "max_id": 40,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 40,
+            "rows": 40,
+            "max_id": 40,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 40,
+            "rows": 40,
+            "max_id": 40,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 40,
+            "rows": 40,
+            "max_id": 40,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "mm_persist_full_group_s1",
+    "journal": "PERSIST",
+    "sync": "FULL",
+    "group": 1,
+    "serialize": 1,
+    "rounds": 3,
+    "passed": 3,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "pass": true,
+        "acked": [
+          12,
+          13,
+          12,
+          12,
+          12,
+          12,
+          12,
+          12
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 12,
+            "rows": 13,
+            "max_id": 13,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 13,
+            "rows": 13,
+            "max_id": 13,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 12,
+            "rows": 13,
+            "max_id": 13,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 12,
+            "rows": 13,
+            "max_id": 13,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 12,
+            "rows": 13,
+            "max_id": 13,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 12,
+            "rows": 13,
+            "max_id": 13,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 12,
+            "rows": 13,
+            "max_id": 13,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 12,
+            "rows": 13,
+            "max_id": 13,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "pass": true,
+        "acked": [
+          26,
+          26,
+          26,
+          26,
+          26,
+          26,
+          26,
+          26
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 26,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 26,
+            "rows": 27,
+            "max_id": 27,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 26,
+            "rows": 26,
+            "max_id": 26,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 26,
+            "rows": 26,
+            "max_id": 26,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 26,
+            "rows": 26,
+            "max_id": 26,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 26,
+            "rows": 26,
+            "max_id": 26,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 26,
+            "rows": 26,
+            "max_id": 26,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 26,
+            "rows": 26,
+            "max_id": 26,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "pass": true,
+        "acked": [
+          39,
+          39,
+          38,
+          38,
+          38,
+          38,
+          38,
+          38
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 39,
+            "rows": 39,
+            "max_id": 39,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 39,
+            "rows": 39,
+            "max_id": 39,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 38,
+            "rows": 38,
+            "max_id": 38,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 38,
+            "rows": 38,
+            "max_id": 38,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 38,
+            "rows": 38,
+            "max_id": 38,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 38,
+            "rows": 38,
+            "max_id": 38,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 38,
+            "rows": 38,
+            "max_id": 38,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 38,
+            "rows": 38,
+            "max_id": 38,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "mm_wal_normal_group",
+    "journal": "WAL",
+    "sync": "NORMAL",
+    "group": 1,
+    "serialize": 0,
+    "rounds": 3,
+    "passed": 3,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "pass": true,
+        "acked": [
+          1466,
+          1527,
+          1472,
+          1451,
+          1464,
+          1459,
+          1475,
+          1481
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 1466,
+            "rows": 1467,
+            "max_id": 1467,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 1527,
+            "rows": 1528,
+            "max_id": 1528,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 1472,
+            "rows": 1472,
+            "max_id": 1472,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 1451,
+            "rows": 1451,
+            "max_id": 1451,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 1464,
+            "rows": 1465,
+            "max_id": 1465,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 1459,
+            "rows": 1460,
+            "max_id": 1460,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 1475,
+            "rows": 1475,
+            "max_id": 1475,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 1481,
+            "rows": 1481,
+            "max_id": 1481,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "pass": true,
+        "acked": [
+          2348,
+          2409,
+          2355,
+          2332,
+          2346,
+          2341,
+          2356,
+          2362
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 2348,
+            "rows": 2349,
+            "max_id": 2349,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 2409,
+            "rows": 2410,
+            "max_id": 2410,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 2355,
+            "rows": 2356,
+            "max_id": 2356,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 2332,
+            "rows": 2333,
+            "max_id": 2333,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 2346,
+            "rows": 2347,
+            "max_id": 2347,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 2341,
+            "rows": 2342,
+            "max_id": 2342,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 2356,
+            "rows": 2357,
+            "max_id": 2357,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 2362,
+            "rows": 2363,
+            "max_id": 2363,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "pass": true,
+        "acked": [
+          4112,
+          4174,
+          4121,
+          4096,
+          4110,
+          4109,
+          4124,
+          4126
+        ],
+        "dbs": [
+          {
+            "db": 0,
+            "acked": 4112,
+            "rows": 4113,
+            "max_id": 4113,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 1,
+            "acked": 4174,
+            "rows": 4174,
+            "max_id": 4174,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 2,
+            "acked": 4121,
+            "rows": 4122,
+            "max_id": 4122,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 3,
+            "acked": 4096,
+            "rows": 4097,
+            "max_id": 4097,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 4,
+            "acked": 4110,
+            "rows": 4111,
+            "max_id": 4111,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 5,
+            "acked": 4109,
+            "rows": 4110,
+            "max_id": 4110,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 6,
+            "acked": 4124,
+            "rows": 4125,
+            "max_id": 4125,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          },
+          {
+            "db": 7,
+            "acked": 4126,
+            "rows": 4127,
+            "max_id": 4127,
+            "integrity": [
+              "ok"
+            ],
+            "pass": true
+          }
+        ],
+        "stderr_tail": ""
+      }
+    ]
+  }
+]

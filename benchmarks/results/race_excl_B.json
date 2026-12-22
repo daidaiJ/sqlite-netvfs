@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "/work/nfs-scripts/nfs_race.py", line 108, in <module>
+    writer(a[0], a[1], a[2], int(a[3]), a[4], a[5], a[6], int(a[7]),
+  File "/work/nfs-scripts/nfs_race.py", line 46, in writer
+    c.execute(f"PRAGMA journal_mode={journal}")
+sqlite3.OperationalError: database is locked

@@ -1,0 +1,27 @@
+{
+  "no_snapshot": {
+    "with_snapshots": false,
+    "seconds": 2.0,
+    "writer_commits": 52741,
+    "writer_tps": 26369.1,
+    "snapshots": 0,
+    "snapshot_ms_mean": 0.0,
+    "snapshot_ms_max": 0,
+    "snapshot_rows_last": null
+  },
+  "with_snapshot": {
+    "with_snapshots": true,
+    "seconds": 2.0,
+    "writer_commits": 64770,
+    "writer_tps": 32380.7,
+    "snapshots": 7,
+    "snapshot_ms_mean": 43.5,
+    "snapshot_ms_max": 56.63,
+    "snapshot_rows_last": 56721,
+    "last_snapshot_integrity": [
+      "ok"
+    ],
+    "last_snapshot_rows": 56721,
+    "last_snapshot_lag_rows": 8049
+  }
+}

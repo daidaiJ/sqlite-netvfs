@@ -1,0 +1,1 @@
+{"role": "check", "label": "wal_two_clients", "db": "/mnt/nfs/race/wal.db", "integrity": ["ok"], "quick_check": ["ok"], "rows": 150, "tags": {"A": 150}}

@@ -1,0 +1,53 @@
+# OpenClaw 2.x SQLite mode on an RWX NFS PVC - single writer only.
+# OpenClaw's stock network-FS policy falls back to journal_mode=DELETE.
+# PERSIST was measured ~1.5x faster than DELETE on real NFSv4.2; use the
+# journal-mode override/patch described in ../README.md if your build supports
+# it. Never use WAL or a RollingUpdate on this shared mount.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openclaw-data-nfs
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: nfs-csi        # replace with your RWX storage class
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openclaw-nfs
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: openclaw-nfs
+  template:
+    metadata:
+      labels:
+        app: openclaw-nfs
+    spec:
+      containers:
+        - name: openclaw
+          image: your-openclaw-image:2.x   # replace with your OpenClaw image
+          env:
+            - name: OPENCLAW_SQLITE_BUSY_TIMEOUT_MS
+              value: "30000"
+            # Proposed/patch-backed override; verify support in your build:
+            - name: OPENCLAW_SQLITE_JOURNAL_MODE
+              value: "persist"
+            # Optional netvfs (only if the build loads SQLite extensions/VFS):
+            #   NETVFS_SO=/opt/sqlite-netvfs/netvfs.so
+            #   NETVFS_GROUP=0
+          volumeMounts:
+            - name: data
+              mountPath: /data/openclaw
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: openclaw-data-nfs
+# Mount options: NFSv4.2 (or 4.1), hard, timeo=600, retrans=2, default caching.
+# Avoid noac (measured 0.4-0.7x throughput) and nolock (unsafe).

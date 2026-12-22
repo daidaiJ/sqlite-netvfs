@@ -1,0 +1,1 @@
+{"role": "check", "label": "rollback_two_clients", "db": "/mnt/nfs/race/rb.db", "integrity": ["ok"], "quick_check": ["ok"], "rows": 398, "tags": {"A": 200, "B": 198}}

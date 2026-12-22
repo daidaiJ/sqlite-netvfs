@@ -1,0 +1,179 @@
+# OpenClaw 新版本 SQLite 模式迁移到网络存储 PVC（优化示例）
+
+本示例给出 **OpenClaw 2.x（SQLite 模式：共享 state 库 + 每 agent 独立库）** 从本地盘迁移到 Kubernetes PVC 的完整做法，并把 `sqlite-netvfs` 的研究验证结果落到可选配置中。
+
+> 事实基线（截至 2026-12-21 的 OpenClaw 文档/源码口径）：
+> - SQLite 是默认引擎；控制面在共享 state 库，每个 agent 一个独立库；Gateway 独占写，CLI/Doctor/cron/插件必须通过 Gateway 或停机后独占写。
+> - 文件系统检测：本地盘 → `wal`；NFS/SMB/CIFS/9p/virtiofs 等网络/共享文件系统 → 回退 `rollback`（即 `journal_mode=DELETE`）；SSHFS 直接拒绝；Btrfs 打开前尝试 `chattr +C`。
+> - 运维路径：`openclaw doctor --fix`（离线迁移且先备份）、`openclaw doctor --full-integrity-check`、`openclaw doctor --session-sqlite`；busy_timeout 可用 `OPENCLAW_SQLITE_BUSY_TIMEOUT_MS` 控制。
+> - `OPENCLAW_SQLITE_JOURNAL_MODE` 只是 issue #177287 的提案（截至上述日期 main 未见实现）。
+>
+> 本项目的 SQLite/NFS 数据来自真实 NFSv4.2 回环与延迟注入压测（同主机 Docker，非 OpenClaw 进程实测）；OpenClaw 二进制层面的 H12（`doctor` 全链路在 NFS 上）仍需在你的版本/环境复测。详见 `../../docs/validation-report.md`。
+
+---
+
+## 1. 结论先行
+
+| 存储形态 | 推荐方案 | 关键配置 |
+|---|---|---|
+| RWX（NFS/CephFS 等） | **首选**：本地热库（emptyDir/local PV）+ 定期在线快照到 PVC（或用 Litestream/LTX sidecar） | 热库 `WAL + synchronous=NORMAL`；快照走 SQLite backup API → `fsync` → 原子 rename → 目录 `fsync` |
+| RWX 上必须直接跑 SQLite | 单 Gateway、单 Pod、`Recreate`；把 network-FS 策略从 `DELETE` 改为 `PERSIST`；批处理事务 | `journal_mode=PERSIST` + `synchronous=FULL` + `busy_timeout=30000`；单连接可加 `locking_mode=EXCLUSIVE`；禁用 WAL/`noac`/`nolock` |
+| RWO 块设备（Ceph RBD/Longhorn/iSCSI） | 单 Pod 单写者，正常 WAL | `WAL + synchronous=NORMAL`（或 `FULL`）；`Recreate`；禁止跨节点同时挂载 |
+
+真实 NFSv4.2 实测（同主机回环、SQLite 3.45.1，详见验证报告）：
+
+| 指标（单连接 autocommit） | DELETE+FULL（OpenClaw 当前 NFS 默认） | PERSIST+FULL | PERSIST+FULL+EXCLUSIVE | 说明 |
+|---|---|---|---|---|
+| txn/s | 95.8（3 次中位 90.0） | 145.8 | **315.1** | 元数据 create+fsync+unlink p50 5.61ms 是 DELETE 慢的主因 |
+| p50 ms | 10.18 | 6.77 | **2.63** | |
+| batch100 行吞吐 | 8,494 行/s | — | **12,918 行/s** | 约 41× 单行 |
+| 本地热库 + 250ms 快照 | — | — | 本地写入 2.6–3.2 万 txn/s；快照 mean 43.5ms / max 56.6ms | 推荐形态 |
+
+不安全/无收益项（验证结果）：
+
+- 两个独立 NFS 客户端同时写同一 `DELETE` 库：出现 `disk I/O error`（198/200）；同一 WAL 库第二个客户端在 `journal_mode=WAL` 直接失败。**必须单写者**。
+- `noac` 挂载：吞吐降到默认的 0.4–0.7×；`4.1` 与 `4.2` 基本一致。
+- `netvfs group=1`（`syncfs` 组提交）：NFS 上无稳定收益（PERSIST +24%、DELETE -10%、WAL -23%），保持 `group=0`。
+- `page_size=64K`：小事务更慢，写字节放大；保持 4K。
+- WAL 在 NFS 单客户端下能跑且快（`WAL+NORMAL` 324.9 txn/s、0 fsync/事务），但依赖 NFS 客户端页缓存，多客户端直接失败，**仅可用于本地盘热库或 RWO 块设备**。
+
+---
+
+## 2. 三种部署形态（K8s 示例）
+
+### A. 本地热库 + 在线快照到 PVC（RWX 首选）
+
+- 清单：`k8s/openclaw-local-hot-snapshot.yaml`
+- 热库放 `emptyDir`（或本地 PV），OpenClaw 检测为本地文件系统 → 自动 `WAL + NORMAL`。
+- sidecar 每 ~250ms 用 SQLite backup API 生成单文件快照，`fsync` 后原子 `rename` 到 PVC，并 `fsync` 目录；保留最近 N 份。
+- 启动时 initContainer 把最新快照恢复进 `emptyDir`；RPO ≤ 250 ms（快照间隔 250 ms；最后一份 snapshot 滞后 8,049 行 ≈ 250 ms 写入量，快照耗时 mean 43.5 ms / max 56.6 ms，最坏观测窗口 ≈307 ms）。
+- 多个 agent 库时：把 sidecar 循环扩展到枚举所有 `*.db`，每个库独立快照/清单；或改用 Litestream/LTX sidecar。
+- 注意：`emptyDir` 随 Pod 调度变化，跨节点恢复需 `Recreate` 或调度到有本地 PV 的节点；快照目录本身若在 NFS 上，发布路径仍然只是大文件顺序写 + rename，不经过 SQLite 的网络事务路径。
+
+### B. RWX NFS 单写者直接运行
+
+- 清单：`k8s/openclaw-rwx-nfs-single-writer.yaml`
+- 必须：`replicas: 1`、`strategy: Recreate`、同一个库里任何时刻只有一个 Gateway 写者；禁止滚动更新。
+- 让 OpenClaw 使用 `PERSIST`（二选一，见 §3）：
+  1. 若你的版本已实现 `OPENCLAW_SQLITE_JOURNAL_MODE`（issue #177287 设计，需自行确认），设为 `persist`；
+  2. 或按 §3.2 修改 `src/infra/sqlite-wal-filesystem.ts` / `sqlite-wal.ts` 的 NFS 策略表，允许单写者下的 `persist`。
+- 如果暂时不能改 OpenClaw 的 journal 策略，它仍会按 `DELETE` 运行：可用同一清单（把 journal 覆盖去掉），收益来自应用侧批处理/单写者，性能停留在 DELETE 基线；建议优先走形态 A。
+- `EXCLUSIVE` 只适用于能把每个库收敛到单连接/单写线程的场景（OpenClaw 默认是多连接/worker 线程，不能直接开；需评估连接收敛）。
+
+### C. RWO 块设备 PVC
+
+- 清单：`k8s/openclaw-rwo-block.yaml`
+- 单 Pod 单写者；OpenClaw 视为本地文件系统使用 `WAL`。
+- 保持 `Recreate`；节点漂移前确认旧 Pod 已完全终止（K8s 卷挂载/租约 + 应用级 fencing），不能让两个 Pod 同时挂同一 RWO 卷。
+
+---
+
+## 3. 接入优化开关
+
+### 3.1 环境变量（`env.example`）
+
+```env
+OPENCLAW_SQLITE_BUSY_TIMEOUT_MS=30000
+# 提案/补丁开关（确认你的版本支持后再用；main 截至 2026-12-21 未实现）：
+OPENCLAW_SQLITE_JOURNAL_MODE=persist
+# netvfs 可选：
+NETVFS_SO=/opt/sqlite-netvfs/netvfs.so
+NETVFS_GROUP=0
+```
+
+### 3.2 策略修改示意（OpenClaw 源码补丁指引）
+
+OpenClaw 现有逻辑在 `src/infra/sqlite-wal-filesystem.ts` 把 NFS/SMB 等映射为 `rollback`，`src/infra/sqlite-wal.ts` 会执行 `PRAGMA journal_mode=DELETE` 并校验。要拿到真实 NFS 上 PERSIST 的 +52%：
+
+```diff
+- // network / shared filesystems -> rollback
+- if (isNetworkFs) return "rollback";
++ // network / shared filesystems -> persist for single-writer PVCs
++ // (still never WAL on shared mounts)
++ if (isNetworkFs) return "persist";
+```
+
+并把打开路径中强制 `PRAGMA journal_mode = DELETE` 的分支改为按解析结果执行（`persist` 时执行 `PRAGMA journal_mode = PERSIST` 并校验返回值）。仓库不包含 OpenClaw 源码；请按你使用的版本核对函数名与调用点，并在预发用 `openclaw doctor --full-integrity-check` 与 `tools/openclaw_preflight.py` 验证。多连接场景不要打开 `locking_mode=EXCLUSIVE`，除非先证明每库单连接。
+
+### 3.3 netvfs 的位置
+
+`netvfs.so` 是 SQLite 进程级 VFS 扩展，需要进程在打开数据库前 `sqlite3_load_extension` 并注册 VFS。如果 OpenClaw 版本的 SQLite binding 不支持加载扩展或自定义 VFS，那么：
+
+- 在预发用独立压测脚本（`../../scripts/nfs_bench.py` 等）验证存储与参数；
+- 生产使用形态 A（热库+快照）或形态 B/C 的 PRAGMA 策略；
+- 若自行集成，确保加载 `netvfs.so`（编译带 `-Wl,-z,nodelete`），连接使用 `vfs=netvfs`，所有延迟参数设 0，`group=0`（真实 NFS 实测无稳定收益），并用 `netvfs_stats()` 监控每事务 sync 次数/写字节。
+
+---
+
+## 4. 迁移步骤（新版本 OpenClaw → PVC）
+
+### 阶段 0：预检
+
+1. 确认单写者：只有一个 Gateway 写入目标数据目录；CLI/Doctor/cron/插件不并发写。
+2. 升级到目标 OpenClaw 新版本（先在原盘完成 schema 迁移与基线）：
+   ```bash
+   # 停止 Gateway 与写入者后（按你的部署方式停 Pod/进程）
+   openclaw doctor --fix                    # 离线迁移；内置先备份
+   openclaw doctor --full-integrity-check   # 确认迁移后基线完整
+   ```
+3. 查看目标目录的数据库与文件系统：
+   ```bash
+   # 指向 OpenClaw 实际状态/数据目录（不同安装/版本路径不同）
+   python3 tools/openclaw_preflight.py /path/to/openclaw-data
+   # 全量完整性检查用 --full；输出每组库的 journal_mode/page_size/旁文件大小/建议
+   ```
+4. 决定形态（A/B/C）；记录回滚备份路径与校验和；确认 PVC 容量 ≥ 2× 数据库 + 快照留存。
+
+### 阶段 1：离线快照迁移到目标 PVC
+
+1. 停止所有写入者（缩容到 0 / 停 Gateway，确认无 `*.db-wal`/`*.db-journal` 活跃连接）。
+2. 在能同时访问源与目标的位置运行（示例把目标 PVC 挂到 `/mnt/new-pvc`）：
+   ```bash
+   python3 tools/openclaw_migrate.py \
+     --src /old/openclaw-data \
+     --dst /mnt/new-pvc/openclaw-data \
+     --full-integrity
+   ```
+   - 对每个 `*.db`：WAL checkpoint(TRUNCATE) → 完整性检查 → SQLite backup API 写入目标临时文件 → 设定单文件 `journal_mode=DELETE`（不残留 `-wal/-shm`）→ `fsync` + 原子 rename + 目录 `fsync` → 再次检查并逐表比对行数；
+   - 输出 `openclaw-migration-manifest.json`（sha256、页数、行数、表行数、目标文件系统建议）。
+   - 重要：不要手工 `cp` 含未 checkpoint WAL 的库；不要复制 `-wal/-shm`。
+3. 在目标路径再次预检：
+   ```bash
+   python3 tools/openclaw_preflight.py /mnt/new-pvc/openclaw-data --full
+   ```
+
+### 阶段 2：部署与切换
+
+1. 按选定形态部署清单（先单副本）：
+   - 形态 A：`k8s/openclaw-local-hot-snapshot.yaml`（首次启动无快照则 fresh，或先放一份迁移快照到 `/snapshots/full-00000000.db`）；
+   - 形态 B：`k8s/openclaw-rwx-nfs-single-writer.yaml`（确保 PERSIST 策略生效；检查启动日志没有 WAL-on-network 报错）；
+   - 形态 C：`k8s/openclaw-rwo-block.yaml`。
+2. 挂载参数保持默认缓存：NFSv4.1/4.2、`hard,timeo=600,retrans=2`；不要 `noac`、`nolock`。
+3. 启动后验证：
+   - OpenClaw 日志/`PRAGMA journal_mode` 实际值符合预期（NFS 形态 B 应为 `persist`；形态 A/C 为 `wal`）；
+   - 运行 `python3 tools/openclaw_preflight.py <mounted-data>` 或 `openclaw doctor --full-integrity-check`（低峰）；
+   - 做一次小写入 + 读取 + 正常重启再读；形态 A 确认快照文件按时生成且 `integrity_check=ok`；
+   - 观察 `tools` 输出/metrics：commit p50/p95/p99、`syncs/事务`、`--wal/-journal` 峰值、NFS RPC 延迟与字节。
+
+### 阶段 3：回滚
+
+1. 停止新部署实例（防止双写）。
+2. 用阶段 1 之前的原目录备份/原 PVC 恢复（SQLite 快照为单文件，直接替换并删除同目录残留 `-wal/-shm`；使用原子 rename + fsync）。
+3. 启动旧部署，执行 `openclaw doctor --full-integrity-check` 与业务冒烟。
+4. 明确 RPO：切换窗口内写入新库但未进入迁移前备份的数据会丢失；如需零丢失，停写窗口内保持只读/停写直到验收通过。
+
+---
+
+## 5. 数据保证与验收清单
+
+| 检查 | 工具/命令 | 通过标准 |
+|---|---|---|
+| 迁移前后一致性 | `tools/openclaw_migrate.py`（表行数比对 + integrity/quick check + sha256 manifest） | 无 FAIL，manifest `ok: true` |
+| 目标文件系统策略 | `tools/openclaw_preflight.py` | 无 SSHFS；网络盘为单写者方案；全部 `check_ok` |
+| 经典 SQLite 行为 | `make test-classic`（ACID/约束/备份/锁/VACUUM/损坏检测/崩溃恢复） | 全部 PASS（见 `benchmarks/results/test_classic.json`） |
+| 崩溃恢复 | `scripts/crash.py`、`scripts/crash_multi.py`（本地）；`scripts/nfs_crash.py`（真实 NFS） | `integrity_check=ok`、已确认行不丢、无缺口 |
+| 数据完整性 | `openclaw doctor --full-integrity-check`、`PRAGMA integrity_check` | `ok` |
+| 快照恢复演练（形态 A） | 恢复最新 `full-*.db` 到临时目录并 preflight | 可打开、`integrity_check=ok`、行数合理 |
+| 回滚演练 | 用迁移前备份在预发恢复 | `integrity_check=ok`、业务冒烟通过 |
+
+**边界说明**：本项目验证覆盖进程级 `kill -9` 恢复、真实 NFSv4.2 回环的锁/Crash 测试、备份/快照一致性；**未覆盖掉电（power-loss）、NFS 服务端重启/网络分区、OpenClaw 二进制全链路（H12）**。生产前需在目标环境补测，详见 `../../docs/data-guarantees.md` 与 `../../docs/validation-report.md`。

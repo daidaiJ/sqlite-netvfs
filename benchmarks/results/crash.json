@@ -1,0 +1,478 @@
+[
+  {
+    "name": "delete_full",
+    "journal": "DELETE",
+    "sync": "FULL",
+    "exclusive": 0,
+    "group": 0,
+    "serialize": 0,
+    "rounds": 5,
+    "passed": 5,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 17,
+        "rows": 17,
+        "max_id": 17,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 34,
+        "rows": 34,
+        "max_id": 34,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 56,
+        "rows": 56,
+        "max_id": 56,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 71,
+        "rows": 71,
+        "max_id": 71,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 4,
+        "acked": 92,
+        "rows": 92,
+        "max_id": 92,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "persist_full",
+    "journal": "PERSIST",
+    "sync": "FULL",
+    "exclusive": 0,
+    "group": 0,
+    "serialize": 0,
+    "rounds": 5,
+    "passed": 5,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 17,
+        "rows": 17,
+        "max_id": 17,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 28,
+        "rows": 28,
+        "max_id": 28,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 39,
+        "rows": 39,
+        "max_id": 39,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 52,
+        "rows": 53,
+        "max_id": 53,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 4,
+        "acked": 67,
+        "rows": 67,
+        "max_id": 67,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "persist_full_excl",
+    "journal": "PERSIST",
+    "sync": "FULL",
+    "exclusive": 1,
+    "group": 0,
+    "serialize": 0,
+    "rounds": 5,
+    "passed": 5,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 23,
+        "rows": 24,
+        "max_id": 24,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 44,
+        "rows": 44,
+        "max_id": 44,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 71,
+        "rows": 71,
+        "max_id": 71,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 90,
+        "rows": 91,
+        "max_id": 91,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 4,
+        "acked": 118,
+        "rows": 118,
+        "max_id": 118,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "persist_full_group",
+    "journal": "PERSIST",
+    "sync": "FULL",
+    "exclusive": 0,
+    "group": 1,
+    "serialize": 0,
+    "rounds": 5,
+    "passed": 5,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 14,
+        "rows": 15,
+        "max_id": 15,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 29,
+        "rows": 29,
+        "max_id": 29,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 43,
+        "rows": 43,
+        "max_id": 43,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 51,
+        "rows": 52,
+        "max_id": 52,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 4,
+        "acked": 65,
+        "rows": 65,
+        "max_id": 65,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "wal_normal",
+    "journal": "WAL",
+    "sync": "NORMAL",
+    "exclusive": 0,
+    "group": 0,
+    "serialize": 0,
+    "rounds": 5,
+    "passed": 5,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 1358,
+        "rows": 1358,
+        "max_id": 1358,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 3706,
+        "rows": 3706,
+        "max_id": 3706,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 5859,
+        "rows": 5859,
+        "max_id": 5859,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 7635,
+        "rows": 7635,
+        "max_id": 7635,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 4,
+        "acked": 9160,
+        "rows": 9160,
+        "max_id": 9160,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "wal_full",
+    "journal": "WAL",
+    "sync": "FULL",
+    "exclusive": 0,
+    "group": 0,
+    "serialize": 0,
+    "rounds": 5,
+    "passed": 5,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 40,
+        "rows": 41,
+        "max_id": 41,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 82,
+        "rows": 83,
+        "max_id": 83,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 148,
+        "rows": 149,
+        "max_id": 149,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 194,
+        "rows": 195,
+        "max_id": 195,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 4,
+        "acked": 255,
+        "rows": 256,
+        "max_id": 256,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "wal_normal_group",
+    "journal": "WAL",
+    "sync": "NORMAL",
+    "exclusive": 0,
+    "group": 1,
+    "serialize": 0,
+    "rounds": 5,
+    "passed": 5,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 2482,
+        "rows": 2483,
+        "max_id": 2483,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 4515,
+        "rows": 4515,
+        "max_id": 4515,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 6154,
+        "rows": 6154,
+        "max_id": 6154,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 8335,
+        "rows": 8335,
+        "max_id": 8335,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 4,
+        "acked": 10509,
+        "rows": 10509,
+        "max_id": 10509,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  }
+]

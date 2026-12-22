@@ -1,0 +1,202 @@
+{
+  "label": "v42",
+  "mounts": [
+    "nfs-server:/ /mnt/nfs nfs4 rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,namlen=255,hard,fatal_neterrors=ENETDOWN:ENETUNREACH,proto=tcp,timeo=600,retrans=2,sec=sys,clientaddr=172.18.0.3,local_lock=none,addr=172.18.0.2 0 0"
+  ],
+  "reps": [
+    {
+      "scenario": "delete_full_auto",
+      "rep": 0,
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 1,
+      "tps": 94.8,
+      "rows_per_s": 94.8,
+      "p50_ms": 10.383,
+      "p95_ms": 14.166,
+      "syncs_per_commit": 3.0,
+      "fsync_per_commit": 3.0
+    },
+    {
+      "scenario": "delete_full_auto",
+      "rep": 1,
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 1,
+      "tps": 90.0,
+      "rows_per_s": 90.0,
+      "p50_ms": 10.667,
+      "p95_ms": 16.705,
+      "syncs_per_commit": 3.0,
+      "fsync_per_commit": 3.0
+    },
+    {
+      "scenario": "delete_full_auto",
+      "rep": 2,
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 1,
+      "tps": 77.0,
+      "rows_per_s": 77.0,
+      "p50_ms": 9.947,
+      "p95_ms": 18.205,
+      "syncs_per_commit": 3.0,
+      "fsync_per_commit": 3.0
+    },
+    {
+      "scenario": "persist_full_excl_auto",
+      "rep": 0,
+      "journal": "PERSIST",
+      "sync": "FULL",
+      "exclusive": 1,
+      "batch": 1,
+      "tps": 223.4,
+      "rows_per_s": 223.4,
+      "p50_ms": 4.387,
+      "p95_ms": 7.327,
+      "syncs_per_commit": 4.0,
+      "fsync_per_commit": 4.0
+    },
+    {
+      "scenario": "persist_full_excl_auto",
+      "rep": 1,
+      "journal": "PERSIST",
+      "sync": "FULL",
+      "exclusive": 1,
+      "batch": 1,
+      "tps": 191.9,
+      "rows_per_s": 191.9,
+      "p50_ms": 4.623,
+      "p95_ms": 8.694,
+      "syncs_per_commit": 4.0,
+      "fsync_per_commit": 4.0
+    },
+    {
+      "scenario": "persist_full_excl_auto",
+      "rep": 2,
+      "journal": "PERSIST",
+      "sync": "FULL",
+      "exclusive": 1,
+      "batch": 1,
+      "tps": 283.9,
+      "rows_per_s": 283.9,
+      "p50_ms": 2.718,
+      "p95_ms": 6.939,
+      "syncs_per_commit": 4.0,
+      "fsync_per_commit": 4.0
+    },
+    {
+      "scenario": "delete_full_batch100",
+      "rep": 0,
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 100,
+      "tps": 74.4,
+      "rows_per_s": 7435.2,
+      "p50_ms": 11.826,
+      "p95_ms": 20.774,
+      "syncs_per_commit": 3.0,
+      "fsync_per_commit": 3.0
+    },
+    {
+      "scenario": "delete_full_batch100",
+      "rep": 1,
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 100,
+      "tps": 80.5,
+      "rows_per_s": 8049.6,
+      "p50_ms": 12.226,
+      "p95_ms": 17.569,
+      "syncs_per_commit": 3.0,
+      "fsync_per_commit": 3.0
+    },
+    {
+      "scenario": "delete_full_batch100",
+      "rep": 2,
+      "journal": "DELETE",
+      "sync": "FULL",
+      "exclusive": 0,
+      "batch": 100,
+      "tps": 88.9,
+      "rows_per_s": 8887.5,
+      "p50_ms": 10.233,
+      "p95_ms": 16.834,
+      "syncs_per_commit": 3.0,
+      "fsync_per_commit": 3.0
+    },
+    {
+      "scenario": "wal_normal_auto",
+      "rep": 0,
+      "journal": "WAL",
+      "sync": "NORMAL",
+      "exclusive": 0,
+      "batch": 1,
+      "tps": 202.9,
+      "rows_per_s": 202.9,
+      "p50_ms": 4.948,
+      "p95_ms": 8.169,
+      "syncs_per_commit": 0.0,
+      "fsync_per_commit": 0.0
+    },
+    {
+      "scenario": "wal_normal_auto",
+      "rep": 1,
+      "journal": "WAL",
+      "sync": "NORMAL",
+      "exclusive": 0,
+      "batch": 1,
+      "tps": 263.6,
+      "rows_per_s": 263.6,
+      "p50_ms": 4.132,
+      "p95_ms": 6.136,
+      "syncs_per_commit": 0.0,
+      "fsync_per_commit": 0.0
+    },
+    {
+      "scenario": "wal_normal_auto",
+      "rep": 2,
+      "journal": "WAL",
+      "sync": "NORMAL",
+      "exclusive": 0,
+      "batch": 1,
+      "tps": 329.7,
+      "rows_per_s": 329.7,
+      "p50_ms": 2.134,
+      "p95_ms": 6.018,
+      "syncs_per_commit": 0.0,
+      "fsync_per_commit": 0.0
+    }
+  ],
+  "summary": {
+    "delete_full_auto": {
+      "reps": 3,
+      "tps_median": 90.0,
+      "p50_ms_median": 10.383,
+      "rows_per_s_median": 90.0
+    },
+    "persist_full_excl_auto": {
+      "reps": 3,
+      "tps_median": 223.4,
+      "p50_ms_median": 4.387,
+      "rows_per_s_median": 223.4
+    },
+    "delete_full_batch100": {
+      "reps": 3,
+      "tps_median": 80.5,
+      "p50_ms_median": 11.826,
+      "rows_per_s_median": 8049.6
+    },
+    "wal_normal_auto": {
+      "reps": 3,
+      "tps_median": 263.6,
+      "p50_ms_median": 4.132,
+      "rows_per_s_median": 263.6
+    }
+  }
+}

@@ -1,0 +1,1 @@
+{"role": "check", "label": "exclusive_guard", "db": "/mnt/nfs/race/excl.db", "integrity": ["ok"], "quick_check": ["ok"], "rows": 1, "tags": {"hold": 1}}

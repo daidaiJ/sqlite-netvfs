@@ -1,0 +1,125 @@
+# Pattern A (preferred on RWX): local hot SQLite DB + periodic online snapshots
+# published to a PVC. The app writes with WAL+NORMAL on an emptyDir/local PV;
+# a sidecar uses the SQLite backup API and fsync+rename to publish snapshots.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sqlite-snapshots
+spec:
+  accessModes: ["ReadWriteOnce"]   # use ReadWriteMany if a different pod restores
+  storageClassName: nfs-csi        # any durable storage class
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sqlite-snapshot-loop
+data:
+  snapshot_loop.py: |
+    import glob, os, sqlite3, time
+
+    SRC = os.environ.get("DB_PATH", "/hot/app.db")
+    OUT = os.environ.get("SNAPSHOT_DIR", "/snapshots")
+    INTERVAL = float(os.environ.get("SNAPSHOT_INTERVAL", "0.25"))
+    KEEP = int(os.environ.get("SNAPSHOT_KEEP", "10"))
+
+    os.makedirs(OUT, exist_ok=True)
+    seq = 0
+    while True:
+        try:
+            tmp = os.path.join(OUT, f".tmp-{os.getpid()}-{seq}.db")
+            final = os.path.join(OUT, f"full-{seq:08d}.db")
+            src = sqlite3.connect(SRC, timeout=2)
+            dst = sqlite3.connect(tmp)
+            src.backup(dst)
+            dst.commit()
+            dst.close()
+            src.close()
+            fd = os.open(tmp, os.O_RDONLY)
+            os.fsync(fd)
+            os.close(fd)
+            os.replace(tmp, final)
+            dfd = os.open(OUT, os.O_RDONLY)
+            os.fsync(dfd)
+            os.close(dfd)
+            seq += 1
+            for old in sorted(glob.glob(os.path.join(OUT, "full-*.db")))[:-KEEP]:
+                os.unlink(old)
+        except Exception as exc:  # keep retrying on transient errors
+            print("snapshot failed:", exc, flush=True)
+        time.sleep(INTERVAL)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sqlite-app-local-hot
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: sqlite-app-local-hot
+  template:
+    metadata:
+      labels:
+        app: sqlite-app-local-hot
+    spec:
+      initContainers:
+        - name: restore-latest
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              latest=$(ls -t /snapshots/full-*.db 2>/dev/null | head -n1 || true)
+              if [ -n "$latest" ]; then
+                cp "$latest" /hot/app.db
+                echo "restored $latest"
+              else
+                echo "no snapshot yet; starting fresh"
+              fi
+          volumeMounts:
+            - name: hot
+              mountPath: /hot
+            - name: snapshots
+              mountPath: /snapshots
+      containers:
+        - name: app
+          image: your-app:latest   # replace with your application image
+          env:
+            - name: DB_PATH
+              value: /hot/app.db
+            # App opens DB on local disk with WAL + NORMAL (see docs/pvc-guide.md).
+          volumeMounts:
+            - name: hot
+              mountPath: /hot
+        - name: snapshot
+          image: python:3.12-alpine
+          env:
+            - name: DB_PATH
+              value: /hot/app.db
+            - name: SNAPSHOT_DIR
+              value: /snapshots
+            - name: SNAPSHOT_INTERVAL
+              value: "0.25"
+          command: ["python3", "/opt/snapshot/snapshot_loop.py"]
+          volumeMounts:
+            - name: hot
+              mountPath: /hot
+            - name: snapshots
+              mountPath: /snapshots
+            - name: snapshot-script
+              mountPath: /opt/snapshot
+      volumes:
+        - name: hot
+          emptyDir: {}
+        - name: snapshots
+          persistentVolumeClaim:
+            claimName: sqlite-snapshots
+        - name: snapshot-script
+          configMap:
+            name: sqlite-snapshot-loop

@@ -1,0 +1,401 @@
+[
+  {
+    "name": "nfs_delete_full",
+    "journal": "DELETE",
+    "sync": "FULL",
+    "exclusive": 0,
+    "group": 0,
+    "vfs": "unix",
+    "rounds": 4,
+    "passed": 4,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 37,
+        "rows": 37,
+        "max_id": 37,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 71,
+        "rows": 71,
+        "max_id": 71,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 85,
+        "rows": 85,
+        "max_id": 85,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 122,
+        "rows": 122,
+        "max_id": 122,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "nfs_persist_full",
+    "journal": "PERSIST",
+    "sync": "FULL",
+    "exclusive": 0,
+    "group": 0,
+    "vfs": "unix",
+    "rounds": 4,
+    "passed": 4,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 37,
+        "rows": 37,
+        "max_id": 37,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 67,
+        "rows": 67,
+        "max_id": 67,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 117,
+        "rows": 117,
+        "max_id": 117,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 154,
+        "rows": 155,
+        "max_id": 155,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "nfs_persist_full_excl",
+    "journal": "PERSIST",
+    "sync": "FULL",
+    "exclusive": 1,
+    "group": 0,
+    "vfs": "unix",
+    "rounds": 4,
+    "passed": 4,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 107,
+        "rows": 107,
+        "max_id": 107,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 201,
+        "rows": 202,
+        "max_id": 202,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 334,
+        "rows": 334,
+        "max_id": 334,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 434,
+        "rows": 434,
+        "max_id": 434,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "nfs_wal_normal",
+    "journal": "WAL",
+    "sync": "NORMAL",
+    "exclusive": 0,
+    "group": 0,
+    "vfs": "unix",
+    "rounds": 4,
+    "passed": 4,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 102,
+        "rows": 102,
+        "max_id": 102,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 206,
+        "rows": 207,
+        "max_id": 207,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 316,
+        "rows": 317,
+        "max_id": 317,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 403,
+        "rows": 404,
+        "max_id": 404,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "nfs_wal_full",
+    "journal": "WAL",
+    "sync": "FULL",
+    "exclusive": 0,
+    "group": 0,
+    "vfs": "unix",
+    "rounds": 4,
+    "passed": 4,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 38,
+        "rows": 39,
+        "max_id": 39,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 114,
+        "rows": 115,
+        "max_id": 115,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 151,
+        "rows": 152,
+        "max_id": 152,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 221,
+        "rows": 221,
+        "max_id": 221,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "nfs_persist_full_group",
+    "journal": "PERSIST",
+    "sync": "FULL",
+    "exclusive": 0,
+    "group": 1,
+    "vfs": "netvfs",
+    "rounds": 4,
+    "passed": 4,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 27,
+        "rows": 27,
+        "max_id": 27,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 63,
+        "rows": 63,
+        "max_id": 63,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 98,
+        "rows": 99,
+        "max_id": 99,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 127,
+        "rows": 127,
+        "max_id": 127,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  },
+  {
+    "name": "nfs_wal_normal_group",
+    "journal": "WAL",
+    "sync": "NORMAL",
+    "exclusive": 0,
+    "group": 1,
+    "vfs": "netvfs",
+    "rounds": 4,
+    "passed": 4,
+    "failed": 0,
+    "details": [
+      {
+        "round": 0,
+        "acked": 89,
+        "rows": 89,
+        "max_id": 89,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 1,
+        "acked": 193,
+        "rows": 194,
+        "max_id": 194,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 2,
+        "acked": 289,
+        "rows": 289,
+        "max_id": 289,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      },
+      {
+        "round": 3,
+        "acked": 356,
+        "rows": 357,
+        "max_id": 357,
+        "integrity": [
+          "ok"
+        ],
+        "pass": true,
+        "stderr_tail": ""
+      }
+    ]
+  }
+]

@@ -1,0 +1,22 @@
+{
+  "fsync_4k": {
+    "p50_ms": 0.33,
+    "p95_ms": 2.967,
+    "mean_ms": 0.72
+  },
+  "fdatasync_4k": {
+    "p50_ms": 0.342,
+    "p95_ms": 2.964,
+    "mean_ms": 0.662
+  },
+  "syncfs": {
+    "p50_ms": 1.38,
+    "p95_ms": 3.938,
+    "mean_ms": 1.941
+  },
+  "create_4k_fsync_unlink": {
+    "p50_ms": 5.607,
+    "p95_ms": 10.189,
+    "mean_ms": 6.572
+  }
+}

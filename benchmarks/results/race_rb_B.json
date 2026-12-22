@@ -1,0 +1,1 @@
+{"role": "writer", "tag": "B", "ok": 198, "attempted": 200, "errors": ["1000:OperationalError:disk I/O error", "1001:OperationalError:disk I/O error"], "n_errors": 2}
