@@ -28,6 +28,8 @@ This project is a VFS wrapper and validation toolkit; **data safety comes from S
 
 补充：所有 `kill -9` 测试的回滚/恢复由 SQLite 自动完成，未出现需要人工清理的坏页或残留脏页导致打开失败；ACK 行号打印在提交之后，因此崩溃时最多可能看到 1 条未打印 ACK 但已提交的行（测试接受 `acked ≤ max_id ≤ acked+1`），这属于多出 1 行，不是已 ACK 数据丢失。
 
+口径对比（异步 WAL 段复制 vs 本项目的快照模式）：配套设计文档 `openclaw-sqlite-hot-nfs-s3-io-optimization-design.md`（`daidaiJ/agent-teams-docs`）采用“本地热库 + 每 100 ms 采集并上传 WAL 段（`walIntervalMs=100`）+ 2 s 快照”。其 SIGKILL 实测丢失窗口为 83.7 ms / 90.5 ms（约 84–91 ms，突发写入、尾部丢失），这是**实测窗口**而非“最多 100 ms”的硬上限：文档同时注明峰值写入超过上传吞吐时窗口会拉大，需背压或同步 ACK。本项目形态 A 是该思路的 **仅快照（snapshot-only）** 原型，因此 RPO 等于快照间隔（250 ms）。若要把 RPO 压到 100 ms 以内，需要引入异步 WAL 段复制，或把快照间隔降到 100 ms 并在目标存储上重新测量。
+
 ## Verified guarantees
 
 | Property | How it is verified | Result / evidence |
