@@ -138,6 +138,8 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 
 跨节点 k3s 验证是部署基线（`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`）：Ubuntu 节点 `10.254.254.105` 提供 NFSv4.2，Pod 固定调度在 CentOS worker `10.254.254.103`，连续 8 次运行，全部 `integrity_check=ok`。原版 OpenClaw NFS 基线（DELETE+FULL、同步 `DatabaseSync`）为 34.3–114.6 turns/s（中位 80.3，波动大）；`PERSIST+FULL` 42.5–77.2（51.1，约 0.64×）；`PERSIST+FULL+EXCLUSIVE+journal_cache` 87.7–130.2（102.2，约 1.3×）；驱动组提交 161.9–688.5（465.2，约 5.8×）；组提交 + `EXCLUSIVE` 425.7–1090.6（687.1，约8.6×）；直连 NFS 全优化 425.3–1000.5（603.5，约 7.5×）；本地热库 WAL+NORMAL + 250 ms 快照 1,706.8–2,357.6（2,102.2，约 26×）；**1+1+1 全优化叠加（本地热库 + 组提交 `windowMs=0` + `netvfs.so` + 250 ms 快照）2,332.2–2,765.9（2,518.2，约 31×）**。运行间波动较大，请使用中位数与范围。完整矩阵与分层指南：[`docs/zh-CN/adoption-guide.md`](docs/zh-CN/adoption-guide.md) 及 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md) §12。
 
+**相对本地 SQLite 的性能开销：** 同一跨节点实验里，Pod 本地无快照 `WAL+NORMAL` 参考中位 3,418.6 turns/s（约 43× 原版 NFS 基线）；`1+1+1` 全优化叠加中位 2,518.2 turns/s（约 31×），约为本地无快照性能的 74%（衰减约 26%），同时提供 PVC 持久化、在线快照与恢复能力（Pod 丢失 RPO ≈ 250 ms + 单轮快照周期，中位上界约 305 ms，最坏观测约 370 ms）。带 PVC 持久化的全优化方案保住了本地 SQLite 约四分之三的吞吐。
+
 语义、限制与完整数据：[`drivers/ts-sqlite/README.zh-CN.md`](drivers/ts-sqlite/README.zh-CN.md) · [English](drivers/ts-sqlite/README.md)。
 
 ---
