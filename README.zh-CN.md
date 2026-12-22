@@ -131,7 +131,9 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 | PERSIST+FULL | 126.9 ops/s | 718.4 ops/s（5.7×，p50 9.3 ms） | 0.50 | 656.1 ops/s |
 | WAL+NORMAL | 271.0 ops/s | 1,448.1 ops/s（5.3×） | 0 | 1,384.5 ops/s |
 
-同一 NFSv4.2 回环上的 OpenClaw 风格端到端负载（`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`，800 会话×20 消息，三次运行）：原版 DELETE+FULL 为 13.6–14.8 turns/s、启动 6.1–8.7 ms、历史读取 p50 0.089–0.159 ms。移植版 1+1+1 组合（PERSIST+FULL + 驱动组提交 + `lockingMode: "EXCLUSIVE"` + `netvfs.journalCache=1`）达到 **245.0–261.6 turns/s**、启动 6.5–7.1 ms、读取 p50 0.060–0.063 ms、删除 10.2–14.4 ms，各阶段达到或超过原版并保持 NFS FULL 持久性。`EXCLUSIVE` 与 `journalCache` 要求单写者（`EXCLUSIVE` 还要求每库单连接）；新进程仍对每个库探测一次。本地热库 WAL + 快照仍最快：1,817.8–1,975.5 turns/s，5 库快照周期均值 88.9–113.1 ms / 最大 90.7–133.9 ms，Pod 丢失 RPO ≈ 250 ms + 单轮。
+同一 NFSv4.2 回环上的 OpenClaw 风格端到端负载（`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`，800 会话×20 消息，三次运行）：原版 OpenClaw NFS 基线（DELETE+FULL、同步 `DatabaseSync`、无组提交、无 `netvfs.so`）为 13.6–14.8 turns/s、启动 6.1–8.7 ms、历史读取 p50 0.089–0.159 ms。移植版 1+1+1 组合（PERSIST+FULL + 驱动组提交 + `lockingMode: "EXCLUSIVE"` + `netvfs.journalCache=1`）达到 **245.0–261.6 turns/s**、启动 6.5–7.1 ms、读取 p50 0.060–0.063 ms、删除 10.2–14.4 ms，各阶段达到或超过原版并保持 NFS FULL 持久性。`EXCLUSIVE` 与 `journalCache` 要求单写者（`EXCLUSIVE` 还要求每库单连接）；新进程仍对每个库探测一次。本地热库 WAL + 快照仍最快：1,817.8–1,975.5 turns/s，5 库快照周期均值 88.9–113.1 ms / 最大 90.7–133.9 ms，Pod 丢失 RPO ≈ 250 ms + 单轮。
+
+这里的 turns/s 是驱动层 E2E 指标；上文“实测结果”表中的 95.8/145.8/315.1 txn/s 是原生 sqlite3 单连接 autocommit 的独立基准。
 
 语义、限制与完整数据：[`drivers/ts-sqlite/README.zh-CN.md`](drivers/ts-sqlite/README.zh-CN.md) · [English](drivers/ts-sqlite/README.md)。
 

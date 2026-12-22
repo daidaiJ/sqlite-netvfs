@@ -154,9 +154,11 @@ The throughput difference is run-to-run noise (disk/scheduling); the point is wr
 
 `drivers/ts-sqlite/bench/openclaw-e2e.ts` (real NFSv4.2 loopback, three sequential runs, sources `drivers/ts-sqlite/bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`): shared state DB + 4 per-agent DBs, 800 sessions × 20 messages; timed startup (open 5 DBs + `quick_check`), history read (recent sessions + last 50 messages × 100), 120 turns (4 state + 2 agent statements each, 8 concurrent async), and 15 history deletes (5 sessions + messages per transaction). The local-hot shape adds a separate snapshot sidecar that snapshots all 5 DBs to NFS every 250 ms.
 
+“Stock OpenClaw NFS baseline” means OpenClaw's default network-filesystem policy: `journal_mode=DELETE`, `synchronous=FULL`, synchronous `DatabaseSync`, with no driver group commit and no `netvfs.so` loaded. It is the control for this same single-connection sync E2E workload; the single-connection NFS benchmark (`benchmarks/results/nfs_single.json`) separately reports native sqlite3 single-connection autocommit `txn/s`.
+
 | Scenario | Startup ms | History read p50 ms | Turns/s (p50 ms) | Delete txn mean ms |
 |---|---|---|---|---|
-| Stock NFS: DELETE+FULL sync | 6.1–8.7 | 0.089–0.159 | 13.6–14.8 (66–70) | 13.0–14.6 |
+| Stock OpenClaw NFS baseline: DELETE+FULL, sync `DatabaseSync` (no group commit/extension) | 6.1–8.7 | 0.089–0.159 | 13.6–14.8 (66–70) | 13.0–14.6 |
 | Ported NFS: PERSIST+FULL sync | 22.5–26.9 | 2.277–2.413 | 18.5–20.4 (47–52) | 11.0–13.2 |
 | Ported NFS: PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache` sync | 6.6–9.4 | 0.061–0.110 | 32.0–36.2 (26–29) | 8.1–10.8 |
 | Ported NFS: PERSIST+FULL + TS driver group commit | 21.9–26.7 | 2.422–2.542 | 168.8–175.9 (44–45) | 13.7–16.5 |
