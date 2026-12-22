@@ -132,11 +132,11 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 | PERSIST+FULL | 126.9 ops/s | 718.4 ops/s（5.7×，p50 9.3 ms） | 0.50 | 656.1 ops/s |
 | WAL+NORMAL | 271.0 ops/s | 1,448.1 ops/s（5.3×） | 0 | 1,384.5 ops/s |
 
-容器回环参考（`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`）：原版 OpenClaw NFS 基线 13.6–14.8 turns/s；1+1+1 全优化叠加 245.0–261.6 turns/s；本地热库 1,817.8–1,975.5 turns/s。这些倍数属于特定环境，部署判断以下方跨节点基线为准。
+容器回环参考（`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`）：原版 OpenClaw NFS 基线 13.6–14.8 turns/s；直连 NFS 全栈 245.0–261.6 turns/s；本地热库 1,817.8–1,975.5 turns/s。这些倍数属于特定环境，部署判断以下方跨节点基线为准。
 
 这里的 turns/s 是驱动层 E2E 指标；上文“实测结果”表中的 95.8/145.8/315.1 txn/s 是原生 sqlite3 单连接 autocommit 的独立基准。
 
-跨节点 k3s 验证是部署基线（`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`）：Ubuntu 节点 `10.254.254.105` 提供 NFSv4.2，Pod 固定调度在 CentOS worker `10.254.254.103`，连续 8 次运行，全部 `integrity_check=ok`。原版 OpenClaw NFS 基线（DELETE+FULL、同步 `DatabaseSync`）为 35.4–57.2 turns/s（中位 56.8）；`PERSIST+FULL` 37.9–61.8（59.4，约 1.05×）；`PERSIST+FULL+EXCLUSIVE+journal_cache` 73.0–126.1（75.9，约 1.3×）；驱动组提交 143.1–745.4（635.5，约 11×）；组提交 + `EXCLUSIVE` 280.8–1069.0（908.5，约 16×）；1+1+1 全优化叠加（适配层 + 驱动组提交 + netvfs 扩展）221.7–995.5（507.1，约 8.9×）；本地热库 WAL+NORMAL + 250 ms 快照 1,801.3–2,291.3（2,076.2，约 37×）。运行间波动较大，请使用中位数与范围。完整矩阵与分层指南：[`docs/zh-CN/adoption-guide.md`](docs/zh-CN/adoption-guide.md) 及 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md) §12。
+跨节点 k3s 验证是部署基线（`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`）：Ubuntu 节点 `10.254.254.105` 提供 NFSv4.2，Pod 固定调度在 CentOS worker `10.254.254.103`，连续 8 次运行，全部 `integrity_check=ok`。原版 OpenClaw NFS 基线（DELETE+FULL、同步 `DatabaseSync`）为 34.3–114.6 turns/s（中位 80.3，波动大）；`PERSIST+FULL` 42.5–77.2（51.1，约 0.64×）；`PERSIST+FULL+EXCLUSIVE+journal_cache` 87.7–130.2（102.2，约 1.3×）；驱动组提交 161.9–688.5（465.2，约 5.8×）；组提交 + `EXCLUSIVE` 425.7–1090.6（687.1，约8.6×）；直连 NFS 全优化 425.3–1000.5（603.5，约 7.5×）；本地热库 WAL+NORMAL + 250 ms 快照 1,706.8–2,357.6（2,102.2，约 26×）；**1+1+1 全优化叠加（本地热库 + 组提交 `windowMs=0` + `netvfs.so` + 250 ms 快照）2,332.2–2,765.9（2,518.2，约 31×）**。运行间波动较大，请使用中位数与范围。完整矩阵与分层指南：[`docs/zh-CN/adoption-guide.md`](docs/zh-CN/adoption-guide.md) 及 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md) §12。
 
 语义、限制与完整数据：[`drivers/ts-sqlite/README.zh-CN.md`](drivers/ts-sqlite/README.zh-CN.md) · [English](drivers/ts-sqlite/README.md)。
 
@@ -144,14 +144,15 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 
 ## 优化分层与采纳指南（摘要）
 
-[`docs/zh-CN/adoption-guide.md`](docs/zh-CN/adoption-guide.md) 把方案拆成四个可独立采纳的层，并给出跨节点 k3s NFSv4.2 PVC 的实测收益（8 次运行，中位 turns/s 对比原版 56.8）：
+[`docs/zh-CN/adoption-guide.md`](docs/zh-CN/adoption-guide.md) 把方案拆成四个可独立采纳的层，并给出跨节点 k3s NFSv4.2 PVC 的实测收益（8 次运行，中位 turns/s 对比原版 80.3；原版基线范围 34.3–114.6）：
 
-| 层 | 增加什么 | 跨节点中位结果 |
+| 层 / 组合 | 增加什么 | 跨节点中位结果 |
 |---|---|---|
-| **L1 适配层** | OpenClaw 存储策略、`PERSIST+FULL`、可选 `lockingMode=EXCLUSIVE`、内联 `netvfs` | 仅 `PERSIST+FULL` 59.4（约 1.05×）；加 `EXCLUSIVE` + `journal_cache` 75.9（约 1.3×） |
-| **L2 定制驱动** | 通过 `write(tx => ...)` 做组提交 | 635.5（约 11×）；加 `EXCLUSIVE` 908.5（约 16×） |
+| **L1 适配层** | OpenClaw 存储策略、`PERSIST+FULL`、可选 `lockingMode=EXCLUSIVE`、内联 `netvfs` | 仅 `PERSIST+FULL` 51.1（约 0.64×）；加 `EXCLUSIVE` + `journal_cache` 102.2（约 1.3×） |
+| **L2 定制驱动** | 通过 `write(tx => ...)` 做组提交 | 465.2（约 5.8×）；加 `EXCLUSIVE` 687.1（约 8.6×） |
 | **L3 VFS 扩展** | `netvfs.so`、`journal_cache=1` | 依赖环境；启用组提交后没有稳定增量收益 |
-| **L4 本地热库** | 本地 `WAL+NORMAL` + 250 ms 快照 sidecar 到 PVC | 2,076.2（约 37×）；RPO ≈ 250 ms + 单轮快照周期 |
+| **L4 本地热库** | 本地 `WAL+NORMAL` + 250 ms 快照 sidecar 到 PVC | 2,102.2（约 26×）；RPO ≈ 250 ms + 单轮快照周期 |
+| **1+1+1 全优化叠加** | L1 + L2（`windowMs=0`）+ L3 + L4 | **2,518.2（约 31×）**；RPO ≈ 250 ms + 单轮快照周期 |
 
 各层消除不同瓶颈，收益不能简单相加。按持久性目标、连接模型以及写入调用点能否改造来选择；指南包含按部署场景的选择表与约束。
 
@@ -181,7 +182,7 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 
 | 场景 | 进程崩溃（`kill -9`） | 断电 / 存储故障 | 坏页 / 脏页 |
 |---|---|---|---|
-| 本地热库 WAL+NORMAL + 250 ms 快照循环 | 0 ms | 单库原型最坏观测 RPO ≤307 ms（拷贝 mean 43.5 / max 56.6 ms）；5 库 OpenClaw 风格 E2E 周期均值 88.9–113.1 ms / 最大 90.7–133.9 ms，上界 ≈250 ms + 单轮（~340–400 ms）；断电未测 | 0 页 |
+| 本地热库 WAL+NORMAL + 250 ms 快照循环 | 0 ms | 单库原型最坏观测 RPO ≤307 ms（拷贝 mean 43.5 / max 56.6 ms）；跨节点 5 库 OpenClaw 风格 E2E 周期在 1+1+1 组合下均值 34.6–76.6 ms / 最大 36.7–120.2 ms（同步本地热库 33.6–119.2 / 36.0–120.4），上界 ≈250 ms + 单轮（中位约 305 ms，最坏观测约 370 ms）；断电未测 | 0 页 |
 | NFS 单写者 PERSIST/DELETE + FULL / EXCLUSIVE / 组提交 | 0 ms | 未测 | 0 页 |
 | RWO 块设备 WAL+FULL 或 WAL+NORMAL | 0 ms | 未测；WAL+NORMAL 断电丢失窗口没有毫秒级上界 | 0 页 |
 | NFS WAL+NORMAL（仅单客户端，禁用于 RWX） | 0 ms | 无法量化：每事务 0 次 fsync，页缓存回写窗口可达秒级 | 0 页（单客户端） |
@@ -190,7 +191,7 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 
 ## OpenClaw 2.x SQLite 迁移示例
 
-OpenClaw 新版 SQLite 模式（共享 state 库 + 每 agent 独立库）有自己的文件系统策略：本地 → WAL，NFS/SMB → rollback（`DELETE`），SSHFS → 拒绝。在跨节点 k3s NFSv4.2 PVC 上，原版 DELETE+FULL 基线中位 56.8 turns/s；`PERSIST+FULL` 约 1.05×，`PERSIST+FULL+EXCLUSIVE+journal_cache` 约 1.3×，驱动组提交约 11×，组提交 + `EXCLUSIVE` 约 16×，1+1+1 全优化叠加约 8.9×；本地热库 + 快照约 37×（中位 2,076.2 turns/s），仍是 RWX 的推荐形态，代价是快照式 RPO。
+OpenClaw 新版 SQLite 模式（共享 state 库 + 每 agent 独立库）有自己的文件系统策略：本地 → WAL，NFS/SMB → rollback（`DELETE`），SSHFS → 拒绝。在跨节点 k3s NFSv4.2 PVC 上，原版 DELETE+FULL 基线中位 80.3 turns/s（范围 34.3–114.6）；`PERSIST+FULL` 约 0.64×，`PERSIST+FULL+EXCLUSIVE+journal_cache` 约 1.3×，驱动组提交约 5.8×，组提交 + `EXCLUSIVE` 约 8.6×，直连 NFS 全优化约 7.5×，本地热库 + 快照约 26×（中位 2,102.2 turns/s），累加全部优化项的 1+1+1 组合（本地热库 + 组提交 `windowMs=0` + `netvfs.so` + 快照）约 31×（中位 2,518.2 turns/s）。RWX 下仍以本地热库为架构方向，代价是快照式 RPO。
 
 示例项目包含迁移指南、预检与离线迁移工具、Kubernetes 清单：
 

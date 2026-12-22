@@ -261,7 +261,7 @@ function openDb(dbPath: string, kind: "local" | "shared_network", scenario: Scen
   if (scenario.mode === "group") {
     return openOpenClawGroupCommitDatabase(dbPath, {
       ...base,
-      windowMs: args.windowMs,
+      windowMs: scenario.windowMs ?? args.windowMs,
       maxBatch: args.maxBatch,
     });
   }
@@ -278,6 +278,8 @@ interface Scenario {
   snapshot: boolean;
   lockingMode?: "NORMAL" | "EXCLUSIVE";
   netvfs?: { journalCache?: 0 | 1 };
+  /** Override group-commit collection window for this scenario (local storage uses 0 ms). */
+  windowMs?: number;
 }
 
 const SCENARIOS: Scenario[] = [
@@ -331,7 +333,7 @@ const SCENARIOS: Scenario[] = [
   },
   {
     name: "ported_nfs_persist_group_commit_full",
-    label: "Ported 1+1+1 on NFS: PERSIST + FULL + group commit + EXCLUSIVE + netvfs journal_cache",
+    label: "Ported direct-NFS full stack: PERSIST + FULL + group commit + EXCLUSIVE + netvfs journal_cache",
     store: "nfs",
     journalMode: "PERSIST",
     synchronous: "FULL",
@@ -348,6 +350,17 @@ const SCENARIOS: Scenario[] = [
     synchronous: "NORMAL",
     mode: "sync",
     snapshot: true,
+  },
+  {
+    name: "ported_local_hot_snapshot_group_full",
+    label: "Ported 1+1+1 all-layer: local hot WAL+NORMAL + TS driver group commit (windowMs=0) + netvfs extension + 250 ms snapshot sidecar to NFS",
+    store: "local",
+    journalMode: "WAL",
+    synchronous: "NORMAL",
+    mode: "group",
+    snapshot: true,
+    netvfs: { journalCache: 1 },
+    windowMs: 0,
   },
   {
     name: "ported_local_rwo_wal",

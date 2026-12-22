@@ -132,11 +132,11 @@ Measured on real NFSv4.2 loopback (Node 24.14.0, SQLite 3.51.2, 8 async writers,
 | PERSIST+FULL | 126.9 ops/s | 718.4 ops/s (5.7×, p50 9.3 ms) | 0.50 | 656.1 ops/s |
 | WAL+NORMAL | 271.0 ops/s | 1,448.1 ops/s (5.3×) | 0 | 1,384.5 ops/s |
 
-Container-loopback reference only (`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`): the stock OpenClaw NFS baseline does 13.6–14.8 turns/s; the full 1+1+1 stack reaches 245.0–261.6 turns/s; local-hot reaches 1,817.8–1,975.5 turns/s. Those multipliers are environment-specific; use the cross-node baseline below.
+Container-loopback reference only (`bench/results/openclaw-e2e-nfs-opt{1,2,3}.json`): the stock OpenClaw NFS baseline does 13.6–14.8 turns/s; the direct-NFS full stack reaches 245.0–261.6 turns/s; local-hot reaches 1,817.8–1,975.5 turns/s. Those multipliers are environment-specific; use the cross-node baseline below.
 
 These turns/s figures are driver-layer E2E metrics; the 95.8/145.8/315.1 txn/s values in the results table above are the separate native sqlite3 single-connection autocommit benchmark.
 
-The cross-node k3s validation is the deployment baseline (`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`): NFSv4.2 served from the Ubuntu node `10.254.254.105` to the CentOS worker `10.254.254.103` with the pod pinned there, 8 sequential runs, all `integrity_check=ok`. Stock OpenClaw NFS baseline (DELETE+FULL, sync `DatabaseSync`) did 35.4–57.2 turns/s (median 56.8); `PERSIST+FULL` 37.9–61.8 (59.4, ~1.05×); `PERSIST+FULL+EXCLUSIVE+journal_cache` 73.0–126.1 (75.9, ~1.3×); driver group commit 143.1–745.4 (635.5, ~11×); group commit + `EXCLUSIVE` 280.8–1069.0 (908.5, ~16×); 1+1+1 full stack (adapter + group commit + netvfs extension) 221.7–995.5 (507.1, ~8.9×); local-hot WAL+NORMAL + 250 ms snapshot 1,801.3–2,291.3 (2,076.2, ~37×). Run-to-run variance is large; use medians and ranges. Full matrices and layer guidance: [`docs/adoption-guide.md`](docs/adoption-guide.md) and §12 of [`docs/validation-report.md`](docs/validation-report.md).
+The cross-node k3s validation is the deployment baseline (`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`): NFSv4.2 served from the Ubuntu node `10.254.254.105` to the CentOS worker `10.254.254.103` with the pod pinned there, 8 sequential runs, all `integrity_check=ok`. Stock OpenClaw NFS baseline (DELETE+FULL, sync `DatabaseSync`) did 34.3–114.6 turns/s (median 80.3, wide jitter); `PERSIST+FULL` 42.5–77.2 (51.1, ~0.64×); `PERSIST+FULL+EXCLUSIVE+journal_cache` 87.7–130.2 (102.2, ~1.3×); driver group commit 161.9–688.5 (465.2, ~5.8×); group commit + `EXCLUSIVE` 425.7–1090.6 (687.1, ~8.6×); direct-NFS full stack 425.3–1000.5 (603.5, ~7.5×); local-hot WAL+NORMAL + 250 ms snapshot 1,706.8–2,357.6 (2,102.2, ~26×); **1+1+1 all-layer stack (local-hot + group commit `windowMs=0` + `netvfs.so` + 250 ms snapshot) 2,332.2–2,765.9 (2,518.2, ~31×)**. Run-to-run variance is large; use medians and ranges. Full matrices and layer guidance: [`docs/adoption-guide.md`](docs/adoption-guide.md) and §12 of [`docs/validation-report.md`](docs/validation-report.md).
 
 Details, semantics and limits: [`drivers/ts-sqlite/README.md`](drivers/ts-sqlite/README.md) · [中文](drivers/ts-sqlite/README.zh-CN.md).
 
@@ -144,14 +144,15 @@ Details, semantics and limits: [`drivers/ts-sqlite/README.md`](drivers/ts-sqlite
 
 ## Optimization layers and adoption guide (summary)
 
-[`docs/adoption-guide.md`](docs/adoption-guide.md) describes four independently adoptable layers and the gains measured on the cross-node k3s NFSv4.2 PVC (8 runs, median turns/s vs stock 56.8):
+[`docs/adoption-guide.md`](docs/adoption-guide.md) describes four independently adoptable layers and the gains measured on the cross-node k3s NFSv4.2 PVC (8 runs, median turns/s vs stock 80.3; stock baseline range 34.3–114.6):
 
-| Layer | What it adds | Cross-node median result |
+| Layer / combination | What it adds | Cross-node median result |
 |---|---|---|
-| **L1 Adapter** | OpenClaw storage policy, `PERSIST+FULL`, optional `lockingMode=EXCLUSIVE`, inline `netvfs` | 59.4 (~1.05×) for `PERSIST+FULL`; 75.9 (~1.3×) with `EXCLUSIVE` + `journal_cache` |
-| **L2 Driver** | group commit via `write(tx => ...)` | 635.5 (~11×); 908.5 (~16×) with `EXCLUSIVE` |
+| **L1 Adapter** | OpenClaw storage policy, `PERSIST+FULL`, optional `lockingMode=EXCLUSIVE`, inline `netvfs` | 51.1 (~0.64×) for `PERSIST+FULL`; 102.2 (~1.3×) with `EXCLUSIVE` + `journal_cache` |
+| **L2 Driver** | group commit via `write(tx => ...)` | 465.2 (~5.8×); 687.1 (~8.6×) with `EXCLUSIVE` |
 | **L3 Extension** | `netvfs.so`, `journal_cache=1` | environment-dependent; no stable incremental gain once group commit is enabled |
-| **L4 Local-hot** | local `WAL+NORMAL` + 250 ms snapshot sidecar to the PVC | 2,076.2 (~37×); RPO ≈ 250 ms + one snapshot cycle |
+| **L4 Local-hot** | local `WAL+NORMAL` + 250 ms snapshot sidecar to the PVC | 2,102.2 (~26×); RPO ≈ 250 ms + one snapshot cycle |
+| **1+1+1 all-layer** | L1 + L2 (`windowMs=0`) + L3 + L4 | **2,518.2 (~31×)**; RPO ≈ 250 ms + one snapshot cycle |
 
 The layers remove different bottlenecks, so gains are not additive. Choose by durability target, connection model, and whether write call sites can be refactored; the guide includes a per-deployment selection table and constraints.
 
@@ -181,7 +182,7 @@ Data-loss summary (millisecond view):
 
 | Scenario | Process crash (`kill -9`) | Power loss / storage failure | Bad / dirty pages |
 |---|---|---|---|
-| Local hot WAL+NORMAL + 250 ms snapshot loop | 0 ms | Single-DB prototype RPO ≤307 ms worst observed (copy mean 43.5 / max 56.6 ms); 5-DB OpenClaw-style E2E cycle 88.9–113.1 ms mean / 90.7–133.9 ms max, bound ≈250 ms + one cycle (~340–400 ms); power loss not tested | 0 pages |
+| Local hot WAL+NORMAL + 250 ms snapshot loop | 0 ms | Single-DB prototype RPO ≤307 ms worst observed (copy mean 43.5 / max 56.6 ms); cross-node 5-DB OpenClaw-style E2E cycle 34.6–76.6 ms mean / 36.7–120.2 ms max in the 1+1+1 stack (33.6–119.2 / 36.0–120.4 in sync local-hot), bound ≈250 ms + one cycle (median ~305 ms, worst observed ~370 ms); power loss not tested | 0 pages |
 | NFS single writer PERSIST/DELETE + FULL / EXCLUSIVE / group commit | 0 ms | not tested | 0 pages |
 | RWO block WAL+FULL or WAL+NORMAL | 0 ms | not tested; WAL+NORMAL loss window on power loss has no ms bound | 0 pages |
 | NFS WAL+NORMAL (single client only, not for RWX) | 0 ms | not quantifiable: 0 fsync/txn, page-cache writeback window can reach seconds | 0 pages (single client) |
@@ -190,7 +191,7 @@ Data-loss summary (millisecond view):
 
 ## OpenClaw 2.x SQLite migration example
 
-OpenClaw's new SQLite mode (shared state DB + per-agent DBs) has its own filesystem policy: local → WAL, NFS/SMB → rollback (`DELETE`), SSHFS → refused. On the cross-node k3s NFSv4.2 PVC, the stock DELETE+FULL baseline median is 56.8 turns/s; `PERSIST+FULL` is ~1.05×, `PERSIST+FULL+EXCLUSIVE+journal_cache` ~1.3×, driver group commit ~11×, group commit + `EXCLUSIVE` ~16×, and the full 1+1+1 stack (all layers) ~8.9×; local-hot + snapshot is ~37× (median 2,076.2 turns/s) and remains the recommended pattern for RWX at the cost of a snapshot-based RPO.
+OpenClaw's new SQLite mode (shared state DB + per-agent DBs) has its own filesystem policy: local → WAL, NFS/SMB → rollback (`DELETE`), SSHFS → refused. On the cross-node k3s NFSv4.2 PVC, the stock DELETE+FULL baseline median is 80.3 turns/s (range 34.3–114.6); `PERSIST+FULL` is ~0.64×, `PERSIST+FULL+EXCLUSIVE+journal_cache` ~1.3×, driver group commit ~5.8×, group commit + `EXCLUSIVE` ~8.6×, the direct-NFS full stack ~7.5×, local-hot + snapshot ~26× (median 2,102.2 turns/s), and the cumulative 1+1+1 all-layer stack (local-hot + group commit `windowMs=0` + `netvfs.so` + snapshot) ~31× (median 2,518.2 turns/s). Local-hot remains the architecture for RWX at the cost of a snapshot-based RPO.
 
 The example project includes a migration guide, preflight and offline migration tools, and Kubernetes manifests:
 

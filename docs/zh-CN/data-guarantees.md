@@ -16,7 +16,7 @@
 
 | 场景 | 配置 | 进程崩溃 `kill -9` 数据损失 | 断电 / 节点或存储故障数据损失 | 坏页 / 脏页观测 |
 |---|---|---|---|---|
-| 形态 A：本地热库 + 在线快照到 PVC | 热库 WAL+NORMAL；每轮等待 250 ms 后 backup→fsync→原子 rename→目录 fsync | **0 ms**（本地 WAL+NORMAL 5/5 轮通过） | Pod/节点丢失或 `emptyDir` 清空：丢失最后一份已发布快照之后的写入，单库原型最坏 **RPO ≤ 307 ms**（快照循环为发布后等待 250 ms 再拷贝，拷贝耗时 mean 43.5 ms / max 56.6 ms；最后一份已发布快照滞后 8,049 行 ≈250 ms 的写入量）；5 库 OpenClaw 风格 E2E 快照周期均值 88.9–113.1 ms / 最大 90.7–133.9 ms，上界 ≈250 ms + 单轮（~340–400 ms）；断电未测 | 最后一份快照 `integrity_check=ok`；并发在线备份 4/4 快照 `ok`；**0 页**坏页；发布用 fsync+rename，无半写文件 |
+| 形态 A：本地热库 + 在线快照到 PVC | 热库 WAL+NORMAL；每轮等待 250 ms 后 backup→fsync→原子 rename→目录 fsync | **0 ms**（本地 WAL+NORMAL 5/5 轮通过） | Pod/节点丢失或 `emptyDir` 清空：丢失最后一份已发布快照之后的写入，单库原型最坏 **RPO ≤ 307 ms**（快照循环为发布后等待 250 ms 再拷贝，拷贝耗时 mean 43.5 ms / max 56.6 ms；最后一份已发布快照滞后 8,049 行 ≈250 ms 的写入量）；5 库 OpenClaw 风格 E2E 快照周期（跨节点 k3s）在 1+1+1 组合下均值 34.6–76.6 ms / 最大 36.7–120.2 ms（同步本地热库为 33.6–119.2 / 36.0–120.4），上界 ≈250 ms + 单轮（中位约 305 ms，最坏观测约 370 ms）；断电未测 | 最后一份快照 `integrity_check=ok`；并发在线备份 4/4 快照 `ok`；**0 页**坏页；发布用 fsync+rename，无半写文件 |
 | 形态 C：RWO 块设备单写者，WAL+FULL | WAL，synchronous=FULL | **0 ms**（WAL+FULL 5/5 轮通过） | 未测（无断电注入；取决于块设备是否真正遵守 flush） | **0 页**（模拟+NFS 崩溃测试） |
 | 形态 C：本地/RWO，WAL+NORMAL | WAL，synchronous=NORMAL | **0 ms**（模拟 WAL+NORMAL 5/5；NFS 回环 4/4，仅单客户端） | 未测；SQLite 语义：断电可能丢失最近已提交事务（WAL 不会因此损坏库），窗口取决于 OS 回写/checkpoint，**无法给出毫秒级上界** | 测试范围内 **0 页** |
 | 形态 B：NFS 单写者 PERSIST+FULL | PERSIST，synchronous=FULL，单连接 | **0 ms**（NFS `kill -9` 4/4 通过；已 ACK 行完整） | 未测（无断电/服务端重启注入）；export `sync` + 客户端 fsync 下期望不丢，需目标环境验证 | **0 页**；NFS 7 种模式 ×4 轮 `integrity_check=ok`，无残留脏 journal |
@@ -62,7 +62,7 @@
 4. **不停止写者的拷贝**不会因本项目而变安全。始终停写，或用 SQLite backup API/一致性快照；绝不要在 `-wal`/`-journal` 未清理时复制 live `.db`。
 5. **OpenClaw 端到端**（`openclaw doctor --fix`、`--full-integrity-check`、`--session-sqlite`、NFS 上的应用行为）未运行；只验证了 SQLite/存储层。请使用 `examples/openclaw-migration/README.md` 中的预发清单。
 6. **RWO 块设备（Ceph RBD/Longhorn）** 未测量；其 fsync/syncfs 成本与 `group=1` 收益可能与模拟和回环 NFS 都不同。
-7. **多库快照周期**：OpenClaw 风格 E2E sidecar 对 5 个库（state + 4 个 agent）三次运行一轮快照实测 mean 88.9–113.1 ms / max 90.7–133.9 ms，因此 Pod 丢失 RPO 上界约为 250 ms + 单轮耗时（~340–400 ms），高于单库原型的 ~307 ms。
+7. **多库快照周期**：OpenClaw 风格 E2E sidecar 对 5 个库（state + 4 个 agent）跨节点 1+1+1 组合一轮快照实测 mean 34.6–76.6 ms / max 36.7–120.2 ms（同步本地热库 33.6–119.2 / 36.0–120.4，8 次运行），因此 Pod 丢失 RPO 上界约为 250 ms + 单轮耗时（中位约 305 ms，最坏观测约 370 ms），高于单库原型的 ~307 ms。
 8. **`syncfs` 副作用**：`group=1` 会对整个文件系统调用 `syncfs`，刷出该挂载上无关的脏文件。默认关闭。
 9. **损坏检测限制**：`integrity_check` 能发现多数但非全部损坏（空闲页或细微位翻转）；它是自检，不是密码学保证。
 10. **`journal_cache` 与 `lockingMode=EXCLUSIVE` 限制**：两者都假设单写者（`EXCLUSIVE` 还要求每库单连接）。新进程在内存缓存生效前对每个库执行一次真实热 journal 探测。`journal_cache` 只缓存本 VFS 观察到的状态；多写者或外部改写 journal 会使该假设失效。子进程持热 journal 被 `kill -9` 的探针可正常回滚（`integrity_check=ok`），但开启缓存后的崩溃恢复尚未纳入可重复测试脚本。

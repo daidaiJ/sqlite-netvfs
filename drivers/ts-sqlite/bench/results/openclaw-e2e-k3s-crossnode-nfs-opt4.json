@@ -25,9 +25,9 @@
       "journalMode": "DELETE",
       "synchronous": "FULL",
       "mode": "sync",
-      "seedMs": 93.356,
+      "seedMs": 95.482,
       "startup": {
-        "openAndQuickCheckMs": 5.952,
+        "openAndQuickCheckMs": 6.62,
         "databases": 5,
         "sessions": 800,
         "messages": 16000
@@ -38,38 +38,38 @@
       "historyRead": {
         "count": 100,
         "meanMs": 0.099,
-        "p50Ms": 0.091,
-        "p95Ms": 0.136,
-        "p99Ms": 0.149,
-        "maxMs": 0.414
+        "p50Ms": 0.092,
+        "p95Ms": 0.113,
+        "p99Ms": 0.172,
+        "maxMs": 0.474
       },
       "turnWrite": {
-        "wallMs": 3387.601,
+        "wallMs": 3360.66,
         "turns": 120,
         "statementsPerTurn": 6,
-        "turnsPerSec": 35.4,
-        "statementsPerSec": 212.5,
+        "turnsPerSec": 35.7,
+        "statementsPerSec": 214.2,
         "latency": {
           "count": 120,
-          "meanMs": 28.217,
-          "p50Ms": 29.727,
-          "p95Ms": 49.371,
-          "p99Ms": 63.296,
-          "maxMs": 87.725
+          "meanMs": 27.993,
+          "p50Ms": 30.337,
+          "p95Ms": 40.138,
+          "p99Ms": 44.163,
+          "maxMs": 44.183
         }
       },
       "deleteHistory": {
         "count": 15,
-        "meanMs": 5.894,
-        "p50Ms": 5.537,
-        "p95Ms": 8.469,
-        "p99Ms": 8.469,
-        "maxMs": 8.469,
+        "meanMs": 7.32,
+        "p50Ms": 6.828,
+        "p95Ms": 12.039,
+        "p99Ms": 12.039,
+        "maxMs": 12.039,
         "operations": 15,
         "batchSize": 5,
         "removedSessions": 75,
         "removedMessages": 1650,
-        "sessionsPerSec": 848.3
+        "sessionsPerSec": 683
       },
       "final": {
         "integrity": "ok",
@@ -87,9 +87,9 @@
       "journalMode": "PERSIST",
       "synchronous": "FULL",
       "mode": "sync",
-      "seedMs": 139.484,
+      "seedMs": 136.015,
       "startup": {
-        "openAndQuickCheckMs": 14.162,
+        "openAndQuickCheckMs": 14.192,
         "databases": 5,
         "sessions": 800,
         "messages": 16000
@@ -99,39 +99,39 @@
       "lockingModeActual": "normal",
       "historyRead": {
         "count": 100,
-        "meanMs": 0.219,
-        "p50Ms": 0.191,
-        "p95Ms": 0.328,
-        "p99Ms": 0.44,
-        "maxMs": 0.531
+        "meanMs": 0.187,
+        "p50Ms": 0.174,
+        "p95Ms": 0.243,
+        "p99Ms": 0.273,
+        "maxMs": 0.562
       },
       "turnWrite": {
-        "wallMs": 3162.38,
+        "wallMs": 2427.192,
         "turns": 120,
         "statementsPerTurn": 6,
-        "turnsPerSec": 37.9,
-        "statementsPerSec": 227.7,
+        "turnsPerSec": 49.4,
+        "statementsPerSec": 296.6,
         "latency": {
           "count": 120,
-          "meanMs": 26.346,
-          "p50Ms": 23.355,
-          "p95Ms": 46.531,
-          "p99Ms": 80.634,
-          "maxMs": 95.171
+          "meanMs": 20.219,
+          "p50Ms": 20.307,
+          "p95Ms": 30.975,
+          "p99Ms": 33.05,
+          "maxMs": 38.07
         }
       },
       "deleteHistory": {
         "count": 15,
-        "meanMs": 6.052,
-        "p50Ms": 5.825,
-        "p95Ms": 9.556,
-        "p99Ms": 9.556,
-        "maxMs": 9.556,
+        "meanMs": 2.807,
+        "p50Ms": 2.613,
+        "p95Ms": 4.4,
+        "p99Ms": 4.4,
+        "maxMs": 4.4,
         "operations": 15,
         "batchSize": 5,
         "removedSessions": 75,
         "removedMessages": 1650,
-        "sessionsPerSec": 826.2
+        "sessionsPerSec": 1781.4
       },
       "final": {
         "integrity": "ok",
@@ -149,9 +149,9 @@
       "journalMode": "PERSIST",
       "synchronous": "FULL",
       "mode": "sync",
-      "seedMs": 110.355,
+      "seedMs": 86.385,
       "startup": {
-        "openAndQuickCheckMs": 12.624,
+        "openAndQuickCheckMs": 7.575,
         "databases": 5,
         "sessions": 800,
         "messages": 16000
@@ -161,39 +161,39 @@
       "lockingModeActual": "exclusive",
       "historyRead": {
         "count": 100,
-        "meanMs": 0.147,
-        "p50Ms": 0.116,
-        "p95Ms": 0.151,
-        "p99Ms": 0.818,
-        "maxMs": 1.285
+        "meanMs": 0.07,
+        "p50Ms": 0.061,
+        "p95Ms": 0.076,
+        "p99Ms": 0.098,
+        "maxMs": 0.676
       },
       "turnWrite": {
-        "wallMs": 970.916,
+        "wallMs": 1307.262,
         "turns": 120,
         "statementsPerTurn": 6,
-        "turnsPerSec": 123.6,
-        "statementsPerSec": 741.6,
+        "turnsPerSec": 91.8,
+        "statementsPerSec": 550.8,
         "latency": {
           "count": 120,
-          "meanMs": 8.084,
-          "p50Ms": 7.152,
-          "p95Ms": 13.604,
-          "p99Ms": 19.269,
-          "maxMs": 20.804
+          "meanMs": 10.888,
+          "p50Ms": 10.146,
+          "p95Ms": 18.754,
+          "p99Ms": 23.024,
+          "maxMs": 145.656
         }
       },
       "deleteHistory": {
         "count": 15,
-        "meanMs": 2.088,
-        "p50Ms": 1.971,
-        "p95Ms": 3.305,
-        "p99Ms": 3.305,
-        "maxMs": 3.305,
+        "meanMs": 1.605,
+        "p50Ms": 1.486,
+        "p95Ms": 3.129,
+        "p99Ms": 3.129,
+        "maxMs": 3.129,
         "operations": 15,
         "batchSize": 5,
         "removedSessions": 75,
         "removedMessages": 1650,
-        "sessionsPerSec": 2395
+        "sessionsPerSec": 3114.8
       },
       "final": {
         "integrity": "ok",
@@ -240,9 +240,9 @@
       "journalMode": "PERSIST",
       "synchronous": "FULL",
       "mode": "group",
-      "seedMs": 591.604,
+      "seedMs": 85.365,
       "startup": {
-        "openAndQuickCheckMs": 31.09,
+        "openAndQuickCheckMs": 9.224,
         "databases": 5,
         "sessions": 800,
         "messages": 16000
@@ -252,25 +252,25 @@
       "lockingModeActual": "normal",
       "historyRead": {
         "count": 100,
-        "meanMs": 0.179,
-        "p50Ms": 0.162,
-        "p95Ms": 0.231,
-        "p99Ms": 0.521,
-        "maxMs": 0.7
+        "meanMs": 0.173,
+        "p50Ms": 0.16,
+        "p95Ms": 0.193,
+        "p99Ms": 0.51,
+        "maxMs": 0.61
       },
       "turnWrite": {
-        "wallMs": 603.527,
+        "wallMs": 227.972,
         "turns": 120,
         "statementsPerTurn": 6,
-        "turnsPerSec": 198.8,
-        "statementsPerSec": 1193,
+        "turnsPerSec": 526.4,
+        "statementsPerSec": 3158.3,
         "latency": {
           "count": 120,
-          "meanMs": 40.059,
-          "p50Ms": 42.757,
-          "p95Ms": 74.478,
-          "p99Ms": 87.148,
-          "maxMs": 95.177
+          "meanMs": 15.006,
+          "p50Ms": 12.98,
+          "p95Ms": 31.03,
+          "p99Ms": 41.804,
+          "maxMs": 43.992
         },
         "groupStats": {
           "state": {
@@ -281,8 +281,8 @@
             "failedBatches": 0,
             "maxBatchObserved": 8,
             "avgBatchSize": 8,
-            "batchLatencyMsMean": 7.403062066666219,
-            "batchLatencyMsMax": 17.89125899999999
+            "batchLatencyMsMean": 2.8256032000000535,
+            "batchLatencyMsMax": 8.958708000000115
           },
           "agents": [
             {
@@ -293,8 +293,8 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 8.95773753333318,
-              "batchLatencyMsMax": 17.83998199999951
+              "batchLatencyMsMean": 2.775320066666609,
+              "batchLatencyMsMax": 9.805564000000231
             },
             {
               "batches": 15,
@@ -304,8 +304,8 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 7.504615199999899,
-              "batchLatencyMsMax": 14.690268000000287
+              "batchLatencyMsMean": 2.2259409333333076,
+              "batchLatencyMsMax": 5.939973999999893
             },
             {
               "batches": 15,
@@ -315,8 +315,8 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 7.066208933333473,
-              "batchLatencyMsMax": 18.336903000001257
+              "batchLatencyMsMean": 2.3538373999999145,
+              "batchLatencyMsMax": 6.95375999999942
             },
             {
               "batches": 15,
@@ -326,24 +326,24 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 6.671685133333327,
-              "batchLatencyMsMax": 11.718817999999374
+              "batchLatencyMsMean": 2.462652600000001,
+              "batchLatencyMsMax": 7.926864000000023
             }
           ]
         }
       },
       "deleteHistory": {
         "count": 15,
-        "meanMs": 4.201,
-        "p50Ms": 4.194,
-        "p95Ms": 4.573,
-        "p99Ms": 4.573,
-        "maxMs": 4.573,
+        "meanMs": 5.73,
+        "p50Ms": 4.802,
+        "p95Ms": 10.78,
+        "p99Ms": 10.78,
+        "maxMs": 10.78,
         "operations": 15,
         "batchSize": 5,
         "removedSessions": 75,
         "removedMessages": 1650,
-        "sessionsPerSec": 1190.2
+        "sessionsPerSec": 872.6
       },
       "final": {
         "integrity": "ok",
@@ -361,9 +361,9 @@
       "journalMode": "PERSIST",
       "synchronous": "FULL",
       "mode": "group",
-      "seedMs": 76.195,
+      "seedMs": 124.971,
       "startup": {
-        "openAndQuickCheckMs": 6.487,
+        "openAndQuickCheckMs": 7.925,
         "databases": 5,
         "sessions": 800,
         "messages": 16000
@@ -373,25 +373,25 @@
       "lockingModeActual": "exclusive",
       "historyRead": {
         "count": 100,
-        "meanMs": 0.072,
-        "p50Ms": 0.062,
-        "p95Ms": 0.081,
-        "p99Ms": 0.44,
-        "maxMs": 0.472
+        "meanMs": 0.074,
+        "p50Ms": 0.061,
+        "p95Ms": 0.098,
+        "p99Ms": 0.421,
+        "maxMs": 0.467
       },
       "turnWrite": {
-        "wallMs": 112.256,
+        "wallMs": 281.891,
         "turns": 120,
         "statementsPerTurn": 6,
-        "turnsPerSec": 1069,
-        "statementsPerSec": 6413.9,
+        "turnsPerSec": 425.7,
+        "statementsPerSec": 2554.2,
         "latency": {
           "count": 120,
-          "meanMs": 7.384,
-          "p50Ms": 7.22,
-          "p95Ms": 9.957,
-          "p99Ms": 11.104,
-          "maxMs": 11.225
+          "meanMs": 18.198,
+          "p50Ms": 17.108,
+          "p95Ms": 29.613,
+          "p99Ms": 35.261,
+          "maxMs": 39.552
         },
         "groupStats": {
           "state": {
@@ -402,8 +402,8 @@
             "failedBatches": 0,
             "maxBatchObserved": 8,
             "avgBatchSize": 8,
-            "batchLatencyMsMean": 1.3047900666664645,
-            "batchLatencyMsMax": 1.9178019999999378
+            "batchLatencyMsMean": 3.39124506666667,
+            "batchLatencyMsMax": 5.354011999999784
           },
           "agents": [
             {
@@ -414,8 +414,8 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 0.985321533333384,
-              "batchLatencyMsMax": 1.1836789999997563
+              "batchLatencyMsMean": 3.6858228666661788,
+              "batchLatencyMsMax": 7.548366999999416
             },
             {
               "batches": 15,
@@ -425,8 +425,8 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 1.0719846666666852,
-              "batchLatencyMsMax": 2.5057729999989533
+              "batchLatencyMsMean": 3.191456066666918,
+              "batchLatencyMsMax": 9.882070999999996
             },
             {
               "batches": 15,
@@ -436,8 +436,8 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 0.8799714000000677,
-              "batchLatencyMsMax": 1.2699549999997544
+              "batchLatencyMsMean": 2.904673599999903,
+              "batchLatencyMsMax": 5.976377999999386
             },
             {
               "batches": 15,
@@ -447,24 +447,24 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 0.8629658000001655,
-              "batchLatencyMsMax": 1.3268609999995533
+              "batchLatencyMsMean": 3.194562466666563,
+              "batchLatencyMsMax": 7.061709000001429
             }
           ]
         }
       },
       "deleteHistory": {
         "count": 15,
-        "meanMs": 3.912,
-        "p50Ms": 3.754,
-        "p95Ms": 6.035,
-        "p99Ms": 6.035,
-        "maxMs": 6.035,
+        "meanMs": 6.1,
+        "p50Ms": 6.099,
+        "p95Ms": 8.915,
+        "p99Ms": 8.915,
+        "maxMs": 8.915,
         "operations": 15,
         "batchSize": 5,
         "removedSessions": 75,
         "removedMessages": 1650,
-        "sessionsPerSec": 1278.1
+        "sessionsPerSec": 819.7
       },
       "final": {
         "integrity": "ok",
@@ -477,14 +477,14 @@
     },
     {
       "name": "ported_nfs_persist_group_commit_full",
-      "label": "Ported 1+1+1 on NFS: PERSIST + FULL + group commit + EXCLUSIVE + netvfs journal_cache",
+      "label": "Ported direct-NFS full stack: PERSIST + FULL + group commit + EXCLUSIVE + netvfs journal_cache",
       "storage": "nfs",
       "journalMode": "PERSIST",
       "synchronous": "FULL",
       "mode": "group",
-      "seedMs": 80.364,
+      "seedMs": 128.01,
       "startup": {
-        "openAndQuickCheckMs": 7.738,
+        "openAndQuickCheckMs": 6.602,
         "databases": 5,
         "sessions": 800,
         "messages": 16000
@@ -495,24 +495,24 @@
       "historyRead": {
         "count": 100,
         "meanMs": 0.08,
-        "p50Ms": 0.062,
-        "p95Ms": 0.112,
-        "p99Ms": 0.419,
-        "maxMs": 0.696
+        "p50Ms": 0.061,
+        "p95Ms": 0.126,
+        "p99Ms": 0.387,
+        "maxMs": 0.502
       },
       "turnWrite": {
-        "wallMs": 120.545,
+        "wallMs": 269.123,
         "turns": 120,
         "statementsPerTurn": 6,
-        "turnsPerSec": 995.5,
-        "statementsPerSec": 5972.9,
+        "turnsPerSec": 445.9,
+        "statementsPerSec": 2675.4,
         "latency": {
           "count": 120,
-          "meanMs": 7.903,
-          "p50Ms": 7.663,
-          "p95Ms": 10.662,
-          "p99Ms": 13.281,
-          "maxMs": 13.284
+          "meanMs": 17.731,
+          "p50Ms": 17.337,
+          "p95Ms": 27.191,
+          "p99Ms": 35.108,
+          "maxMs": 37.238
         },
         "groupStats": {
           "state": {
@@ -523,8 +523,8 @@
             "failedBatches": 0,
             "maxBatchObserved": 8,
             "avgBatchSize": 8,
-            "batchLatencyMsMean": 1.4599449333330996,
-            "batchLatencyMsMax": 2.719148000000132
+            "batchLatencyMsMean": 3.59735653333349,
+            "batchLatencyMsMax": 6.9138309999998455
           },
           "agents": [
             {
@@ -535,8 +535,8 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 1.2112543333336363,
-              "batchLatencyMsMax": 2.97717399999965
+              "batchLatencyMsMean": 3.5222593333334467,
+              "batchLatencyMsMax": 6.829926999998861
             },
             {
               "batches": 15,
@@ -546,8 +546,8 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 0.9903585333333467,
-              "batchLatencyMsMax": 1.4480829999993148
+              "batchLatencyMsMean": 2.5515810666667673,
+              "batchLatencyMsMax": 5.918911999999182
             },
             {
               "batches": 15,
@@ -557,8 +557,8 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 0.9535645999999058,
-              "batchLatencyMsMax": 1.3776010000001406
+              "batchLatencyMsMean": 2.705845200000355,
+              "batchLatencyMsMax": 4.84424300000137
             },
             {
               "batches": 15,
@@ -568,24 +568,24 @@
               "failedBatches": 0,
               "maxBatchObserved": 2,
               "avgBatchSize": 2,
-              "batchLatencyMsMean": 0.9902925333334375,
-              "batchLatencyMsMax": 1.4917939999995724
+              "batchLatencyMsMean": 3.1069731333334247,
+              "batchLatencyMsMax": 7.521651000000929
             }
           ]
         }
       },
       "deleteHistory": {
         "count": 15,
-        "meanMs": 3.926,
-        "p50Ms": 3.833,
-        "p95Ms": 4.332,
-        "p99Ms": 4.332,
-        "maxMs": 4.332,
+        "meanMs": 6.361,
+        "p50Ms": 6.012,
+        "p95Ms": 7.98,
+        "p99Ms": 7.98,
+        "maxMs": 7.98,
         "operations": 15,
         "batchSize": 5,
         "removedSessions": 75,
         "removedMessages": 1650,
-        "sessionsPerSec": 1273.6
+        "sessionsPerSec": 786
       },
       "final": {
         "integrity": "ok",
@@ -632,9 +632,9 @@
       "journalMode": "WAL",
       "synchronous": "NORMAL",
       "mode": "sync",
-      "seedMs": 77.169,
+      "seedMs": 65.254,
       "startup": {
-        "openAndQuickCheckMs": 6.665,
+        "openAndQuickCheckMs": 6.443,
         "databases": 5,
         "sessions": 800,
         "messages": 16000
@@ -644,46 +644,46 @@
       "lockingModeActual": "normal",
       "historyRead": {
         "count": 100,
-        "meanMs": 0.078,
-        "p50Ms": 0.069,
-        "p95Ms": 0.099,
-        "p99Ms": 0.311,
-        "maxMs": 0.522
+        "meanMs": 0.084,
+        "p50Ms": 0.067,
+        "p95Ms": 0.118,
+        "p99Ms": 0.481,
+        "maxMs": 0.499
       },
       "turnWrite": {
-        "wallMs": 55.504,
+        "wallMs": 50.899,
         "turns": 120,
         "statementsPerTurn": 6,
-        "turnsPerSec": 2162,
-        "statementsPerSec": 12972.1,
+        "turnsPerSec": 2357.6,
+        "statementsPerSec": 14145.7,
         "latency": {
           "count": 120,
-          "meanMs": 0.328,
-          "p50Ms": 0.106,
-          "p95Ms": 0.218,
-          "p99Ms": 2.274,
-          "maxMs": 20.785
+          "meanMs": 0.281,
+          "p50Ms": 0.102,
+          "p95Ms": 0.195,
+          "p99Ms": 2.13,
+          "maxMs": 15.751
         }
       },
       "snapshot": {
         "cycles": 2,
         "snapshots": 10,
-        "meanMs": 283.15434000000005,
-        "maxMs": 338.54933400000004,
+        "meanMs": 36.965334500000004,
+        "maxMs": 39.07889300000001,
         "errors": []
       },
       "deleteHistory": {
         "count": 15,
-        "meanMs": 0.259,
-        "p50Ms": 0.235,
-        "p95Ms": 0.454,
-        "p99Ms": 0.454,
-        "maxMs": 0.454,
+        "meanMs": 0.445,
+        "p50Ms": 0.414,
+        "p95Ms": 0.727,
+        "p99Ms": 0.727,
+        "maxMs": 0.727,
         "operations": 15,
         "batchSize": 5,
         "removedSessions": 75,
         "removedMessages": 1650,
-        "sessionsPerSec": 19312.3
+        "sessionsPerSec": 11225.4
       },
       "final": {
         "integrity": "ok",
@@ -701,15 +701,15 @@
       }
     },
     {
-      "name": "ported_local_rwo_wal",
-      "label": "Reference RWO/local WAL+NORMAL without snapshot",
+      "name": "ported_local_hot_snapshot_group_full",
+      "label": "Ported 1+1+1 all-layer: local hot WAL+NORMAL + TS driver group commit (windowMs=0) + netvfs extension + 250 ms snapshot sidecar to NFS",
       "storage": "local",
       "journalMode": "WAL",
       "synchronous": "NORMAL",
-      "mode": "sync",
-      "seedMs": 65.048,
+      "mode": "group",
+      "seedMs": 83.224,
       "startup": {
-        "openAndQuickCheckMs": 6.948,
+        "openAndQuickCheckMs": 7.14,
         "databases": 5,
         "sessions": 800,
         "messages": 16000
@@ -719,39 +719,202 @@
       "lockingModeActual": "normal",
       "historyRead": {
         "count": 100,
-        "meanMs": 0.085,
-        "p50Ms": 0.071,
-        "p95Ms": 0.117,
-        "p99Ms": 0.139,
-        "maxMs": 0.644
+        "meanMs": 0.08,
+        "p50Ms": 0.068,
+        "p95Ms": 0.094,
+        "p99Ms": 0.514,
+        "maxMs": 0.528
       },
       "turnWrite": {
-        "wallMs": 33.18,
+        "wallMs": 47.659,
         "turns": 120,
         "statementsPerTurn": 6,
-        "turnsPerSec": 3616.6,
-        "statementsPerSec": 21699.9,
+        "turnsPerSec": 2517.9,
+        "statementsPerSec": 15107.2,
         "latency": {
           "count": 120,
-          "meanMs": 0.274,
-          "p50Ms": 0.102,
-          "p95Ms": 0.176,
-          "p99Ms": 2.525,
-          "maxMs": 14.469
+          "meanMs": 3.144,
+          "p50Ms": 2.67,
+          "p95Ms": 9.548,
+          "p99Ms": 12.927,
+          "maxMs": 12.927
+        },
+        "groupStats": {
+          "state": {
+            "batches": 15,
+            "commits": 15,
+            "ops": 120,
+            "failedOps": 0,
+            "failedBatches": 0,
+            "maxBatchObserved": 8,
+            "avgBatchSize": 8,
+            "batchLatencyMsMean": 0.29670920000001694,
+            "batchLatencyMsMax": 1.409256999999343
+          },
+          "agents": [
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 0.1576974666665289,
+              "batchLatencyMsMax": 1.1870080000007874
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 0.4327695333332184,
+              "batchLatencyMsMax": 5.767251000001124
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 0.12107006666653128,
+              "batchLatencyMsMax": 1.145260999999664
+            },
+            {
+              "batches": 15,
+              "commits": 15,
+              "ops": 30,
+              "failedOps": 0,
+              "failedBatches": 0,
+              "maxBatchObserved": 2,
+              "avgBatchSize": 2,
+              "batchLatencyMsMean": 0.11371106666665584,
+              "batchLatencyMsMax": 1.0360450000007404
+            }
+          ]
         }
+      },
+      "snapshot": {
+        "cycles": 2,
+        "snapshots": 10,
+        "meanMs": 34.60284500000001,
+        "maxMs": 36.74393300000003,
+        "errors": []
       },
       "deleteHistory": {
         "count": 15,
-        "meanMs": 0.238,
-        "p50Ms": 0.228,
-        "p95Ms": 0.346,
-        "p99Ms": 0.346,
-        "maxMs": 0.346,
+        "meanMs": 1.423,
+        "p50Ms": 1.421,
+        "p95Ms": 1.598,
+        "p99Ms": 1.598,
+        "maxMs": 1.598,
         "operations": 15,
         "batchSize": 5,
         "removedSessions": 75,
         "removedMessages": 1650,
-        "sessionsPerSec": 21027.6
+        "sessionsPerSec": 3514.5
+      },
+      "final": {
+        "integrity": "ok",
+        "sessions": 725,
+        "messages": 14590,
+        "sessionsCountMismatch": 0,
+        "expectedSessions": 725,
+        "expectedMessages": 14590
+      },
+      "netvfs": {
+        "cfg": {
+          "sync_us": 0,
+          "meta_us": 0,
+          "write_us": 0,
+          "lock_us": 0,
+          "window_us": 500,
+          "group": 0,
+          "serialize": 0,
+          "journal_cache": 1
+        },
+        "cnt": {
+          "opens": 65,
+          "deletes": 10,
+          "accesses": 120,
+          "reads": 3260,
+          "writes": 16905,
+          "write_bytes": 33296308,
+          "truncates": 5,
+          "locks": 115,
+          "unlocks": 80,
+          "syncs": 3531,
+          "sync_fsync": 3531,
+          "sync_syncfs": 0,
+          "group_batches": 0,
+          "journal_skips": 20,
+          "journal_marks": 10186
+        }
+      },
+      "snapshotVerify": {
+        "files": 10,
+        "latestState": "state-000001.db",
+        "integrity": "ok",
+        "sessions": 800
+      }
+    },
+    {
+      "name": "ported_local_rwo_wal",
+      "label": "Reference RWO/local WAL+NORMAL without snapshot",
+      "storage": "local",
+      "journalMode": "WAL",
+      "synchronous": "NORMAL",
+      "mode": "sync",
+      "seedMs": 62.903,
+      "startup": {
+        "openAndQuickCheckMs": 6.915,
+        "databases": 5,
+        "sessions": 800,
+        "messages": 16000
+      },
+      "journalModeActual": "wal",
+      "synchronousActual": 1,
+      "lockingModeActual": "normal",
+      "historyRead": {
+        "count": 100,
+        "meanMs": 0.086,
+        "p50Ms": 0.073,
+        "p95Ms": 0.128,
+        "p99Ms": 0.343,
+        "maxMs": 0.549
+      },
+      "turnWrite": {
+        "wallMs": 41.175,
+        "turns": 120,
+        "statementsPerTurn": 6,
+        "turnsPerSec": 2914.4,
+        "statementsPerSec": 17486.2,
+        "latency": {
+          "count": 120,
+          "meanMs": 0.341,
+          "p50Ms": 0.095,
+          "p95Ms": 0.169,
+          "p99Ms": 4.964,
+          "maxMs": 19.588
+        }
+      },
+      "deleteHistory": {
+        "count": 15,
+        "meanMs": 0.242,
+        "p50Ms": 0.224,
+        "p95Ms": 0.424,
+        "p99Ms": 0.424,
+        "maxMs": 0.424,
+        "operations": 15,
+        "batchSize": 5,
+        "removedSessions": 75,
+        "removedMessages": 1650,
+        "sessionsPerSec": 20703
       },
       "final": {
         "integrity": "ok",
