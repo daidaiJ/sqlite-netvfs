@@ -46,6 +46,10 @@ sqlite-netvfs/
 
 ---
 
+## 发布产物
+
+- [`v0.1.0`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.1.0)：`netvfs.so`（Linux x86_64）、`sqlite-netvfs-driver-0.1.0.tgz`（编译后的 JS + `.d.ts`）与 `SHA256SUMS`。
+
 ## 快速开始
 
 ```bash

@@ -10,6 +10,16 @@
 
 无外部运行时依赖：使用 Node 内置 `node:sqlite`（Node 24+；已在 Node 24.14.0、SQLite 3.51.2 验证）。源码是可擦除 TypeScript，Node 24 可直接运行（更老的 Node 22.6+ 可加 `--experimental-strip-types`）。
 
+## 安装
+
+编译后的包（`dist/*.js` + `*.d.ts`，无运行时依赖）作为 GitHub Release 附件发布：
+
+```bash
+npm install https://github.com/pandazhangS/sqlite-netvfs/releases/download/v0.1.0/sqlite-netvfs-driver-0.1.0.tgz
+```
+
+同一 Release 还附带原生库 `netvfs.so`（Linux x86_64）与 `SHA256SUMS`。
+
 ## 快速开始
 
 ```ts
@@ -17,7 +27,7 @@ import {
   GroupCommitDatabase,
   openOpenClawDatabaseSync,
   openOpenClawGroupCommitDatabase,
-} from "../../src/index.ts";
+} from "sqlite-netvfs-driver";
 
 // 1) 同步 drop-in，替换 OpenClaw 的 new DatabaseSync(path):
 const db = openOpenClawDatabaseSync("/data/openclaw/state.db");

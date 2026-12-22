@@ -10,6 +10,16 @@ An optional TypeScript SQLite driver layer for OpenClaw-style `node:sqlite` (`Da
 
 No external runtime dependencies: it uses Node's built-in `node:sqlite` (Node 24+; tested on Node 24.14.0, SQLite 3.51.2). Source is erasable TypeScript and runs directly with Node 24's type stripping (older Node 22.6+ can run it with `--experimental-strip-types`).
 
+## Install
+
+The compiled package (`dist/*.js` + `*.d.ts`, no runtime dependencies) is distributed as a GitHub Release asset:
+
+```bash
+npm install https://github.com/pandazhangS/sqlite-netvfs/releases/download/v0.1.0/sqlite-netvfs-driver-0.1.0.tgz
+```
+
+The native `netvfs.so` (Linux x86_64) and `SHA256SUMS` are attached to the same release.
+
 ## Quick start
 
 ```ts
@@ -17,7 +27,7 @@ import {
   GroupCommitDatabase,
   openOpenClawDatabaseSync,
   openOpenClawGroupCommitDatabase,
-} from "../../src/index.ts";
+} from "sqlite-netvfs-driver";
 
 // 1) Synchronous drop-in for OpenClaw's new DatabaseSync(path) call sites:
 const db = openOpenClawDatabaseSync("/data/openclaw/state.db");

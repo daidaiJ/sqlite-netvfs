@@ -8,21 +8,36 @@
     "node": ">=24.0.0"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
   },
   "files": [
-    "src",
+    "dist",
     "README.md",
     "README.zh-CN.md",
-    "tsconfig.json"
+    "LICENSE"
   ],
   "scripts": {
     "test": "node --test test/*.test.ts",
     "bench": "node bench/bench.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json && node scripts/fix-dts.mjs",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "typescript": "^5.8.3",
     "@types/node": "^24.0.0"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pandazhangS/sqlite-netvfs.git",
+    "directory": "drivers/ts-sqlite"
+  },
+  "homepage": "https://github.com/pandazhangS/sqlite-netvfs#readme",
+  "bugs": {
+    "url": "https://github.com/pandazhangS/sqlite-netvfs/issues"
+  },
+  "types": "./dist/index.d.ts"
 }

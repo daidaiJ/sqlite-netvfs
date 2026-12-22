@@ -46,6 +46,10 @@ sqlite-netvfs/
 
 ---
 
+## Release artifacts
+
+- [`v0.1.0`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.1.0): `netvfs.so` (Linux x86_64), `sqlite-netvfs-driver-0.1.0.tgz` (compiled JS + `.d.ts`), and `SHA256SUMS`.
+
 ## Quick start
 
 ```bash

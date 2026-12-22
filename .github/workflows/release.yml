@@ -1,0 +1,46 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build and test extension
+        run: make clean && make test
+      - name: Build and test TypeScript driver
+        working-directory: drivers/ts-sqlite
+        env:
+          NETVFS_SO: ${{ github.workspace }}/netvfs.so
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Collect release assets
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp netvfs.so dist/netvfs.so
+          (cd drivers/ts-sqlite && npm pack --pack-destination "$GITHUB_WORKSPACE/dist" --silent)
+          (cd dist && sha256sum netvfs.so sqlite-netvfs-driver-*.tgz > SHA256SUMS && cat SHA256SUMS)
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "sqlite-netvfs ${GITHUB_REF_NAME}" \
+            --generate-notes
