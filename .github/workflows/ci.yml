@@ -14,3 +14,14 @@ jobs:
           python-version: "3.12"
       - name: Build extension and run smoke tests
         run: make test
+
+  driver-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Run TypeScript driver tests
+        working-directory: drivers/ts-sqlite
+        run: node --test test/*.test.ts

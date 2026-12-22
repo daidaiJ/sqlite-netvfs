@@ -145,7 +145,7 @@ The throughput difference is run-to-run noise (disk/scheduling); the point is wr
 | H8 | cache/mmap/temp_store | not A/B'd | fixed cache_size/temp_store in benchmarks; mmap disabled for shared mounts |
 | H9 | busy_timeout / tx modes / multi-writer | partial + two-client race | single-writer and conflicts tested; full concurrent app workload not benchmarked |
 | H10 | local hot + snapshot | prototype verified | 26k–32k txn/s local, snapshot 43.5 ms mean / 56.6 ms max, integrity ok, RPO ≤307 ms worst observed (250 ms interval + copy); Litestream sidecar not deployed |
-| H11 | page-frame log / group commit prototype | group commit done | `syncfs` group commit implemented and tested; page-frame log (LTX/gzip replay) not implemented |
+| H11 | page-frame log / group commit prototype | **implemented + measured (TS)** | `syncfs` group commit done; §14 adds page-level delta streaming (`DSDELTA1`), incremental group commit + timed sync, incremental compaction, virtual shard planning and bounded page-cache reference; C `shardvfs` extension not built |
 | H12 | OpenClaw doctor paths | **not verified** | no OpenClaw binary; needs staging test |
 | H13 | multi-client failure modes | real NFS two-client | DELETE I/O errors; WAL second client fails; EXCLUSIVE blocks; SSHFS refusal from OpenClaw |
 | H14 | NFS mount options | partial real NFS | 4.1≈4.2, `noac` slow; `nolock` untested/rejected |
@@ -195,7 +195,7 @@ A second validation ran the same `openclaw-e2e.ts` workload across two k3s nodes
 - The cumulative `1+1+1` stack (local-hot + group commit `windowMs=0` + `netvfs.so` + snapshot) reached 2,332.2–2,765.9 turns/s (median 2,518.2, ~31× stock median; ~1.2× over local-hot alone). Snapshot sidecar cycle: 34.6–76.6 ms mean / 36.7–120.2 ms max (medians 50.8 / 54.7 ms); pod-loss RPO median bound ~305 ms, worst observed bound ~370 ms. With the default 2 ms group-commit window the same local stack was slower (~1,585 turns/s median in a separate 8-run set), so local storage uses `windowMs=0`. `EXCLUSIVE` is not compatible with the snapshot sidecar reader, and `journal_cache` is inert under WAL.
 - Local WAL without snapshot (RWO reference) was 1,496.3–3,525.9 turns/s (median 3,418.6, ~43×), but has no PVC snapshot.
 - Equivalent single-connection Node `DatabaseSync` autocommit diagnostic on the same cross-node PVC (100 row commits, 3 runs, medians): DELETE+FULL 675 txn/s (p50 1.42 ms), PERSIST+FULL 856 (1.15 ms), PERSIST+FULL+EXCLUSIVE 1,728 (0.57 ms), PERSIST+NORMAL+EXCLUSIVE 2,168 (0.45 ms). Absolute numbers remain environment-specific.
-- These numbers are still not directly comparable with the WSL design document (`openclaw-sqlite-hot-nfs-s3-io-optimization-design.md`), which uses a tmpfs NFS export over veth and reports single-row/mixed-ops `tps` for `nfs_direct_*` (its hotstore numbers come from a local-hot + async WAL architecture). This repository implements direct-NFS optimizations and a local-hot snapshot prototype; asynchronous WAL segment replication is not implemented here.
+- These numbers are still not directly comparable with the WSL design document (`openclaw-sqlite-hot-nfs-s3-io-optimization-design.md`), which uses a tmpfs NFS export over veth and reports single-row/mixed-ops `tps` for `nfs_direct_*` (its hotstore numbers come from a local-hot + async WAL architecture). This repository implements direct-NFS optimizations and a local-hot snapshot prototype; §14 adds an incremental delta-stream runtime in the TS driver (local-filesystem validated; this run does not cover NFS).
 
 ## 13. Future validation items
 
@@ -203,7 +203,31 @@ A second validation ran the same `openclaw-e2e.ts` workload across two k3s nodes
 - **Real OpenClaw binary end-to-end**: run `openclaw doctor --fix`, `--full-integrity-check`, `--session-sqlite`, Gateway concurrent sessions, and snapshot restore on the target NFS/PVC (H12).
 - **Route OpenClaw write call sites through the TS group-commit driver**: patch the actual Kysely/sqlite wrapper, verify transaction semantics, and re-run the E2E harness.
 - **Power-loss / NFS server restart / cross-host network** (dm-flakey, server reboot, network partition), RWO block devices (Ceph RBD/Longhorn) latency and `group=1` behavior.
+- **DeltaStream C extension pushdown / large-DB cold load**: compile and test `shardvfs` (on-demand page VFS with bounded cache, hot/cold admission, startup prefetch) and the extension-side WAL capture path so stock SQLite drivers need no custom wrapper; validate background hydration, zstd cold-shard compression, block-level sharding, and RPO/crash-tail replay on a real NFS PVC (§14, `deltastream.md` §4/§6).
 - **Read-side journal overhead**: root cause confirmed and mitigated in the ported stack (`lockingMode: "EXCLUSIVE"` + `netvfs journal_cache=1`; see §11). Remaining: first hot-journal probe per DB after a process restart still requires one real NFS probe (cache is in-process); validate the optimisation against the real OpenClaw call sites and other NFS server/client implementations.
+
+## 14. DeltaStream incremental group commit + timed delta sync (implemented and measured)
+
+`drivers/ts-sqlite/src/deltastream/` replaces the periodic full snapshot with local WAL page capture → coalesced page delta (`DSDELTA1`) → immutable manifest/LATEST on the shared dir, plus stats-table-driven virtual sharding/prefetch and incremental compaction. Full design, pushdown-to-extension plan and community options are in [`deltastream.md`](deltastream.md); raw JSON is `drivers/ts-sqlite/bench/results/deltastream-bench.json` (2026-12-22, Node v24.22.2, SQLite 3.53.4, Windows local disk; byte counts are filesystem-independent, latency is local-FS only).
+
+Workload: OpenClaw-shaped `sessions` + `messages` (240 sessions, 1400 rows × 2.6 KB text, 2 secondary indexes; baseline DB 6,070,272 B); 5 sync windows × 3 group-commit waves × 8 concurrent turn transactions (15 commits, 120 turn writes). The old shape publishes one full `VACUUM INTO` snapshot per window.
+
+| Optimization | Before | After | Gain |
+|---|---:|---:|---:|
+| Durable bytes written (workload) | 29,986,816 B (full snapshots) | **468,865 B** (5 deltas + 5 manifests) | **63.96× fewer bytes** |
+| Write amplification vs logical workload bytes (194,396 B) | 154.26× | **2.41×** | 64.0× lower |
+| Coalescing: per-commit uploads vs group commit + timed window (12 tx) | 12 uploads / 443,286 B | **3 uploads / 145,231 B** | **4× fewer uploads; 3.05× fewer bytes** |
+| Page coalescing within delta windows | 71 WAL frames → 71 pages | 43 frames → **27 pages** | **1.59×** (1.94× in the 5-round workload) |
+| Metadata atomic rewrites (5 windows) | 5 snapshot publishes | 15 (delta + manifest + LATEST each) | **3× more metadata ops** (tradeoff) |
+| Incremental compaction (after workload) | full DB 6.07 MB rewrite | 9 / 47 shards, 1,089,860 B | 5.6× less than full rewrite |
+| Restore bytes after compaction | 6,310,040 B (base + 410 KB chain) | 6,071,964 B | 238 KB less; 240.5→133.3 ms local |
+| Cold-load reference (201 page accesses) | full restore 6,070,272 B | on-demand 430–856 KB with 64 KB–1 MB cache | 7–14× fewer remote bytes |
+| Prefetch hit rate at 1 MB cache | 47.8% (no prefetch) | **76.6%** (2 hot shards, 256 KB) | +28.8 pp; bytes +5.7% due to unused prefetched pages |
+| Adaptive policy under low pressure | fixed 2 ms / 64 / 100 ms | 6.104 ms / 195 / 305 ms over 5 windows | bytes 470,144 vs 468,865 (+0.27%, no regression) |
+| Cold compression (synthetic text) | raw | zstd shard 10.62×, per-page 5.02× (0.032 ms/page decompress) | optional cold-tier strategy only |
+
+- Key caveats: full restore from 47 verified shard files was slower than copying one snapshot file on this host (240.5 vs 128.8 ms); avoid full restore for large DBs and use sharded on-demand reads/background hydration. The cold-cache experiment is a TS page-level reference (not the compiled C VFS); compression ratios use repetitive synthetic text and are upper bounds. C `shardvfs` + extension-side write capture, background hydration, cold compression and block-level sharding are design options for later validation, including the “stock driver + loadable extension” pushdown path in `deltastream.md` §6.
+- Tests: `node --test drivers/ts-sqlite/test/deltastream.test.ts` covers codecs, WAL parsing/torn tails/oversized transactions, full restore, group commit/coalescing, checkpoint, compaction reuse, lease fencing/GC/corruption, virtual shard plan, reference page cache, policy coupling and local-storage backpressure. `node bench/deltastream-bench.ts` reproduces the numbers above.
 
 ## Limits
 

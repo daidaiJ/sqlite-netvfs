@@ -10,6 +10,7 @@ SQLite loadable VFS extension and validation toolkit for **SQLite on network-bac
 - **VFS operation and byte counters** (`opens`, `deletes`, `reads`, `writes`, `write_bytes`, `syncs`, `fsync`, `syncfs`, `locks`…) exposed via SQL, so per-transaction RPC amplification and write amplification are measurable.
 - **Optional `syncfs(2)` group commit** across multiple databases in one process (disabled by default; evaluate on the target storage first).
 - **Optional cold-journal cache for `PERSIST`** (`journal_cache=1`, disabled by default): under the single-writer assumption, skips repeated NFS hot-journal probes once the VFS has observed the retained `-journal` header is zeroed.
+- **DeltaStream incremental replication layer** (`drivers/ts-sqlite/src/deltastream/`): page-level WAL deltas, incremental group commit + timed manifest sync to replace periodic full snapshots, plus statistics-table-driven hot/cold virtual sharding, bounded page-cache reference and incremental compaction. On the 2026-12-22 benchmark workload it writes **63.96× fewer durable bytes** than periodic full snapshots (write amplification 154.26× → 2.41×); see [`docs/deltastream.md`](docs/deltastream.md).
 
 The repository also ships **measured validation results**, crash/integrity tests, a Kubernetes PVC usage guide, a migration runbook, and an **OpenClaw 2.x SQLite migration example**.
 
@@ -35,6 +36,7 @@ sqlite-netvfs/
 │  ├─ pvc-guide.md                 # how to choose and configure a PVC pattern
 │  ├─ migration-runbook.md         # safe switch / migration / rollback checklist
 │  ├─ validation-report.md         # measured results and H1-H14 coverage
+│  ├─ deltastream.md               # incremental delta stream, cold-load research, extension pushdown plan
 │  ├─ data-guarantees.md           # what is verified, what is not
 │  ├─ nfs-lab.md                   # reproduce the NFSv4.2 test endpoint with Docker
 │  └─ zh-CN/                       # Chinese translations of the docs

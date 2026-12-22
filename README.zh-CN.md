@@ -10,6 +10,7 @@
 - **VFS 操作与字节计数**（`opens`、`deletes`、`reads`、`writes`、`write_bytes`、`syncs`、`fsync`、`syncfs`、`locks` 等），可通过 SQL 查询，用于量化每事务的 RPC 放大和写放大。
 - **可选的 `syncfs(2)` 组提交**（同一进程内的多个数据库；默认关闭，先在目标存储上评估）。
 - **可选的 `PERSIST` 冷 journal 缓存**（`journal_cache=1`，默认关闭）：在单写者假设下，VFS 观察到保留的 `-journal` 头已清零后，跳过重复的 NFS 热 journal 探测。
+- **DeltaStream 增量复制层**（`drivers/ts-sqlite/src/deltastream/`）：页级 WAL delta、增量组提交 + 定时 manifest 同步，替代定时全量快照；并提供统计表驱动的冷热虚拟分片、有界页缓存参考实现与增量 compaction。2026-12-22 基准负载下写入共享目录的字节比定时全量快照少 **63.96×**（写放大 154.26× → 2.41×）；详见 [`docs/zh-CN/deltastream.md`](docs/zh-CN/deltastream.md)。
 
 仓库同时提供**实测验证结果**、崩溃/完整性测试、Kubernetes PVC 使用指南、迁移手册，以及 **OpenClaw 2.x SQLite 迁移示例**。
 
@@ -35,6 +36,7 @@ sqlite-netvfs/
 │  ├─ pvc-guide.md                 # 如何选择与配置 PVC 形态
 │  ├─ migration-runbook.md         # 安全切换 / 迁移 / 回滚清单
 │  ├─ validation-report.md         # 实测结果与 H1-H14 覆盖情况
+│  ├─ deltastream.md               # 增量 delta 流、冷加载调研与扩展下推方案
 │  ├─ data-guarantees.md           # 已验证与未验证的数据保证
 │  ├─ nfs-lab.md                   # 用 Docker 复现 NFSv4.2 测试端点
 │  └─ zh-CN/                       # 以上文档的中文版

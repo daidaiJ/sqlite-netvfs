@@ -2,11 +2,12 @@
 
 [English](README.md) | **简体中文**
 
-面向 OpenClaw 风格 `node:sqlite`（`DatabaseSync`）负载的可选 TypeScript SQLite 驱动层，用于网络存储 PVC。它组合三项相互独立的能力：
+面向 OpenClaw 风格 `node:sqlite`（`DatabaseSync`）负载的可选 TypeScript SQLite 驱动层，用于网络存储 PVC。它组合四项相互独立的能力：
 
 1. **兼容 OpenClaw 的同步门面**：`openOpenClawDatabaseSync()` 按与 OpenClaw 相同的文件系统策略配置连接（本地 → `WAL+NORMAL`，共享文件系统 → `DELETE` 或 `PERSIST` + `FULL`，SSHFS 直接拒绝），返回与 `DatabaseSync` 同形的对象。
 2. **内联 `netvfs.so`**：传入 `netvfs` 选项后以 `file:<path>?vfs=netvfs` 打开，在同一连接内加载 C 扩展，并通过 SQL 暴露计数器与可选的 `group=1` 配置。
 3. **驱动层组提交**：`openOpenClawGroupCommitDatabase()` / `GroupCommitDatabase` 把并发的 `write()`/`transaction()` 回调合并进一个 SQLite 事务、一次 `COMMIT`（`synchronous=FULL` 下合并为一组 fsync）。
+4. **DeltaStream 增量同步（`src/deltastream/`）**：本地热 SQLite + 页级 WAL delta + 共享目录定时 manifest 发布，替代定时全量快照；包含增量组提交、统计表驱动的冷热虚拟分片、启动预取规划与增量 compaction。基准负载下写入共享目录的字节比定时全量快照少 **63.96×**（写放大 154.26× → 2.41×）。详见 [`../../docs/zh-CN/deltastream.md`](../../docs/zh-CN/deltastream.md)。
 
 无外部运行时依赖：使用 Node 内置 `node:sqlite`（Node 24+；已在 Node 24.14.0、SQLite 3.51.2 验证）。源码是可擦除 TypeScript，Node 24 可直接运行（更老的 Node 22.6+ 可加 `--experimental-strip-types`）。
 
@@ -156,11 +157,42 @@ node bench/bench.ts --rounds 100 --writers 8 --window-ms 2 --max-batch 64 \
 - 容器回环参考（同主机 Docker NFSv4.2，`bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`，3 次）：原版 13.6–14.8 turns/s、PERSIST 18.5–20.4、直连 NFS 全栈 245.0–261.6（约 17–19×）、本地热库 1,817.8–1,975.5（快照均值 88.9–113.1 ms / 最大 90.7–133.9 ms）。那里 PERSIST 读惩罚大得多，所以 `journal_cache` 帮助更明显；这些倍数属于特定环境。
 - 这是负载模拟，不是 OpenClaw 二进制实测；真实 `openclaw doctor`/Gateway 全链路仍属 H12。分层采纳与组合选型见 `../../docs/zh-CN/adoption-guide.md`，跨节点运行细节见 `../../docs/zh-CN/validation-report.md` §12。
 
+## DeltaStream 增量同步
+
+```ts
+import { openDeltaStreamDatabase } from "../src/index.ts";
+
+// 本地热库 + 增量流到共享 durable 目录（NFS/PVC）:
+const ds = await openDeltaStreamDatabase({
+  localPath: "/local/hot/state.db",
+  durableDir: "/mnt/pvc/state-replica",
+  autoStart: true,                       // 后台 tick：WAL 捕获 + 定时 delta flush
+  policy: { delta_flush_interval_ms: 100, adaptive_batching: 1 },
+});
+await ds.write((tx) => tx.run("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)", 1, Date.now(), "user", "hi"));
+await ds.flush();                        // 或等待定时器
+console.log(ds.stats().counters);        // uploads、deltaBytesUploaded、walFramesCaptured、deltaPagesUploaded
+console.log(ds.stats().policy);          // 自适应组提交/delta/预取策略
+
+// 从 durable 分片 + delta 链恢复新实例:
+const restored = await openDeltaStreamDatabase({
+  localPath: "/local/hot/restored.db",
+  durableDir: "/mnt/pvc/state-replica",
+  autoStart: false,
+});
+```
+
+- 写路径：SQLite 只在本地以 `WAL+NORMAL` + `wal_autocheckpoint=0` 运行；已提交 WAL 帧被解析、合并为 `DSDELTA1` 页级 delta 段，通过不可变 manifest + 原子 `LATEST` 发布。SQLite 从不在 NFS 上运行。
+- 本地容量联动：`recommendPolicy` 在低压力且有业务活动时增大组提交/delta 合并窗口，在高本地压力时缩小并触发 checkpoint/trim，预算无法排空时以 `ERR_LOCAL_STORAGE_LIMIT` 背压 `write()`。
+- 分片按需模式：`mode: "sharded"` + `shardvfsSo` 写 `<local>.dscatalog`（hot/prefetch 分片列表）给规划中的 C `shardvfs` 扩展；TS 参考实现（分片规划、有界页缓存、远程页解析）位于 `src/deltastream/{prefetch,shard-store}.ts`。使原版 SQLite 驱动无需包装层的 C VFS 下推方案见 `../../docs/zh-CN/deltastream.md` §6，尚未构建。
+- 基准：`node bench/deltastream-bench.ts --out bench/results/deltastream-bench.json`（全量快照 vs DeltaStream、逐提交 vs 组提交合并、冷缓存参考、压缩）。结果：`bench/results/deltastream-bench.json`；分析：`../../docs/zh-CN/deltastream.md`。
+
 ## 测试
 
 ```bash
-node --test test/*.test.ts                       # Node 24
+node --test test/*.test.ts                       # Node 24（含 deltastream.test.ts）
 NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # 额外运行 netvfs 测试（Linux）
+SHARDVFS_SO=/path/to/shardvfs.so node --test test/*.test.ts  # 扩展构建后额外运行分片 VFS 测试
 ```
 
 覆盖：`DatabaseSync` 接口兼容、OpenClaw 策略/PRAGMA 应用与 SSHFS 拒绝、组提交聚合与行完整性、savepoint 错误隔离、异步回调拒绝、关闭/重开完整性、WAL checkpoint、`lockingMode=EXCLUSIVE`、适配器行为、内联 netvfs 计数器、`journal_cache`，以及内联 `netvfs group=1` syncfs 路径。
@@ -172,10 +204,13 @@ drivers/ts-sqlite/
 ├─ src/sqlite-driver.ts      # DatabaseSync 兼容包装 + netvfs VFS/扩展加载
 ├─ src/group-commit.ts       # 单写者组提交队列与逐回调 savepoint
 ├─ src/openclaw-adapter.ts   # 存储检测、OpenClaw 策略、同步与组提交工厂
+├─ src/deltastream/          # delta 流运行时：WAL 解析、durable manifest/租约、统计/策略、预取、分片存储
 ├─ src/index.ts              # 导出
 ├─ test/driver.test.ts       # node:test 测试
+├─ test/deltastream.test.ts  # delta 流编解码/恢复/合并/compaction/策略/缓存测试
 ├─ bench/bench.ts            # 可复现微基准脚本
 ├─ bench/openclaw-e2e.ts     # OpenClaw 风格端到端负载（启动/读取/turn/删除/快照）
+├─ bench/deltastream-bench.ts # 全量快照 vs DeltaStream + 冷缓存/压缩基准
 └─ bench/results/            # 原始 JSON（linux-ext4、nfs-v42、openclaw-e2e-nfs*）
 ```
 
@@ -187,3 +222,4 @@ drivers/ts-sqlite/
 - `lockingMode: "EXCLUSIVE"` 在事务间保持数据库锁，会阻止其他连接/进程（含快照 sidecar）打开该库；仅当每个库只有一个连接时使用。
 - `netvfs.journalCache` 依赖单写者约束并在进程内缓存 journal 头状态；新进程对每个库执行一次真实热 journal 探测。它只跳过通过本 VFS 观察到已清零的 journal，不会掩盖热/未提交 journal。
 - 压测负载为小行单条插入；多语句回调可用，但每批仍受 `maxBatch` 与一次提交约束，请按实际负载选择 `windowMs`。
+- DeltaStream 异步 delta 上传在进程崩溃时最多丢失一个未 flush 窗口（默认 100 ms）；C `shardvfs` 扩展/扩展内 WAL 捕获已设计但尚未构建验证。基准延迟数字来自本机磁盘，非 NFS。

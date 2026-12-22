@@ -25,6 +25,10 @@ export interface SqliteDriverOptions {
   enableDoubleQuotedStringLiterals?: boolean;
   defensive?: boolean;
   netvfs?: NetVfsOptions;
+  /** Open with `file:<path>?vfs=<vfsName>` (e.g. a VFS registered by an extension). */
+  vfs?: string;
+  /** Extensions loaded on the connection after opening (e.g. SQL helper functions). */
+  extensionPaths?: string[];
   [key: string]: unknown;
 }
 
@@ -39,16 +43,32 @@ const NETVFS_KEYS: Array<[string, keyof Omit<NetVfsOptions, "soPath">]> = [
   ["journal_cache", "journalCache"],
 ];
 
-function toVfsUri(path: string): string {
+function toVfsUri(path: string, vfsName = "netvfs"): string {
   if (path === ":memory:" || path === "") return path;
   const escaped = path.replace(/\?/g, "%3F").replace(/#/g, "%23");
   const base = path.startsWith("file:") ? escaped : `file:${escaped}`;
   if (base.includes("vfs=")) return base;
-  return `${base}${base.includes("?") ? "&" : "?"}vfs=netvfs`;
+  return `${base}${base.includes("?") ? "&" : "?"}vfs=${vfsName}`;
 }
 
 function rawDatabaseSync(): typeof DatabaseSync {
   return DatabaseSync;
+}
+
+/**
+ * Load a loadable extension once in a throwaway connection so any VFS it
+ * registers is available before opening the real connection. The extension
+ * must be linked with -Wl,-z,nodelete (netvfs.so / shardvfs.so are) so closing
+ * the bootstrap connection does not unload the registered VFS pointers.
+ */
+export function bootstrapExtension(soPath: string): void {
+  const db = new DatabaseSync(":memory:", { allowExtension: true });
+  try {
+    db.enableLoadExtension(true);
+    db.loadExtension(soPath);
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -57,13 +77,7 @@ function rawDatabaseSync(): typeof DatabaseSync {
  * connection would unregister the VFS.
  */
 function bootstrapNetVfs(soPath: string): void {
-  const db = new DatabaseSync(":memory:", { allowExtension: true });
-  try {
-    db.enableLoadExtension(true);
-    db.loadExtension(soPath);
-  } finally {
-    db.close();
-  }
+  bootstrapExtension(soPath);
 }
 
 /** Apply netvfs configuration through SQL (the extension reads no env vars). */
@@ -105,10 +119,13 @@ export class SqliteDriver {
   readonly locationPath: string;
 
   constructor(path: string, options: SqliteDriverOptions = {}) {
-    const { netvfs, ...rest } = options;
-    const openPath = netvfs ? toVfsUri(String(path)) : path;
+    const { netvfs, vfs, extensionPaths, ...rest } = options;
+    let openPath: string = String(path);
+    if (netvfs) openPath = toVfsUri(openPath, "netvfs");
+    else if (vfs) openPath = toVfsUri(openPath, vfs);
     const openOptions: Record<string, unknown> = { ...rest };
-    if (netvfs) openOptions.allowExtension = true;
+    const loadExt = Boolean(netvfs || (extensionPaths && extensionPaths.length));
+    if (loadExt) openOptions.allowExtension = true;
     if (netvfs) bootstrapNetVfs(netvfs.soPath);
     const db = new DatabaseSync(openPath as any, openOptions as any);
     if (netvfs) {
@@ -117,6 +134,10 @@ export class SqliteDriver {
       configureNetVfs(db as any, netvfs);
       this.netvfs = true;
     } else {
+      if (extensionPaths && extensionPaths.length) {
+        db.enableLoadExtension(true);
+        for (const ext of extensionPaths) db.loadExtension(ext);
+      }
       this.netvfs = false;
     }
     this.#db = db;

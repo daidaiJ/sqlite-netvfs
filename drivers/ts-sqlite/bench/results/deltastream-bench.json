@@ -1,0 +1,633 @@
+{
+  "meta": {
+    "started_at": "2026-12-22T15:10:54.697Z",
+    "finished_at": "2026-12-22T15:11:25.513Z",
+    "duration_ms": 30816,
+    "node": "v24.22.2",
+    "sqlite_version": "3.53.4",
+    "platform": "win32",
+    "arch": "x64",
+    "cpus": 12,
+    "storage_note": "Measures deterministic write bytes / metadata ops locally; latency numbers are local-FS, not an NFS mount. NFS write-byte ratios are filesystem-independent; use benchmarks/results/nfs_single.json for NFS latency baselines.",
+    "workload": {
+      "schema": "OpenClaw-shaped sessions + messages(id, session_id, ts, role, content) + 2 indexes",
+      "baseline_sessions": 240,
+      "baseline_messages": 1400,
+      "message_bytes": 2600,
+      "rounds": 5,
+      "turns_per_round": 8,
+      "waves_per_round": 3,
+      "messages_per_turn": 3,
+      "logical_workload_bytes": 194396
+    }
+  },
+  "summary": {
+    "full_snapshot_durable_bytes": 29986816,
+    "deltastream_durable_bytes": 468865,
+    "durable_write_reduction_factor": 63.96,
+    "full_snapshot_write_amplification": 154.26,
+    "deltastream_write_amplification": 2.41,
+    "full_snapshot_metadata_rewrites": 5,
+    "deltastream_metadata_rewrites": 15,
+    "coalescing_upload_reduction": 4,
+    "coalescing_byte_reduction": 3.05,
+    "restore_ms_full_snapshot": 128.8,
+    "restore_ms_deltastream": 240.53
+  },
+  "write_amplification": {
+    "full_snapshot": {
+      "scenario": "local_hot_full_snapshot",
+      "baseline_db_bytes": 6066176,
+      "snapshot_interval": "one full snapshot per workload round (250 ms interval surrogate)",
+      "snapshots": 5,
+      "snapshot_ms_mean": 417.84,
+      "snapshot_ms_max": 542.46,
+      "durable_bytes_written": 29986816,
+      "durable_files_created": 5,
+      "metadata_rewrites": 5,
+      "logical_workload_bytes": 194396,
+      "write_amplification_vs_logical": 154.26,
+      "bytes_per_round": 5997363,
+      "round_write_ms_mean": 46.81,
+      "writer": {
+        "ops": 121,
+        "commits": 16,
+        "batches": 16,
+        "avg_batch_size": 7.56
+      },
+      "restore": {
+        "source": "latest full snapshot",
+        "bytes_read": 6066176,
+        "elapsed_ms": 128.8,
+        "rows": 1760,
+        "integrity": "ok"
+      }
+    },
+    "deltastream_fixed": {
+      "scenario": "deltastream_fixed",
+      "baseline_db_bytes": 6070272,
+      "base_shards": 45,
+      "pages_per_shard": 32,
+      "shard_bytes": 131108,
+      "setup_ms": 1814.22,
+      "compaction_ms": 1466.77,
+      "compaction_bytes_uploaded": 5899860,
+      "workload_rounds": 5,
+      "logical_workload_bytes": 194396,
+      "delta_uploads": 5,
+      "delta_bytes_uploaded": 410180,
+      "durable_bytes_written": 468865,
+      "durable_files_created": 10,
+      "metadata_rewrites": 15,
+      "write_amplification_vs_logical": 2.41,
+      "bytes_per_round": 93773,
+      "round_write_ms_mean": 43.61,
+      "round_flush_ms_mean": 291.71,
+      "manifest_chain_after_rounds": [
+        {
+          "revision": 4,
+          "deltas": 1,
+          "delta_chain_bytes": 77936,
+          "db_size": 5931008
+        },
+        {
+          "revision": 5,
+          "deltas": 2,
+          "delta_chain_bytes": 155872,
+          "db_size": 5963776
+        },
+        {
+          "revision": 6,
+          "deltas": 3,
+          "delta_chain_bytes": 250208,
+          "db_size": 6000640
+        },
+        {
+          "revision": 7,
+          "deltas": 4,
+          "delta_chain_bytes": 328144,
+          "db_size": 6033408
+        },
+        {
+          "revision": 8,
+          "deltas": 5,
+          "delta_chain_bytes": 410180,
+          "db_size": 6070272
+        }
+      ],
+      "writer": {
+        "ops": 121,
+        "commits": 16,
+        "batches": 16,
+        "avg_batch_size": 7.56,
+        "wal_frames_captured": 194,
+        "delta_pages_uploaded": 100,
+        "captured_commits": 15,
+        "compactions": 1
+      },
+      "policy": {
+        "final": {
+          "version": 1,
+          "group_commit_window_ms": 2,
+          "group_commit_max_batch": 64,
+          "delta_flush_interval_ms": 100,
+          "max_delta_bytes": 1048576,
+          "max_delta_pages": 256,
+          "compact_delta_count": 32,
+          "compact_delta_bytes": 8388608,
+          "local_storage_limit_bytes": 67108864,
+          "local_high_water_ratio": 0.8,
+          "local_low_water_ratio": 0.5,
+          "cache_high_water_bytes": 33554432,
+          "prefetch_budget_bytes": 524288,
+          "prefetch_max_shards": 32,
+          "hot_tier_coverage": 0.8,
+          "cold_tier_after_ms": 21600000,
+          "lazy_threshold_bytes": 4194304,
+          "wal_backpressure_bytes": 16777216,
+          "rss_limit_bytes": 268435456,
+          "retain_revisions": 2,
+          "adaptive_batching": 0,
+          "pages_per_shard": 32
+        }
+      },
+      "restore": {
+        "source": "durable shards + delta chain",
+        "local_write_bytes": 6070272,
+        "remote_read_bytes": 6310040,
+        "base_bytes": 5899860,
+        "delta_chain_bytes": 410180,
+        "elapsed_ms": 240.53,
+        "rows": 1760,
+        "integrity": "ok"
+      },
+      "restore_after_compaction": {
+        "elapsed_ms": 133.31,
+        "remote_read_bytes": 6071964,
+        "local_write_bytes": 6070272,
+        "deltas": 0,
+        "shards": 47,
+        "compact_elapsed_ms": 869.2,
+        "compact_bytes_uploaded": 1089860,
+        "compact_written_shards": 9,
+        "compact_reused_shards": 0
+      },
+      "durable": {
+        "final_tree": {
+          "bytes": 7435577,
+          "files": 65
+        }
+      }
+    },
+    "deltastream_adaptive": {
+      "scenario": "deltastream_adaptive",
+      "baseline_db_bytes": 6070272,
+      "base_shards": 45,
+      "pages_per_shard": 32,
+      "shard_bytes": 131108,
+      "setup_ms": 2589.18,
+      "compaction_ms": 2252.61,
+      "compaction_bytes_uploaded": 5899860,
+      "workload_rounds": 5,
+      "logical_workload_bytes": 194396,
+      "delta_uploads": 5,
+      "delta_bytes_uploaded": 410180,
+      "durable_bytes_written": 470144,
+      "durable_files_created": 11,
+      "metadata_rewrites": 15,
+      "write_amplification_vs_logical": 2.42,
+      "bytes_per_round": 94029,
+      "round_write_ms_mean": 42.73,
+      "round_flush_ms_mean": 230.14,
+      "manifest_chain_after_rounds": [
+        {
+          "revision": 4,
+          "deltas": 1,
+          "delta_chain_bytes": 77936,
+          "db_size": 5931008
+        },
+        {
+          "revision": 5,
+          "deltas": 2,
+          "delta_chain_bytes": 155872,
+          "db_size": 5963776
+        },
+        {
+          "revision": 6,
+          "deltas": 3,
+          "delta_chain_bytes": 250208,
+          "db_size": 6000640
+        },
+        {
+          "revision": 7,
+          "deltas": 4,
+          "delta_chain_bytes": 328144,
+          "db_size": 6033408
+        },
+        {
+          "revision": 8,
+          "deltas": 5,
+          "delta_chain_bytes": 410180,
+          "db_size": 6070272
+        }
+      ],
+      "writer": {
+        "ops": 121,
+        "commits": 16,
+        "batches": 16,
+        "avg_batch_size": 7.56,
+        "wal_frames_captured": 194,
+        "delta_pages_uploaded": 100,
+        "captured_commits": 15,
+        "compactions": 1
+      },
+      "policy": {
+        "initial": {
+          "version": 1,
+          "group_commit_window_ms": 2,
+          "group_commit_max_batch": 64,
+          "delta_flush_interval_ms": 100,
+          "max_delta_bytes": 1048576,
+          "max_delta_pages": 256,
+          "compact_delta_count": 32,
+          "compact_delta_bytes": 8388608,
+          "local_storage_limit_bytes": 67108864,
+          "local_high_water_ratio": 0.8,
+          "local_low_water_ratio": 0.5,
+          "cache_high_water_bytes": 33554432,
+          "prefetch_budget_bytes": 524288,
+          "prefetch_max_shards": 32,
+          "hot_tier_coverage": 0.8,
+          "cold_tier_after_ms": 21600000,
+          "lazy_threshold_bytes": 4194304,
+          "wal_backpressure_bytes": 16777216,
+          "rss_limit_bytes": 268435456,
+          "retain_revisions": 2,
+          "adaptive_batching": 1,
+          "pages_per_shard": 32
+        },
+        "final": {
+          "version": 1,
+          "group_commit_window_ms": 6.104,
+          "group_commit_max_batch": 195,
+          "delta_flush_interval_ms": 305.176,
+          "max_delta_bytes": 3200000,
+          "max_delta_pages": 781,
+          "compact_delta_count": 32,
+          "compact_delta_bytes": 8388608,
+          "local_storage_limit_bytes": 67108864,
+          "local_high_water_ratio": 0.8,
+          "local_low_water_ratio": 0.5,
+          "cache_high_water_bytes": 33554432,
+          "prefetch_budget_bytes": 524288,
+          "prefetch_max_shards": 32,
+          "hot_tier_coverage": 0.8,
+          "cold_tier_after_ms": 21600000,
+          "lazy_threshold_bytes": 4194304,
+          "wal_backpressure_bytes": 16777216,
+          "rss_limit_bytes": 268435456,
+          "retain_revisions": 2,
+          "adaptive_batching": 1,
+          "pages_per_shard": 32
+        },
+        "history": [
+          {
+            "revision": 4,
+            "group_commit_window_ms": 2.5,
+            "group_commit_max_batch": 80,
+            "delta_flush_interval_ms": 125,
+            "max_delta_bytes": 1310720,
+            "max_delta_pages": 320
+          },
+          {
+            "revision": 5,
+            "group_commit_window_ms": 3.125,
+            "group_commit_max_batch": 100,
+            "delta_flush_interval_ms": 156.25,
+            "max_delta_bytes": 1638400,
+            "max_delta_pages": 400
+          },
+          {
+            "revision": 6,
+            "group_commit_window_ms": 3.906,
+            "group_commit_max_batch": 125,
+            "delta_flush_interval_ms": 195.313,
+            "max_delta_bytes": 2048000,
+            "max_delta_pages": 500
+          },
+          {
+            "revision": 7,
+            "group_commit_window_ms": 4.883,
+            "group_commit_max_batch": 156,
+            "delta_flush_interval_ms": 244.141,
+            "max_delta_bytes": 2560000,
+            "max_delta_pages": 625
+          },
+          {
+            "revision": 8,
+            "group_commit_window_ms": 6.104,
+            "group_commit_max_batch": 195,
+            "delta_flush_interval_ms": 305.176,
+            "max_delta_bytes": 3200000,
+            "max_delta_pages": 781
+          }
+        ]
+      },
+      "restore": {
+        "source": "durable shards + delta chain",
+        "local_write_bytes": 6070272,
+        "remote_read_bytes": 6310040,
+        "base_bytes": 5899860,
+        "delta_chain_bytes": 410180,
+        "elapsed_ms": 165.71,
+        "rows": 1760,
+        "integrity": "ok"
+      },
+      "restore_after_compaction": {
+        "elapsed_ms": 168.61,
+        "remote_read_bytes": 6071964,
+        "local_write_bytes": 6070272,
+        "deltas": 0,
+        "shards": 47,
+        "compact_elapsed_ms": 390.41,
+        "compact_bytes_uploaded": 1089860,
+        "compact_written_shards": 9,
+        "compact_reused_shards": 0
+      },
+      "durable": {
+        "final_tree": {
+          "bytes": 7435586,
+          "files": 65
+        }
+      }
+    }
+  },
+  "coalescing": {
+    "batched": {
+      "scenario": "delta_group_commit_timed",
+      "rounds": 3,
+      "ops_per_round": 4,
+      "waves_per_round": 2,
+      "total_tx": 12,
+      "delta_uploads": 3,
+      "delta_bytes_uploaded": 110808,
+      "durable_bytes_written": 145231,
+      "durable_files_created": 6,
+      "metadata_rewrites": 9,
+      "wal_frames_captured": 43,
+      "delta_pages_uploaded": 27,
+      "group_commit": {
+        "windowMs": 5,
+        "maxBatch": 64,
+        "batches": 7,
+        "commits": 7,
+        "ops": 13,
+        "maxBatchObserved": 2,
+        "avgBatchSize": 1.8571428571428572,
+        "batchLatencyMsMean": 10.588457142857806,
+        "batchLatencyMsMax": 70.8724000000002
+      }
+    },
+    "per_commit": {
+      "scenario": "delta_per_commit",
+      "rounds": 3,
+      "ops_per_round": 4,
+      "waves_per_round": 2,
+      "total_tx": 12,
+      "delta_uploads": 12,
+      "delta_bytes_uploaded": 291532,
+      "durable_bytes_written": 443286,
+      "durable_files_created": 24,
+      "metadata_rewrites": 36,
+      "wal_frames_captured": 71,
+      "delta_pages_uploaded": 71,
+      "group_commit": {
+        "windowMs": 0,
+        "maxBatch": 1,
+        "batches": 13,
+        "commits": 13,
+        "ops": 13,
+        "maxBatchObserved": 1,
+        "avgBatchSize": 1,
+        "batchLatencyMsMean": 5.82325384615391,
+        "batchLatencyMsMax": 72.90339999999924
+      }
+    },
+    "upload_reduction": 4,
+    "byte_reduction": 3.05,
+    "page_coalescing": 1.593
+  },
+  "cold_load_reference": {
+    "note": "Reference simulation with page-level remote reads and bounded LRU cache, mirroring the planned shardvfs read path; not the compiled C VFS.",
+    "manifest": {
+      "db_bytes": 6070272,
+      "page_size": 4096,
+      "pages_per_shard": 32,
+      "shards": 47,
+      "deltas": 0,
+      "shard_bytes": 131108
+    },
+    "cache_experiments": [
+      {
+        "trace_accesses": 201,
+        "full_restore_bytes": 6070272,
+        "prefetch_budget_bytes": 65536,
+        "strategies": [
+          {
+            "cache_bytes": 65536,
+            "prefetch": false,
+            "prefetch_shards": 0,
+            "prefetched_pages": 0,
+            "prefetch_bytes": 0,
+            "trace_accesses": 201,
+            "trace_pages_fetched": 180,
+            "trace_cache_hits": 21,
+            "hit_rate": 0.104,
+            "remote_bytes_fetched": 737280,
+            "remote_fetches_total": 180,
+            "evictions": 164,
+            "elapsed_ms": 5.262,
+            "resident_pages_end": 16,
+            "est_remote_ms_at_0_33ms_per_fetch": 59.4
+          },
+          {
+            "cache_bytes": 65536,
+            "prefetch": true,
+            "prefetch_shards": 1,
+            "prefetched_pages": 32,
+            "prefetch_bytes": 131104,
+            "trace_accesses": 201,
+            "trace_pages_fetched": 177,
+            "trace_cache_hits": 24,
+            "hit_rate": 0.119,
+            "remote_bytes_fetched": 856064,
+            "remote_fetches_total": 210,
+            "evictions": 193,
+            "elapsed_ms": 3.287,
+            "resident_pages_end": 16,
+            "est_remote_ms_at_0_33ms_per_fetch": 68.97
+          }
+        ]
+      },
+      {
+        "trace_accesses": 201,
+        "full_restore_bytes": 6070272,
+        "prefetch_budget_bytes": 131072,
+        "strategies": [
+          {
+            "cache_bytes": 262144,
+            "prefetch": false,
+            "prefetch_shards": 0,
+            "prefetched_pages": 0,
+            "prefetch_bytes": 0,
+            "trace_accesses": 201,
+            "trace_pages_fetched": 128,
+            "trace_cache_hits": 73,
+            "hit_rate": 0.363,
+            "remote_bytes_fetched": 524288,
+            "remote_fetches_total": 128,
+            "evictions": 64,
+            "elapsed_ms": 4.135,
+            "resident_pages_end": 64,
+            "est_remote_ms_at_0_33ms_per_fetch": 42.24
+          },
+          {
+            "cache_bytes": 262144,
+            "prefetch": true,
+            "prefetch_shards": 1,
+            "prefetched_pages": 32,
+            "prefetch_bytes": 131104,
+            "trace_accesses": 201,
+            "trace_pages_fetched": 105,
+            "trace_cache_hits": 96,
+            "hit_rate": 0.478,
+            "remote_bytes_fetched": 561152,
+            "remote_fetches_total": 138,
+            "evictions": 73,
+            "elapsed_ms": 2.8,
+            "resident_pages_end": 64,
+            "est_remote_ms_at_0_33ms_per_fetch": 45.21
+          }
+        ]
+      },
+      {
+        "trace_accesses": 201,
+        "full_restore_bytes": 6070272,
+        "prefetch_budget_bytes": 524288,
+        "strategies": [
+          {
+            "cache_bytes": 1048576,
+            "prefetch": false,
+            "prefetch_shards": 0,
+            "prefetched_pages": 0,
+            "prefetch_bytes": 0,
+            "trace_accesses": 201,
+            "trace_pages_fetched": 105,
+            "trace_cache_hits": 96,
+            "hit_rate": 0.478,
+            "remote_bytes_fetched": 430080,
+            "remote_fetches_total": 105,
+            "evictions": 0,
+            "elapsed_ms": 2.565,
+            "resident_pages_end": 105,
+            "est_remote_ms_at_0_33ms_per_fetch": 34.65
+          },
+          {
+            "cache_bytes": 1048576,
+            "prefetch": true,
+            "prefetch_shards": 2,
+            "prefetched_pages": 64,
+            "prefetch_bytes": 262208,
+            "trace_accesses": 201,
+            "trace_pages_fetched": 47,
+            "trace_cache_hits": 154,
+            "hit_rate": 0.766,
+            "remote_bytes_fetched": 454656,
+            "remote_fetches_total": 112,
+            "evictions": 0,
+            "elapsed_ms": 2.363,
+            "resident_pages_end": 111,
+            "est_remote_ms_at_0_33ms_per_fetch": 36.64
+          }
+        ]
+      },
+      {
+        "trace_accesses": 201,
+        "full_restore_bytes": 6070272,
+        "prefetch_budget_bytes": 524288,
+        "strategies": [
+          {
+            "cache_bytes": 4194304,
+            "prefetch": false,
+            "prefetch_shards": 0,
+            "prefetched_pages": 0,
+            "prefetch_bytes": 0,
+            "trace_accesses": 201,
+            "trace_pages_fetched": 105,
+            "trace_cache_hits": 96,
+            "hit_rate": 0.478,
+            "remote_bytes_fetched": 430080,
+            "remote_fetches_total": 105,
+            "evictions": 0,
+            "elapsed_ms": 3.16,
+            "resident_pages_end": 105,
+            "est_remote_ms_at_0_33ms_per_fetch": 34.65
+          },
+          {
+            "cache_bytes": 4194304,
+            "prefetch": true,
+            "prefetch_shards": 2,
+            "prefetched_pages": 64,
+            "prefetch_bytes": 262208,
+            "trace_accesses": 201,
+            "trace_pages_fetched": 47,
+            "trace_cache_hits": 154,
+            "hit_rate": 0.766,
+            "remote_bytes_fetched": 454656,
+            "remote_fetches_total": 112,
+            "evictions": 0,
+            "elapsed_ms": 2.035,
+            "resident_pages_end": 111,
+            "est_remote_ms_at_0_33ms_per_fetch": 36.64
+          }
+        ]
+      }
+    ]
+  },
+  "compression": {
+    "db_bytes": 6070272,
+    "sample_shard_bytes": 131108,
+    "sample_shard": {
+      "gzip_ratio": 8.73,
+      "zstd_ratio": 10.62,
+      "zstd_decompress_ms": 0.23
+    },
+    "whole_db": {
+      "gzip": {
+        "bytes": 671862,
+        "ratio": 9.03,
+        "compress_ms": 92.59,
+        "decompress_ms": 9.99
+      },
+      "zstd": {
+        "bytes": 101535,
+        "ratio": 59.79,
+        "compress_ms": 4.95,
+        "decompress_ms": 5.96
+      },
+      "brotli": {
+        "bytes": 54706,
+        "ratio": 110.96,
+        "compress_ms": 1390.3
+      }
+    },
+    "per_page_zstd": {
+      "pages_sampled": 200,
+      "avg_compressed_bytes": 815,
+      "ratio": 5.02,
+      "compress_ms_per_page": 0.0368,
+      "decompress_ms_per_page": 0.0322
+    },
+    "sample_gzip_ratio": 8.73
+  }
+}

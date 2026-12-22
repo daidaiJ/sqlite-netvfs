@@ -34,6 +34,7 @@ export interface GroupCommitStats {
   avgBatchSize: number;
   batchLatencyMsMean: number;
   batchLatencyMsMax: number;
+  batchLatencyMsTotal: number;
 }
 
 type Task<T> = {
@@ -118,8 +119,9 @@ export class GroupCommitDatabase {
   #closing = false;
   #closed = false;
   #waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }> = [];
-  readonly windowMs: number;
-  readonly maxBatch: number;
+  #paused = false;
+  #windowMs: number;
+  #maxBatch: number;
   #stats: GroupCommitStats = {
     batches: 0,
     commits: 0,
@@ -130,14 +132,60 @@ export class GroupCommitDatabase {
     avgBatchSize: 0,
     batchLatencyMsMean: 0,
     batchLatencyMsMax: 0,
+    batchLatencyMsTotal: 0,
   };
 
   constructor(path: string, options: GroupCommitOptions = {}) {
-    this.windowMs = Math.max(0, options.windowMs ?? 2);
-    this.maxBatch = Math.max(1, Math.floor(options.maxBatch ?? 64));
+    this.#windowMs = Math.max(0, options.windowMs ?? 2);
+    this.#maxBatch = Math.max(1, Math.floor(options.maxBatch ?? 64));
     this.#driver = new SqliteDriver(path, options.driverOptions ?? {});
     this.#tx = new TransactionContext(this.#driver, this.#statements);
     this.#applyPragmas(options.pragmas ?? {});
+  }
+
+  get windowMs(): number {
+    return this.#windowMs;
+  }
+
+  get maxBatch(): number {
+    return this.#maxBatch;
+  }
+
+  /**
+   * Update batching limits at runtime. Used by the adaptive policy controller
+   * to trade coalescing (fewer commits / less page write amplification) against
+   * flush latency when local storage pressure rises.
+   */
+  updateBatching(next: { windowMs?: number; maxBatch?: number }): void {
+    if (next.windowMs !== undefined) this.#windowMs = Math.max(0, next.windowMs);
+    if (next.maxBatch !== undefined) this.#maxBatch = Math.max(1, Math.floor(next.maxBatch));
+    if (this.#paused) return;
+    if (this.#queue.length >= this.#maxBatch) {
+      this.#kick();
+    } else if (this.#queue.length > 0 && !this.#timer && !this.#draining) {
+      this.#timer = setTimeout(() => {
+        this.#timer = null;
+        this.#kick();
+      }, this.#windowMs);
+    }
+  }
+
+  /**
+   * Run a synchronous maintenance callback with all queued business writes
+   * drained and new writes temporarily held in the queue. Because the callback
+   * is synchronous, no JS task can interleave with it (useful for a WAL
+   * checkpoint + cache mark-clean sequence).
+   */
+  async exclusive<T>(fn: () => T): Promise<T> {
+    if (this.#closing || this.#closed) throw new Error("GroupCommitDatabase is closed");
+    this.#paused = true;
+    try {
+      this.#kick();
+      return fn();
+    } finally {
+      this.#paused = false;
+      this.#kick();
+    }
   }
 
   get driver(): SqliteDriver {
@@ -191,13 +239,14 @@ export class GroupCommitDatabase {
     }
     return new Promise<T>((resolve, reject) => {
       this.#queue.push({ fn, resolve, reject });
-      if (this.#queue.length >= this.maxBatch) {
+      if (this.#paused) return;
+      if (this.#queue.length >= this.#maxBatch) {
         this.#kick();
       } else if (!this.#timer && !this.#draining) {
         this.#timer = setTimeout(() => {
           this.#timer = null;
           this.#kick();
-        }, this.windowMs);
+        }, this.#windowMs);
       }
     });
   }
@@ -214,13 +263,13 @@ export class GroupCommitDatabase {
     this.#draining = true;
     try {
       while (this.#queue.length > 0) {
-        const batch = this.#queue.splice(0, this.maxBatch);
+        const batch = this.#queue.splice(0, this.#maxBatch);
         this.#runBatch(batch);
       }
     } finally {
       this.#draining = false;
       this.#settleWaiters();
-      if (this.#queue.length > 0) this.#kick();
+      if (this.#queue.length > 0 && !this.#paused) this.#kick();
     }
   }
 
@@ -318,8 +367,8 @@ export class GroupCommitDatabase {
   #recordLatency(batchSize: number, started: number): void {
     const elapsed = performance.now() - started;
     const total = this.#stats.batches;
-    this.#stats.batchLatencyMsMean =
-      total <= 1 ? elapsed : this.#stats.batchLatencyMsMean + (elapsed - this.#stats.batchLatencyMsMean) / total;
+    this.#stats.batchLatencyMsTotal += elapsed;
+    this.#stats.batchLatencyMsMean = this.#stats.batchLatencyMsTotal / Math.max(1, total);
     if (elapsed > this.#stats.batchLatencyMsMax) this.#stats.batchLatencyMsMax = elapsed;
     this.#stats.avgBatchSize = this.#stats.ops > 0 ? this.#stats.ops / Math.max(1, this.#stats.commits) : 0;
     void batchSize;

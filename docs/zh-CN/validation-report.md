@@ -145,7 +145,7 @@
 | H8 | cache/mmap/temp_store | 未做 A/B | 基准中固定 cache_size/temp_store；共享挂载禁用 mmap |
 | H9 | busy_timeout / 事务模式 / 多写者 | 部分 + 双客户端竞争 | 已测单写者与冲突；未压测完整并发应用负载 |
 | H10 | 本地热库 + 快照 | 原型已验证 | 本地 2.6–3.2 万 txn/s，快照 mean 43.5 ms / max 56.6 ms，完整性 ok，RPO 最坏观测 ≤307 ms（250 ms 间隔 + 拷贝）；未部署 Litestream sidecar |
-| H11 | 页帧日志 / 组提交原型 | 组提交已完成 | 已实现并测试 `syncfs` 组提交；页帧日志（LTX/gzip 回放）未实现 |
+| H11 | 页帧日志 / 组提交原型 | **已实现并实测（TS）** | `syncfs` 组提交完成；§14 增加页级 delta 流（`DSDELTA1`）、增量组提交 + 定时同步、增量 compaction、虚拟分片规划与有界页缓存参考实现；C `shardvfs` 扩展尚未构建 |
 | H12 | OpenClaw doctor 路径 | **未验证** | 无 OpenClaw 二进制；需预发测试 |
 | H13 | 多客户端故障模式 | 真实 NFS 双客户端 | DELETE I/O 错误；WAL 第二客户端失败；EXCLUSIVE 拒绝；OpenClaw 拒绝 SSHFS |
 | H14 | NFS 挂载参数 | 部分真实 NFS | 4.1≈4.2，`noac` 慢；`nolock` 未测/拒绝 |
@@ -195,7 +195,7 @@
 - 全部优化项累加的 `1+1+1` 组合（本地热库 + 组提交 `windowMs=0` + `netvfs.so` + 快照）达到 2,332.2–2,765.9 turns/s（中位 2,518.2，约 31× 原版中位；约为仅本地热库的 1.2×）。快照 sidecar 周期：均值 34.6–76.6 ms / 最大 36.7–120.2 ms（中位 50.8 / 54.7 ms）；Pod 丢失 RPO 中位上界约 305 ms，最坏观测上界约 370 ms。使用默认 2 ms 组提交窗口时同一本地组合更慢（另一组 8 次运行中位约 1,585 turns/s），因此本地存储使用 `windowMs=0`。`EXCLUSIVE` 与快照 sidecar 读连接不兼容，`journal_cache` 在 WAL 下无作用。
 - 无快照本地 WAL（RWO 参考）为 1,496.3–3,525.9 turns/s（中位 3,418.6，约 43×），但没有 PVC 快照。
 - 同一跨节点 PVC 上单连接 Node `DatabaseSync` autocommit 诊断（100 次单行提交，3 次运行中位）：DELETE+FULL 675 txn/s（p50 1.42 ms），PERSIST+FULL 856（1.15 ms），PERSIST+FULL+EXCLUSIVE 1,728（0.57 ms），PERSIST+NORMAL+EXCLUSIVE 2,168（0.45 ms）。绝对数字仍依赖环境。
-- 这些数字仍不能与 WSL 设计文档（`openclaw-sqlite-hot-nfs-s3-io-optimization-design.md`）直接横比：该实验使用 veth 上的 tmpfs NFS 导出，`nfs_direct_*` 报告单行/混合操作 `tps`（hotstore 数字来自本地热库 + 异步 WAL 架构）。本仓库实现的是 NFS 直连优化与本地热库快照原型，尚未实现异步 WAL 段复制。
+- 这些数字仍不能与 WSL 设计文档（`openclaw-sqlite-hot-nfs-s3-io-optimization-design.md`）直接横比：该实验使用 veth 上的 tmpfs NFS 导出，`nfs_direct_*` 报告单行/混合操作 `tps`（hotstore 数字来自本地热库 + 异步 WAL 架构）。本仓库实现的是 NFS 直连优化与本地热库快照原型；§14 新增 TS 驱动的增量 delta 流运行时（本机文件系统验证，本轮未做 NFS 实测）。
 
 ## 13. 后续验证项
 
@@ -203,7 +203,31 @@
 - **真实 OpenClaw 二进制端到端**：在目标 NFS/PVC 上运行 `openclaw doctor --fix`、`--full-integrity-check`、`--session-sqlite`、Gateway 并发会话及快照恢复（H12）。
 - **把 OpenClaw 写调用点接入 TS 组提交驱动**：修改实际 Kysely/sqlite 封装，验证事务语义后重跑 E2E。
 - **断电 / NFS 服务端重启 / 跨主机网络**（dm-flakey、服务端重启、网络分区），以及 RWO 块设备（Ceph RBD/Longhorn）延迟与 `group=1` 行为。
+- **DeltaStream C 扩展下推 / 大库冷加载**：编译并验证 `shardvfs`（按需取页 VFS + 有界缓存 + 冷热准入 + 启动预取）与扩展内 WAL 捕获路径，使原版 SQLite 驱动无需包装层；在真实 NFS PVC 上验证后台水合、zstd 冷分片压缩、块级分片以及 RPO/崩溃尾部补传（§14，`deltastream.md` §4/§6）。
 - **读路径 journal 开销**：根因已确认并在移植栈中缓解（`lockingMode: "EXCLUSIVE"` + `netvfs journal_cache=1`，见 §11）。剩余：进程重启后每个库仍需一次真实 NFS 热 journal 探测（缓存仅进程内）；需在真实 OpenClaw 调用点及其他 NFS 服务端/客户端实现上复测。
+
+## 14. DeltaStream 增量组提交 + 定时增量同步（已实现并实测）
+
+`drivers/ts-sqlite/src/deltastream/` 用“本地 WAL 页捕获 → 页合并 delta（`DSDELTA1`）→ 共享目录不可变 manifest/LATEST”替代定时全量快照，并用统计表驱动虚拟分片/启动预取与增量 compaction。完整设计、下推到 SQLite 扩展的方案与社区可选策略见 [`deltastream.md`](deltastream.md)；原始数据：`drivers/ts-sqlite/bench/results/deltastream-bench.json`（2026-12-22，Node v24.22.2，SQLite 3.53.4，Windows 本机盘；写字节与文件系统无关，延迟仅为本机值）。
+
+负载：OpenClaw 形态 `sessions` + `messages`（240 会话、1400 行 × 2.6 KB 文本、2 个二级索引；基线库 6,070,272 B）；5 个同步窗口 × 3 个组提交波次 × 8 个并发 turn 事务（15 次提交、120 次 turn 写）。旧方案每窗口用只读连接 `VACUUM INTO` 发布一次全量快照。
+
+| 优化项 | 之前 | 之后 | 收益 |
+|---|---:|---:|---:|
+| 工作负载写入共享目录字节 | 29,986,816 B（全量快照） | **468,865 B**（5 delta + 5 manifest） | **写字节下降 63.96×** |
+| 相对逻辑负载字节（194,396 B）的写放大 | 154.26× | **2.41×** | 降低 64.0× |
+| 逐提交上传 vs 组提交 + 定时窗口（12 事务） | 12 次上传 / 443,286 B | **3 次上传 / 145,231 B** | **上传 −4×；字节 −3.05×** |
+| delta 窗口内页合并 | 71 WAL 帧 → 71 页 | 43 帧 → **27 页** | **1.59×**（5 轮主负载 1.94×） |
+| 元数据原子重写（5 窗口） | 5 次快照发布 | 15 次（每段 delta + manifest + LATEST） | **元数据操作 3×**（取舍） |
+| 增量 compaction（负载结束后） | 重写全库 6.07 MB | 9 / 47 分片，1,089,860 B | 比全量重写少 5.6× |
+| compaction 后恢复读取 | 6,310,040 B（base + 410 KB 链） | 6,071,964 B | 少 238 KB；本机 240.5→133.3 ms |
+| 冷加载参考（201 次页访问） | 全量恢复 6,070,272 B | 按需 430–856 KB（64 KB–1 MB 缓存） | 远程读字节少 7–14× |
+| 1 MB 缓存预取命中率 | 47.8%（无预取） | **76.6%**（2 个热分片，256 KB） | +28.8 pp；因预取未用页字节 +5.7% |
+| 低压力自适应策略 | 固定 2 ms / 64 / 100 ms | 5 窗口后 6.104 ms / 195 / 305 ms | 字节 470,144 vs 468,865（+0.27%，无回退） |
+| 冷压缩（合成文本） | 原始 | zstd 分片 10.62×、单页 5.02×（解压 0.032 ms/页） | 仅作为冷层可选策略 |
+
+- 关键注意：本机从 47 个带校验分片全量恢复比复制单个快照慢（240.5 vs 128.8 ms）；大库应避免全量恢复，走分片按需读/后台水合。冷缓存实验是 TS 页级参考模拟（非编译后的 C VFS）；压缩比来自重复合成文本，是上限估计。C `shardvfs` + 扩展内写捕获、后台水合、冷分片压缩、块级分片均为后续可验证选项；其中“原版驱动 + 可加载扩展”的下推方案见 `deltastream.md` §6。
+- 测试：`node --test drivers/ts-sqlite/test/deltastream.test.ts` 覆盖二进制格式、WAL 解析/撕裂尾/超大事务、全量恢复、组提交与页合并、checkpoint、compaction 复用、租约 fencing/GC/损坏检测、虚拟分片计划、参考页缓存、策略联动与本地容量背压；`node bench/deltastream-bench.ts` 复现上述数据。
 
 ## 限制
 

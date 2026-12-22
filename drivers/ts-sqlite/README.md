@@ -2,11 +2,12 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-An optional TypeScript SQLite driver layer for OpenClaw-style `node:sqlite` (`DatabaseSync`) workloads on network-backed PVCs. It combines three independent capabilities:
+An optional TypeScript SQLite driver layer for OpenClaw-style `node:sqlite` (`DatabaseSync`) workloads on network-backed PVCs. It combines four independent capabilities:
 
 1. **OpenClaw-compatible synchronous facade** — `openOpenClawDatabaseSync()` applies the same filesystem policy as OpenClaw (local → `WAL+NORMAL`, shared filesystem → `DELETE` or `PERSIST` + `FULL`, SSHFS refused) and returns a `DatabaseSync`-shaped object.
 2. **Inline `netvfs.so` integration** — with the `netvfs` option it opens `file:<path>?vfs=netvfs`, loads the C extension in the same connection, and exposes its counters and optional `group=1` configuration via SQL.
 3. **Driver-level group commit** — `openOpenClawGroupCommitDatabase()` / `GroupCommitDatabase` folds concurrent `write()`/`transaction()` callbacks into one SQLite transaction and one `COMMIT` (one fsync group under `synchronous=FULL`).
+4. **DeltaStream incremental sync (`src/deltastream/`)** — local hot SQLite + page-level WAL deltas + timed manifest publish on the shared dir, replacing periodic full snapshots; includes incremental group commit, stats-table-driven hot/cold virtual sharding, startup prefetch planning and incremental compaction. Measured **63.96× fewer durable bytes** than periodic full snapshots on the benchmark workload (write amplification 154.26× → 2.41×). See [`../../docs/deltastream.md`](../../docs/deltastream.md).
 
 No external runtime dependencies: it uses Node's built-in `node:sqlite` (Node 24+; tested on Node 24.14.0, SQLite 3.51.2). Source is erasable TypeScript and runs directly with Node 24's type stripping (older Node 22.6+ can run it with `--experimental-strip-types`).
 
@@ -160,11 +161,42 @@ Observations:
 - Container-loopback reference (same-host Docker NFSv4.2, `bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`, 3 runs): stock 13.6–14.8 turns/s, PERSIST 18.5–20.4, direct-NFS full stack 245.0–261.6 (~17–19×), local-hot 1,817.8–1,975.5 (snapshot 88.9–113.1 ms mean / 90.7–133.9 ms max). The PERSIST read penalty was much larger there, so `journal_cache` helped more; those multipliers are environment-specific.
 - This is workload emulation, not the OpenClaw binary; the real `openclaw doctor`/Gateway end-to-end path remains H12. See `../../docs/adoption-guide.md` for layer-by-layer adoption and `../../docs/validation-report.md` §12 for the cross-node run details.
 
+## DeltaStream incremental sync
+
+```ts
+import { openDeltaStreamDatabase } from "../src/index.ts";
+
+// Local hot DB + delta stream to the shared durable directory (NFS/PVC).
+const ds = await openDeltaStreamDatabase({
+  localPath: "/local/hot/state.db",
+  durableDir: "/mnt/pvc/state-replica",
+  autoStart: true,                       // background tick: capture + timed delta flush
+  policy: { delta_flush_interval_ms: 100, adaptive_batching: 1 },
+});
+await ds.write((tx) => tx.run("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)", 1, Date.now(), "user", "hi"));
+await ds.flush();                        // or wait for the timer
+console.log(ds.stats().counters);        // uploads, deltaBytesUploaded, walFramesCaptured, deltaPagesUploaded
+console.log(ds.stats().policy);          // adaptive group-commit/delta/prefetch policy
+
+// Restore a fresh instance from durable shards + delta chain:
+const restored = await openDeltaStreamDatabase({
+  localPath: "/local/hot/restored.db",
+  durableDir: "/mnt/pvc/state-replica",
+  autoStart: false,
+});
+```
+
+- Write path: SQLite runs locally (`WAL+NORMAL`, `wal_autocheckpoint=0`); committed WAL frames are parsed and coalesced into `DSDELTA1` page-delta segments published through immutable manifests + atomic `LATEST`. SQLite never runs on NFS.
+- Local budget coupling: `recommendPolicy` grows group-commit/delta coalescing under low pressure (and only with workload activity), shrinks and checkpoints/trims under high local pressure, and backpressures `write()` with `ERR_LOCAL_STORAGE_LIMIT` when the budget cannot be drained.
+- Sharded/on-demand mode: `mode: "sharded"` + `shardvfsSo` writes `<local>.dscatalog` with hot/prefetch shard lists for the planned C `shardvfs` extension; the TS reference for planning, bounded page cache and remote page resolution lives in `src/deltastream/{prefetch,shard-store}.ts`. The C VFS pushdown (so stock SQLite drivers need no wrapper) is specified in `../../docs/deltastream.md` §6 and is not built yet.
+- Benchmarks: `node bench/deltastream-bench.ts --out bench/results/deltastream-bench.json` (old full snapshot vs DeltaStream, per-commit vs group-commit deltas, cold-cache reference, compression). Results: `bench/results/deltastream-bench.json`; analysis: `../../docs/deltastream.md`.
+
 ## Tests
 
 ```bash
-node --test test/*.test.ts                       # Node 24
+node --test test/*.test.ts                       # Node 24 (includes deltastream.test.ts)
 NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # also runs netvfs tests (Linux)
+SHARDVFS_SO=/path/to/shardvfs.so node --test test/*.test.ts  # also runs sharded VFS test when built
 ```
 
 Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application and SSHFS rejection, group-commit batching and row integrity, savepoint error isolation, async-callback rejection, clean close/reopen integrity, WAL checkpoint, `lockingMode=EXCLUSIVE`, adapter behavior, inline netvfs counters, `journal_cache`, and inline `netvfs group=1` syncfs path.
@@ -176,10 +208,13 @@ drivers/ts-sqlite/
 ├─ src/sqlite-driver.ts      # DatabaseSync-compatible wrapper + netvfs VFS/extension loading
 ├─ src/group-commit.ts       # single-writer group-commit queue with per-callback savepoints
 ├─ src/openclaw-adapter.ts   # storage detection, OpenClaw policy, sync + group-commit factories
+├─ src/deltastream/          # delta-stream runtime: WAL parser, durable manifests/leases, metrics/policy, prefetch, shard store
 ├─ src/index.ts              # exports
 ├─ test/driver.test.ts       # node:test suite
+├─ test/deltastream.test.ts  # delta-stream codec/restore/coalescing/compaction/policy/cache tests
 ├─ bench/bench.ts            # reproducible microbenchmark script
 ├─ bench/openclaw-e2e.ts     # OpenClaw-like end-to-end workload (startup/read/turns/delete/snapshot)
+├─ bench/deltastream-bench.ts # full-snapshot vs delta-stream + cold-cache/compression benchmark
 └─ bench/results/            # raw JSON (linux-ext4, nfs-v42, openclaw-e2e-nfs*)
 ```
 
@@ -191,3 +226,4 @@ drivers/ts-sqlite/
 - `lockingMode: "EXCLUSIVE"` holds the database lock across transactions and prevents other connections/processes (including snapshot sidecars) from opening the DB; use it only when each database has exactly one connection.
 - `netvfs.journalCache` relies on the single-writer invariant and caches journal-header state in process memory; a fresh process performs one real hot-journal probe per DB. It skips only journals observed cold through this VFS and never masks a hot/uncommitted journal.
 - Payloads here are small single-row inserts. Multi-statement callbacks work but each batch is still bounded by `maxBatch` and one commit; measure your workload before choosing `windowMs`.
+- DeltaStream asynchronous delta uploads bound loss to one unflushed delta window (default 100 ms) on process crash; the C `shardvfs` extension/extension-side WAL capture is designed but not built or verified. Benchmark latency numbers are from local disk, not NFS.
