@@ -41,6 +41,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --title "sqlite-netvfs ${GITHUB_REF_NAME}" \
-            --generate-notes
+          NOTES=".github/release-notes/${GITHUB_REF_NAME}.md"
+          if [ -f "$NOTES" ]; then
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --title "sqlite-netvfs ${GITHUB_REF_NAME}" \
+              --notes-file "$NOTES"
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --title "sqlite-netvfs ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
