@@ -135,6 +135,8 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 
 这里的 turns/s 是驱动层 E2E 指标；上文“实测结果”表中的 95.8/145.8/315.1 txn/s 是原生 sqlite3 单连接 autocommit 的独立基准。
 
+在 k3s 集群上复测（`bench/results/openclaw-e2e-k3s-nfs-opt{1,2,3}.json`，CentOS worker 上的 NFSv4.2 静态 PV，宿主机内核 NFS 导出）：原版 19.7–20.8 turns/s，1+1+1 组合 179.1–193.9 turns/s（约 9×）；单行 Node `DatabaseSync` 诊断 DELETE+FULL 124.5 → PERSIST+FULL+EXCLUSIVE 157.3 txn/s。存储 fsync 延迟占主导时，直连 NFS 层的收益会被压缩；WSL 设计文档中 hotstore 的更高数字来自本地热库 + 异步 WAL 架构，本仓库尚未实现该层。
+
 语义、限制与完整数据：[`drivers/ts-sqlite/README.zh-CN.md`](drivers/ts-sqlite/README.zh-CN.md) · [English](drivers/ts-sqlite/README.md)。
 
 ---

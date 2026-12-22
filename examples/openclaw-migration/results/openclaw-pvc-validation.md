@@ -59,10 +59,11 @@
 | 本地热库 WAL+NORMAL + 快照 sidecar | 6.2–6.7 | 0.065–0.070 | **1,817.8–1,975.5**（0.09） | 0.24–0.25 |
 | 本地 WAL 参考（RWO） | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8（0.08–0.09） | 0.24–0.36 |
 
-- 读/启动回退根因与修复：PERSIST 保留的 `-journal` 触发每读事务/打开连接的 NFS 热 journal 探测（探针：读取 p50 DELETE 0.010 ms vs PERSIST 1.037 ms；同一连接删除 journal 后 1.025 → 0.010 ms）。适配层集成 `lockingMode: "EXCLUSIVE"` 后同步版启动 6.6–9.4 ms、读 p50 0.061–0.110 ms；扩展 `netvfs journal_cache=1` 缓存已观察到的冷 journal 头（`journal_skips` 同步版每轮 10 次），把启动恢复到 6.5–9.4 ms、读 p50 0.060–0.063 ms。三层 1+1+1 组合 turns 245.0–261.6/s（原版 13.6–14.8/s，约 17–19×）、删除 10.2–14.4 ms，各阶段达到或超过原版并保持 NFS FULL 持久性。
+- 读/启动回退根因与修复：PERSIST 保留的 `-journal` 触发每读事务/打开连接的 NFS 热 journal 探测（探针：读取 p50 DELETE 0.010 ms vs PERSIST 1.037 ms；同一连接删除 journal 后 1.025 → 0.010 ms）。适配层集成 `lockingMode: "EXCLUSIVE"` 后同步版启动 6.6–9.4 ms、读 p50 0.061–0.110 ms；扩展 `netvfs journal_cache=1` 缓存已观察到的冷 journal 头（`journal_skips` 同步版每轮 10 次），把启动恢复到 6.5–9.4 ms、读 p50 0.060–0.063 ms。三层 1+1+1 组合 turns 245.0–261.6/s（原版 13.6–14.8/s，容器回环下约 17–19×；k3s 复测约 9×，见下）、删除 10.2–14.4 ms，各阶段达到或超过原版并保持 NFS FULL 持久性。
 - `lockingMode=EXCLUSIVE` 仅限每库单连接，会阻塞其他连接/进程（含快照 sidecar）；`journal_cache` 依赖单写者并在进程内缓存 journal 头状态，新进程对每个库仍需一次真实探测。多连接、多主机或外部改写 journal 时不要启用；选项用法见 [`drivers/ts-sqlite/README.zh-CN.md`](../../../drivers/ts-sqlite/README.zh-CN.md)。
 - 快照 sidecar（5 库全量）：三次运行周期均值 88.9–113.1 ms / 最大 90.7–133.9 ms；最新快照 `integrity_check=ok`；250 ms 间隔下多库 Pod 丢失 RPO 约 250 ms + 单轮（~340–400 ms）。
 - 这是访问模式模拟，不是 OpenClaw 二进制实测；H12 仍需在目标环境验证。
+- **k3s NFS PVC 复测**：在现有 k3s 集群上以 CentOS worker + NFSv4.2 静态 PV 连续运行三次（`drivers/ts-sqlite/bench/results/openclaw-e2e-k3s-nfs-opt{1,2,3}.json`）：原版 OpenClaw NFS 基线 19.7–20.8 turns/s、1+1+1 179.1–193.9 turns/s（约 9×）；PERSIST+FULL 同步读取 p50 0.158–0.171 ms，`journal_cache` 未显示额外增益。NFS 服务端与客户端同机、无物理网络 RTT；与 WSL tmpfs 实验的单行/混合 `tps` 及 hotstore 143k tps 不可直接横比（详见验证报告 §12）。
 
 ## 6. 仍未验证（上线前在目标环境补测）
 

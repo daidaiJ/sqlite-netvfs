@@ -136,9 +136,10 @@ node bench/bench.ts --rounds 100 --writers 8 --window-ms 2 --max-batch 64 \
 
 - PERSIST 读取惩罚根因：PERSIST 保留清零的 `-journal`，SQLite 每个读事务/打开连接都要打开并读取 journal 头检查热 journal。NFS 探针实测读取 p50 DELETE 0.010 ms vs PERSIST 1.037 ms；同一连接删除 journal 后 1.025 → 0.010 ms，打开 + `quick_check` 平均 0.27 vs 2.7 ms/库。DELETE 删除文件后走缓存负查找。
 - `locking_mode=EXCLUSIVE` 在首个事务后保持锁并跳过重复 per-transaction 锁与热 journal 检查：同步 turns 18.5–20.4 → 32.0–36.2，组提交 turns 168.8–175.9 → 222.0–258.2，读取 p50 降到 0.06–0.12 ms；启动仍需每库一次探测（21–23 ms）。
-- `netvfs journal_cache=1` 在进程内观察到 journal 头状态后跳过启动/读取探测（扩展计数器 `journal_skips` 每次运行 10/20），启动回到 6.5–9.4 ms、读取 p50 0.06 ms。三层叠加（策略 + 组提交 + EXCLUSIVE + journal_cache）启动 6.5–7.1 ms、读取 p50 0.060–0.063 ms、turns 245.0–261.6/s（约为原版 17–19×）、删除 10.2–14.4 ms，各阶段达到或超过原版且保持 NFS FULL 持久性。同步版 EXCLUSIVE + journal_cache 也在写、读、删除上超过原版。
+- `netvfs journal_cache=1` 在进程内观察到 journal 头状态后跳过启动/读取探测（扩展计数器 `journal_skips` 每次运行 10/20），启动回到 6.5–9.4 ms、读取 p50 0.06 ms。三层叠加（策略 + 组提交 + EXCLUSIVE + journal_cache）启动 6.5–7.1 ms、读取 p50 0.060–0.063 ms、turns 245.0–261.6/s（容器回环下约为原版 17–19×；k3s 约 9×，见下）、删除 10.2–14.4 ms，各阶段达到或超过原版且保持 NFS FULL 持久性。同步版 EXCLUSIVE + journal_cache 也在写、读、删除上超过原版。
 - 新进程仍对每个库执行一次真实热 journal 探测；缓存由该进程内 VFS 观察到的 journal 读写在内存维护。`EXCLUSIVE` 与 `journal_cache` 均为单写者假设；每库多连接、快照 sidecar 或多主机时勿用。
 - 本地热库形态整体仍最快，但持久性契约不同：三次运行的 5 库快照周期 **均值 88.9–113.1 ms / 最大 90.7–133.9 ms**（最新快照 `integrity_check=ok`），Pod 丢失 RPO 约 250 ms + 单轮（~340–400 ms）。
+- 在 k3s 上复测（CentOS worker 的 NFSv4.2 静态 PV、宿主机内核 NFS 导出；`bench/results/openclaw-e2e-k3s-nfs-opt1.json`…`-opt3.json`）：原版 19.7–20.8 turns/s，1+1+1 179.1–193.9 turns/s（约 9×）。该路径下 PERSIST+FULL 同步读取 p50 为 0.158–0.171 ms，`journal_cache` 相对仅 EXCLUSIVE 无额外 turns 增益；17–19× 的回环结果属于特定环境。见 `../../docs/validation-report.md` §12。
 - 这是负载模拟，不是 OpenClaw 二进制实测；真实 `openclaw doctor`/Gateway 全链路仍属 H12。
 
 ## 测试

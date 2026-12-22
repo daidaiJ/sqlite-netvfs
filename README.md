@@ -135,6 +135,8 @@ OpenClaw-style E2E on the same NFSv4.2 loopback (`bench/results/openclaw-e2e-nfs
 
 These turns/s figures are driver-layer E2E metrics; the 95.8/145.8/315.1 txn/s values in the results table above are the separate native sqlite3 single-connection autocommit benchmark.
 
+A second validation on the k3s cluster (`bench/results/openclaw-e2e-k3s-nfs-opt{1,2,3}.json`, NFSv4.2 static PV on the CentOS worker with a same-host kernel NFS export) measured stock 19.7–20.8 turns/s vs 179.1–193.9 turns/s for the 1+1+1 stack (~9×), and a single-row Node `DatabaseSync` diagnostic of 124.5 (DELETE+FULL) → 157.3 (PERSIST+FULL+EXCLUSIVE) txn/s. Direct-NFS gains shrink when storage fsync latency dominates; the larger WSL `hotstore` numbers come from a local-hot + async WAL architecture that this repository does not implement.
+
 Details, semantics and limits: [`drivers/ts-sqlite/README.md`](drivers/ts-sqlite/README.md) · [中文](drivers/ts-sqlite/README.zh-CN.md).
 
 ---

@@ -10,7 +10,7 @@
 > - 运维路径：`openclaw doctor --fix`（离线迁移且先备份）、`openclaw doctor --full-integrity-check`、`openclaw doctor --session-sqlite`；busy_timeout 可用 `OPENCLAW_SQLITE_BUSY_TIMEOUT_MS` 控制。
 > - `OPENCLAW_SQLITE_JOURNAL_MODE` 只是 issue #177287 的提案（截至上述日期 main 未见实现）。
 >
-> 本项目的 SQLite/NFS 数据来自真实 NFSv4.2 回环与延迟注入压测（同主机 Docker，非 OpenClaw 进程实测）；OpenClaw 二进制层面的 H12（`doctor` 全链路在 NFS 上）仍需在你的版本/环境复测。详见 `../../docs/validation-report.md`。
+> 本项目的 SQLite/NFS 数据来自真实 NFSv4.2 回环、k3s NFS PVC 与延迟注入压测（同主机 Docker/NFS，非 OpenClaw 进程实测）；OpenClaw 二进制层面的 H12（`doctor` 全链路在 NFS 上）仍需在你的版本/环境复测。详见 `../../docs/validation-report.md`。
 
 ---
 
@@ -141,7 +141,7 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
 | 移植本地热库 WAL+NORMAL + 快照 sidecar 到 NFS | 6.2–6.7 | 0.065–0.070 | **1,817.8–1,975.5**（0.09） | 0.24–0.25 |
 | 本地 WAL 参考（RWO 形态） | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8（0.08–0.09） | 0.24–0.36 |
 
-要点：慢点在 PERSIST 的读/启动路径：保留的 `-journal` 在每个读事务触发 NFS 热 journal 探测（探针：DELETE 读 p50 0.010 ms vs PERSIST 1.037 ms；同连接删除 journal 后 1.025→0.010 ms）。适配层集成 `locking_mode=EXCLUSIVE` 后组提交 turns 168.8–175.9→222.0–258.2，读 p50 降到 0.06–0.12 ms；扩展 `netvfs journal_cache=1` 缓存冷 journal 头后启动恢复到 6.5–9.4 ms、读 p50 0.06 ms（单写者、每库单连接；新进程首次每库一次真实探测）。三层 1+1+1 组合启动 6.5–7.1 ms、turns 245.0–261.6/s（约原版 17–19×）、删除 10.2–14.4 ms，各阶段达到或超过原版且保持 NFS FULL 持久性。快照 sidecar 5 库一轮均值 88.9–113.1 ms / 最大 90.7–133.9 ms，多库 Pod 丢失 RPO ≈ 250 ms + 单轮（~340–400 ms）。这是负载模拟而非 OpenClaw 二进制实测，`openclaw doctor` 全链路仍属 H12。
+要点：慢点在 PERSIST 的读/启动路径：保留的 `-journal` 在每个读事务触发 NFS 热 journal 探测（探针：DELETE 读 p50 0.010 ms vs PERSIST 1.037 ms；同连接删除 journal 后 1.025→0.010 ms）。适配层集成 `locking_mode=EXCLUSIVE` 后组提交 turns 168.8–175.9→222.0–258.2，读 p50 降到 0.06–0.12 ms；扩展 `netvfs journal_cache=1` 缓存冷 journal 头后启动恢复到 6.5–9.4 ms、读 p50 0.06 ms（单写者、每库单连接；新进程首次每库一次真实探测）。三层 1+1+1 组合启动 6.5–7.1 ms、turns 245.0–261.6/s（容器回环下约原版 17–19×；k3s 约 9×）、删除 10.2–14.4 ms，各阶段达到或超过原版且保持 NFS FULL 持久性。快照 sidecar 5 库一轮均值 88.9–113.1 ms / 最大 90.7–133.9 ms，多库 Pod 丢失 RPO ≈ 250 ms + 单轮（~340–400 ms）。这是负载模拟而非 OpenClaw 二进制实测，`openclaw doctor` 全链路仍属 H12。在现有 k3s 集群的 NFSv4.2 PVC 上复测（CentOS worker、宿主机内核 NFS 导出、结果见 `drivers/ts-sqlite/bench/results/openclaw-e2e-k3s-nfs-opt{1,2,3}.json`）：原版 19.7–20.8 turns/s，1+1+1 179.1–193.9 turns/s（约 9×）；该路径下 PERSIST 读惩罚未复现，`journal_cache` 相对仅 EXCLUSIVE 无额外 turns 增益。直接 NFS 优化受存储 fsync 延迟约束；WSL 设计文档中 hotstore 的极高吞吐来自本地热库 + 异步 WAL 层，本仓库尚未实现。
 
 ---
 

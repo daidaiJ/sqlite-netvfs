@@ -168,11 +168,34 @@
 | 本地 WAL 参考（RWO） | 6.2–7.1 | 0.065–0.079 | 2,284.3–2,776.8（0.08–0.09） | 0.24–0.36 |
 
 - PERSIST 读取惩罚根因：PERSIST 保留清零的 `-journal`，SQLite 每个读事务/打开连接都需打开并读取 journal 头检查热 journal。探针：读取 p50 DELETE 0.010 ms vs PERSIST 1.037 ms；同一连接删除 journal 后 1.025 → 0.010 ms；打开 + `quick_check` 平均 0.27 vs 2.7 ms/库。
-- 移植栈修复：`lockingMode: "EXCLUSIVE"`（适配层 PRAGMA，事务间保持锁）把同步 turns 提到 32.0–36.2、组提交 turns 提到 222.0–258.2，读取 p50 降到 0.06–0.12 ms，但启动仍需每库一次探测（21–23 ms）。`netvfs journal_cache=1` 缓存已观察到的冷 journal 头并跳过 `xAccess` 探测（计数器每次运行同步 10 次、组提交 20 次 skip），把启动恢复到 6.5–9.4 ms、读取 p50 降到 0.06 ms。三层 1+1+1 组合在各阶段达到或超过原版（turns 245.0–261.6/s，约 17–19×），同时保持 NFS FULL 持久性。
+- 移植栈修复：`lockingMode: "EXCLUSIVE"`（适配层 PRAGMA，事务间保持锁）把同步 turns 提到 32.0–36.2、组提交 turns 提到 222.0–258.2，读取 p50 降到 0.06–0.12 ms，但启动仍需每库一次探测（21–23 ms）。`netvfs journal_cache=1` 缓存已观察到的冷 journal 头并跳过 `xAccess` 探测（计数器每次运行同步 10 次、组提交 20 次 skip），把启动恢复到 6.5–9.4 ms、读取 p50 降到 0.06 ms。三层 1+1+1 组合在各阶段达到或超过原版（容器回环下 turns 245.0–261.6/s，约 17–19×；k3s PVC 约 9×，见 §12），同时保持 NFS FULL 持久性。
 - 两项优化都假设单写者、每库单连接；新进程对每个库仍执行一次真实热 journal 探测，之后才使用内存缓存。子进程 `kill -9` 测试中未掩盖热 journal（回滚成功、`integrity_check=ok`）。
 - 快照 sidecar（5 库，三次运行）：均值 88.9–113.1 ms / 最大 90.7–133.9 ms 每轮；最新快照 `integrity_check=ok`。250 ms 间隔下多库 Pod 丢失 RPO 上界约 250 ms + 单轮（~340–400 ms）。这是访问模式模拟，不是 OpenClaw 二进制实测。
 
-## 12. 后续验证项
+## 12. K3s NFS PVC 验证（CentOS worker）
+
+第二次验证在现有 k3s v1.30.5 集群中运行同一个 `openclaw-e2e.ts` 负载（Node 24.14.0、SQLite 3.51.2、800 会话 × 20 消息、三次顺序运行；原始文件 `drivers/ts-sqlite/bench/results/openclaw-e2e-k3s-nfs-opt1.json`…`-opt3.json`）。Pod 调度到 CentOS Stream 9 worker `k3s-103`，通过静态 PV/PVC 以 NFSv4.2（`vers=4.2,hard,timeo=600,retrans=2`）挂载宿主机内核 NFS 服务端的导出目录（`/srv/sqlite-pvc-lab`，ext4，`rw,sync,no_subtree_check,no_root_squash`）。NFS 服务端与客户端都在同一台 CentOS 宿主机上，因此覆盖了 k3s PV/PVC 与 Pod 挂载路径，但不包含物理网络 RTT 或外部存储后端。所有场景以 `integrity_check=ok` 与 725 会话 / 14,590 消息结束。
+
+| 场景 | 启动 ms | 历史读取 p50 ms | Turns/s（p50 ms） | 删除事务均值 ms |
+|---|---|---|---|---|
+| 原版 OpenClaw NFS 基线：DELETE+FULL，同步 `DatabaseSync`（无组提交/扩展） | 6.1–51.0* | 0.093–0.106 | 19.7–20.8（47–48） | 11.0–12.6 |
+| 移植 NFS：PERSIST+FULL 同步 | 6.7–11.0 | 0.158–0.171 | 21.8–23.5（42–43） | 10.3–12.6 |
+| 移植 NFS：PERSIST+FULL + EXCLUSIVE + netvfs `journal_cache` 同步 | 6.3–7.1 | 0.063–0.065 | 20.5–28.6（35–43） | 10.0–12.4 |
+| 移植 NFS：PERSIST+FULL + TS 驱动组提交 | 7.4–8.0 | 0.166–0.191 | 184.7–202.0（37–43） | 13.7–15.2 |
+| 移植 NFS：PERSIST+FULL + 驱动组提交 + EXCLUSIVE | 6.2–13.6 | 0.063–0.096 | 175.7–211.0（36–43） | 10.5–13.8 |
+| 移植 NFS 1+1+1：PERSIST+FULL + 驱动组提交 + EXCLUSIVE + netvfs `journal_cache` | 6.6–6.9 | 0.060–0.063 | **179.1–193.9**（40–43） | 13.2–13.9 |
+| 本地热库 WAL+NORMAL + 250 ms 快照 sidecar 到 NFS | 6.6–7.5 | 0.066–0.078 | **2,057.1–2,203.7**（0.10–0.11） | 0.3 |
+| 本地 WAL 参考（RWO） | 6.6–8.6 | 0.069–0.070 | 3,105.3–3,504.1（0.10） | 0.2–0.3 |
+
+*第 1 次有 51.0 ms 冷启动离群值；第 2–3 次为 6.1–8.7 ms。
+
+- 容器回环中观察到的 PERSIST 读/启动惩罚在此环境未复现：PERSIST+FULL 同步读取 p50 为 0.158–0.171 ms（原版 0.093–0.106 ms），启动 6.7–11.0 ms。`journal_cache` 把读取降到 0.063–0.065 ms，但相对仅 EXCLUSIVE 没有可测的 turns 增益；§11 中的 2.3 ms 读惩罚属于特定环境现象。
+- `lockingMode=EXCLUSIVE` 把组提交读取 p50 从 0.166–0.191 ms 降到 0.063–0.096 ms；1+1+1 组合达到 179.1–193.9 turns/s，对比原版 19.7–20.8（约 9×）。§11 的 17–19× 仅适用于那套容器回环 NFS 环境。
+- 本地热库 + 快照达到 2,057.1–2,203.7 turns/s（约原版 100×），5 库快照周期均值 84.3–93.9 ms / 最大 87.4–98.1 ms；RPO 仍约 250 ms + 单轮。
+- 同一 PVC 上单连接 Node `DatabaseSync` autocommit 诊断（100 次单行提交）：DELETE+FULL 124.5 txn/s（p50 8.061 ms），PERSIST+FULL 152.5（6.416 ms），PERSIST+FULL+EXCLUSIVE 157.3（6.103 ms），PERSIST+NORMAL+EXCLUSIVE 229.5（4.451 ms）。磁盘型 NFS 上 fsync 延迟封顶了直连层的收益：去掉元数据/锁开销并不会去掉 fsync 成本。
+- 这些数字不能与 WSL 设计文档（`openclaw-sqlite-hot-nfs-s3-io-optimization-design.md`）直接横比：该实验使用 veth 上的 tmpfs NFS 导出，`nfs_direct_*` 报告的是单行/混合操作 `tps`，`hotstore` 数字来自本地热库 + 异步 WAL 架构。本仓库实现的是 NFS 直连优化与本地热库快照原型，尚未实现异步 WAL 段复制。
+
+## 13. 后续验证项
 
 - **LSM / 日志结构会话存储**：候选后续项（尚未实现或实测）。假设：会话/消息以追加写为主，memtable + WAL + 后台 compaction 可避免每 turn 的 B-tree 页更新与 rollback journal 抖动，可能提高会话写入吞吐。必须验证：NFS 上 compaction 写放大与 fsync 突发、提交 p50/p99 与 SQLite PERSIST/组提交对比、启动/恢复耗时、最近会话/历史 range 扫描（二级索引）、删除/tombstone 的空间回收、快照/备份一致性、NFS 单写者与锁行为。使用同一个 `openclaw-e2e.ts` 的启动、历史读取、turn、删除阶段，对比 SQLite PERSIST/组提交与本地热库快照。
 - **真实 OpenClaw 二进制端到端**：在目标 NFS/PVC 上运行 `openclaw doctor --fix`、`--full-integrity-check`、`--session-sqlite`、Gateway 并发会话及快照恢复（H12）。
@@ -185,4 +208,5 @@
 - 真实 NFS 端点是通过 Docker 容器的同主机回环；覆盖内核 NFS 服务端/客户端与真实协议路径，但没有物理网络 RTT、服务端重启或网络分区。
 - 未做断电注入（`dm-flakey`、虚拟机断电）；`synchronous=NORMAL` 的断电持久性与组提交在断电下的顺序仍未验证。
 - 未压测 RWO 块设备（Ceph RBD / Longhorn）；未运行 OpenClaw 二进制或真实负载 trace；未压测 Litestream sidecar。
+- k3s 验证（§12）中 NFS 服务端与客户端都在同一台 CentOS 宿主机上；覆盖了 PV/PVC 与 Pod 挂载路径，但不包含物理网络 RTT 或外部存储。
 - 所有绝对吞吐数字都依赖本主机/磁盘，不能直接当作生产存储的容量规划数据。
