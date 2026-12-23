@@ -1575,6 +1575,7 @@ async function runSnapshotApplyDriverScenario(args: Args, spec: ScenarioSpec): P
   const db = await openSnapshotApplyDatabase({
     localPath,
     durableDir,
+    fastLocalPath: true,
     policy: {
       group_commit_window_ms: spec.windowMs,
       group_commit_max_batch: spec.maxBatch,
@@ -1747,6 +1748,7 @@ async function restoreSnapshotApplyDriverChild(args: Args): Promise<any> {
   const db = await openSnapshotApplyDatabase({
     localPath,
     durableDir: args.durableDir,
+    fastLocalPath: true,
     autoStart: false,
     runtimeOps: {
       dbPath: runtimeOpsPath,

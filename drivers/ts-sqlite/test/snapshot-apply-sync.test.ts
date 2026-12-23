@@ -46,6 +46,7 @@ function snapshotRows(file: string, sql: string): any[] {
 function openDb(dir: string, name: string, extra: Record<string, any> = {}): SnapshotApplySyncDatabase {
   return openSnapshotApplyDatabaseSync({
     localPath: path.join(dir, `${name}-local`, "hot.db"),
+    fastLocalPath: true,
     durableDir: path.join(dir, `${name}-durable`),
     leaseTtlMs: 5000,
     tickIntervalMs: 10,
@@ -93,6 +94,7 @@ test("SnapshotApplySync exposes DatabaseSync prepare/exec and restores on cold o
 
   const restored = openSnapshotApplyDatabaseSync({
     localPath: path.join(dir, "basic-local-2", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -126,6 +128,7 @@ test("SnapshotApplySync replays a pending patch after a simulated crash before a
   const localPath = path.join(dir, "recover-local", "hot.db");
   const db = openSnapshotApplyDatabaseSync({
     localPath,
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -160,6 +163,7 @@ test("SnapshotApplySync replays a pending patch after a simulated crash before a
 
   const recovered = openSnapshotApplyDatabaseSync({
     localPath: path.join(dir, "recover-local-2", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -189,6 +193,7 @@ test("SnapshotApplySync enforces the single-writer lease and allows reopen after
   const durableDir = path.join(dir, "lease-durable");
   const first = openSnapshotApplyDatabaseSync({
     localPath: path.join(dir, "lease-local-1", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -200,6 +205,7 @@ test("SnapshotApplySync enforces the single-writer lease and allows reopen after
       () =>
         openSnapshotApplyDatabaseSync({
           localPath: path.join(dir, "lease-local-2", "hot.db"),
+          fastLocalPath: true,
           durableDir,
           leaseTtlMs: 5000,
           autoStart: false,
@@ -212,6 +218,7 @@ test("SnapshotApplySync enforces the single-writer lease and allows reopen after
 
   const second = openSnapshotApplyDatabaseSync({
     localPath: path.join(dir, "lease-local-2", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -234,6 +241,7 @@ test("SnapshotApplySync records runtime ops, query plans and bottleneck attribut
   const exportPath = path.join(dir, "ops-summary.json");
   const db = openSnapshotApplyDatabaseSync({
     localPath: path.join(dir, "ops-local", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -324,7 +332,7 @@ test("OpenClaw sync SnapshotApply adapter rejects unsupported storage and uses l
   const db = openOpenClawSnapshotApplyDatabaseSync(
     path.join(dir, "local", "hot.db"),
     path.join(dir, "durable"),
-    { storageKind: "shared_network", autoStart: false, leaseTtlMs: 5000, tickIntervalMs: 10 },
+    { storageKind: "shared_network", fastLocalPath: true, autoStart: false, leaseTtlMs: 5000, tickIntervalMs: 10 },
   );
   try {
     db.exec("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)");
@@ -336,6 +344,100 @@ test("OpenClaw sync SnapshotApply adapter rejects unsupported storage and uses l
     const rows = snapshotRows(db.snapshotPath, "SELECT v FROM kv WHERE k = 'boot'");
     assert.equal(rows[0].v, "ok");
     assert.equal(db.fenced, false);
+  } finally {
+    db.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync defaults to direct SQLite on a local durable path", () => {
+  const dir = tempDir("nv-snapsync-direct-");
+  const localPath = path.join(dir, "local", "hot.db");
+  const durableDir = path.join(dir, "durable");
+  const db = openSnapshotApplyDatabaseSync({
+    localPath,
+    durableDir,
+    autoStart: false,
+    runtimeOps: false,
+  });
+  try {
+    assert.equal(db.mode, "direct");
+    assert.equal(db.restoreInfo.mode, "direct");
+    assert.equal(db.restoreInfo.source, "empty");
+    assert.equal(fs.existsSync(path.dirname(localPath)), false, "local hot dir is untouched");
+    assert.equal(fs.existsSync(db.patchesDir), false);
+    assert.equal(fs.existsSync(db.statePath), false);
+    assert.equal(fs.existsSync(path.join(durableDir, "owner.json")), false);
+    assert.equal(fs.existsSync(db.snapshotPath), true, "database is written directly at durableDir/snapshot.db");
+
+    const journal = db.prepare("PRAGMA journal_mode").get() as any;
+    assert.equal(String(journal.journal_mode).toLowerCase(), "wal");
+    db.exec("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+    db.prepare("INSERT INTO kv(k, v) VALUES('boot', 'ok')").run();
+    db.flush();
+    assert.equal(quickCheck(db.snapshotPath), "ok");
+    assert.deepEqual(
+      snapshotRows(db.snapshotPath, "SELECT v FROM kv WHERE k = 'boot'").map((r) => r.v),
+      ["ok"],
+    );
+    assert.equal(db.getState().seq, 0);
+  } finally {
+    db.close();
+  }
+
+  const restored = openSnapshotApplyDatabaseSync({
+    localPath: path.join(dir, "other", "hot.db"),
+    durableDir,
+    autoStart: false,
+    runtimeOps: false,
+  });
+  try {
+    assert.equal(restored.mode, "direct");
+    assert.equal(restored.restoreInfo.source, "durable");
+    const row = restored.prepare("SELECT v FROM kv WHERE k = 'boot'").get() as any;
+    assert.equal(row.v, "ok");
+  } finally {
+    restored.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync fastLocalPath keeps the local-hot layout on a local durable path", () => {
+  const dir = tempDir("nv-snapsync-fastlocal-");
+  const db = openSnapshotApplyDatabaseSync({
+    localPath: path.join(dir, "local", "hot.db"),
+    durableDir: path.join(dir, "durable"),
+    fastLocalPath: true,
+    autoStart: false,
+    runtimeOps: false,
+  });
+  try {
+    assert.equal(db.mode, "snapshot-apply");
+    assert.equal(db.restoreInfo.mode, "snapshot-apply");
+    assert.equal(fs.existsSync(db.statePath), true);
+    assert.equal(fs.existsSync(db.patchesDir), true);
+  } finally {
+    db.close();
+  }
+  removeDir(dir);
+});
+
+test("OpenClaw sync SnapshotApply adapter defaults to direct writes on a local durable path", () => {
+  const dir = tempDir("nv-snapsync-adapter-direct-");
+  const localPath = path.join(dir, "local", "hot.db");
+  const durableDir = path.join(dir, "durable");
+  const db = openOpenClawSnapshotApplyDatabaseSync(localPath, durableDir, {
+    autoStart: false,
+    runtimeOps: false,
+  });
+  try {
+    assert.equal(db.mode, "direct");
+    assert.equal(db.restoreInfo.mode, "direct");
+    assert.equal(fs.existsSync(path.dirname(localPath)), false);
+    db.exec("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+    db.prepare("INSERT INTO kv(k, v) VALUES('a', '1')").run();
+    db.flush();
+    assert.equal(quickCheck(db.snapshotPath), "ok");
   } finally {
     db.close();
   }

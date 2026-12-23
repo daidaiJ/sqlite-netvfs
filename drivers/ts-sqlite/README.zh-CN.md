@@ -8,7 +8,7 @@
 2. **内联 `netvfs.so`**：传入 `netvfs` 选项后以 `file:<path>?vfs=netvfs` 打开，在同一连接内加载 C 扩展，并通过 SQL 暴露计数器与可选的 `group=1` 配置。
 3. **驱动层组提交**：`openOpenClawGroupCommitDatabase()` / `GroupCommitDatabase` 把并发的 `write()`/`transaction()` 回调合并进一个 SQLite 事务、一次 `COMMIT`（`synchronous=FULL` 下合并为一组 fsync）。
 4. **DeltaStream 增量同步（`src/deltastream/`）**：本地热 SQLite + 页级 WAL delta + 共享目录定时 manifest 发布，替代定时全量快照；包含增量组提交、统计表驱动的冷热虚拟分片、启动预取规划与增量 compaction。基准负载下写入共享目录的字节比定时全量快照少 **63.96×**（写放大 154.26× → 2.41×）。详见 [`../../docs/zh-CN/deltastream.md`](../../docs/zh-CN/deltastream.md)。
-5. **Snapshot-apply 策略（`SnapshotApplyDatabase`，以及面向 OpenClaw `DatabaseSync` 调用点的同步 `SnapshotApplySyncDatabase`）**：本地热 WAL 库 + patch-ahead 日志 + 页级原地写入共享目录上物化的 `snapshot.db`，支持幂等崩溃重放与单写者租约 fencing，无 shard 重组、无 compaction。实例内部把 `runtime_ops`、`runtime_op_spans`、`cold_start_phases`、`query_plan_stats` 写入本地统计库，并把冷启动/历史查询慢归因到瓶颈（`nfs_read`、`nfs_write`、`metadata_rpc`、`local_fsync`、`sql_scan`、`sql_table_lookup`、`sql_index_lookup`、`temp_sort` 等）。同步门面直接包 `SqliteDriver`，提供与 `DatabaseSync` 同形的 `prepare/exec` 接口，并自动归类被代理的语句。
+5. **Snapshot-apply 策略（`SnapshotApplyDatabase`，以及面向 OpenClaw `DatabaseSync` 调用点的同步 `SnapshotApplySyncDatabase`）**：本地热 WAL 库 + patch-ahead 日志 + 页级原地写入共享目录上物化的 `snapshot.db`，支持幂等崩溃重放与单写者租约 fencing，无 shard 重组、无 compaction。当 `durableDir` 检测为本地 POSIX 文件系统时，工厂默认跳过该优化，直接以 SQLite 打开 `durableDir/snapshot.db`（`mode: "direct"`、`restoreInfo.mode: "direct"`）；传 `fastLocalPath: true` 可在本地持久化路径上仍使用本地热库路径。实例内部把 `runtime_ops`、`runtime_op_spans`、`cold_start_phases`、`query_plan_stats` 写入本地统计库，并把冷启动/历史查询慢归因到瓶颈（`nfs_read`、`nfs_write`、`metadata_rpc`、`local_fsync`、`sql_scan`、`sql_table_lookup`、`sql_index_lookup`、`temp_sort` 等）。同步门面直接包 `SqliteDriver`，提供与 `DatabaseSync` 同形的 `prepare/exec` 接口，并自动归类被代理的语句。
 
 无外部运行时依赖：使用 Node 内置 `node:sqlite`（Node 24+；已在 Node 24.14.0、SQLite 3.51.2 验证）。源码是可擦除 TypeScript，Node 24 可直接运行（更老的 Node 22.6+ 可加 `--experimental-strip-types`）。
 
@@ -17,7 +17,7 @@
 编译后的包（`dist/*.js` + `*.d.ts`，无运行时依赖）作为 GitHub Release 附件发布：
 
 ```bash
-npm install https://github.com/pandazhangS/sqlite-netvfs/releases/download/v0.2.1/sqlite-netvfs-driver-0.2.1.tgz
+npm install https://github.com/pandazhangS/sqlite-netvfs/releases/download/v0.2.2/sqlite-netvfs-driver-0.2.2.tgz
 ```
 
 同一 Release 还附带原生库 `netvfs.so`（Linux x86_64）与 `SHA256SUMS`。
@@ -116,7 +116,7 @@ console.log(sdbSync.runtimeOpsRootCause("query_recent_sessions"));
 sdbSync.close();
 ```
 
-`SnapshotApplyDatabase` / `SnapshotApplySyncDatabase` 的持久化布局：`snapshot.db`（单文件物化 SQLite 快照）、`patches/patch-NNNNNNNN.dsp`（页 delta + CRC）、`state.json`（`{ seq, db_size, page_size, updated_at }`）、`policy.json`，以及单写者租约 `owner.json`/`leases/`。冷启动先幂等重放 `seq > state.seq` 的 pending patch，再把 `snapshot.db` 拷贝到 `localPath` 并执行 `PRAGMA quick_check`。`write()`/`read()` 支持可选的 `SnapshotApplyOpMeta`（`phase`、`op_group`、`op_name`、`sql_text`），让运行时统计与查询计划带上调用方语义。同步门面在构造函数内完成冷恢复与 `quick_check`，并由主线程后台定时器应用 patch（`flush()`/`close()` 强制触发）；完全不让出事件循环的循环会把 patch 推迟到 flush，若要去除事件循环阻塞需改用 worker thread/sidecar。
+`SnapshotApplyDatabase` / `SnapshotApplySyncDatabase` 的持久化布局：`snapshot.db`（单文件物化 SQLite 快照）、`patches/patch-NNNNNNNN.dsp`（页 delta + CRC）、`state.json`（`{ seq, db_size, page_size, updated_at }`）、`policy.json`，以及单写者租约 `owner.json`/`leases/`。当 `durableDir` 为本地 POSIX 文件系统时，默认直写模式不创建任何辅助文件：由 SQLite 直接以 WAL 写入 `durableDir/snapshot.db`，`localPath` 不被使用。冷启动先幂等重放 `seq > state.seq` 的 pending patch，再把 `snapshot.db` 拷贝到 `localPath` 并执行 `PRAGMA quick_check`。`write()`/`read()` 支持可选的 `SnapshotApplyOpMeta`（`phase`、`op_group`、`op_name`、`sql_text`），让运行时统计与查询计划带上调用方语义。同步门面在构造函数内完成冷恢复与 `quick_check`，并由主线程后台定时器应用 patch（`flush()`/`close()` 强制触发）；完全不让出事件循环的循环会把 patch 推迟到 flush，若要去除事件循环阻塞需改用 worker thread/sidecar。
 
 ## 选项与 OpenClaw 策略
 
@@ -133,6 +133,7 @@ sdbSync.close();
 | `netvfs` | 无 | `{ soPath, syncUs?, metaUs?, writeUs?, lockUs?, windowUs?, group?, serialize?, journalCache? }`；参数全部通过 SQL `netvfs_config()` 设置（扩展不读环境变量） |
 | `windowMs` / `maxBatch` | `2` / `64` | 组提交聚合窗口与单批上限 |
 | `driverOptions` | `{}` | 透传 node:sqlite `DatabaseSync` 选项（`readOnly`、`timeout` 等） |
+| `fastLocalPath` | `false` | 仅 SnapshotApply 工厂：`durableDir` 为本地 POSIX 文件系统时仍保留本地热库 snapshot-apply 路径；默认直写 `durableDir/snapshot.db` |
 
 `detectStorageKind()` 能识别 NFS/NFSv4、CIFS/SMB、9p、virtiofs、Ceph/Gluster、WebDAV 与 SSHFS；SSHFS 会被拒绝，与 OpenClaw 一致。`SqliteDriver` 覆盖 OpenClaw 使用的 `DatabaseSync` 方法（`prepare`、`exec`、`function`、`aggregate`、`location`、`isOpen`、`isTransaction`、`enableLoadExtension`、`loadExtension` 以及 session/changeset 辅助方法）。
 

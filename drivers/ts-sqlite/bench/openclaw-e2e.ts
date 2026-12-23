@@ -257,6 +257,7 @@ function openDb(
     const localRoot = path.dirname(dbPath);
     return openOpenClawSnapshotApplyDatabaseSync(dbPath, durableDir, {
       storageKind: kind,
+      fastLocalPath: true,
       busyTimeoutMs: 30000,
       cacheSizeKiB: 32768,
       tickIntervalMs: scenario.tickIntervalMs ?? 20,

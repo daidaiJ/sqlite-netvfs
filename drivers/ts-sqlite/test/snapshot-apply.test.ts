@@ -36,6 +36,7 @@ function quickCheck(file: string): string {
 async function openDb(dir: string, name: string, extra: Record<string, any> = {}) {
   const db = await openSnapshotApplyDatabase({
     localPath: path.join(dir, `${name}-local`, "hot.db"),
+    fastLocalPath: true,
     durableDir: path.join(dir, `${name}-durable`),
     leaseTtlMs: 5000,
     tickIntervalMs: 10,
@@ -83,6 +84,7 @@ test("SnapshotApply applies committed pages to snapshot.db and restores on cold 
 
   const restored = await openSnapshotApplyDatabase({
     localPath: path.join(dir, "basic-local-2", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -104,6 +106,7 @@ test("SnapshotApply replays a pending patch after a simulated crash before apply
   const localPath = path.join(dir, "recover-local", "hot.db");
   const db = await openSnapshotApplyDatabase({
     localPath,
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -140,6 +143,7 @@ test("SnapshotApply replays a pending patch after a simulated crash before apply
 
   const recovered = await openSnapshotApplyDatabase({
     localPath: path.join(dir, "recover-local-2", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -169,6 +173,7 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
   const durableDir = path.join(dir, "lease-durable");
   const first = await openSnapshotApplyDatabase({
     localPath: path.join(dir, "lease-local-1", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -180,6 +185,7 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
     await assert.rejects(
       openSnapshotApplyDatabase({
         localPath: path.join(dir, "lease-local-2", "hot.db"),
+        fastLocalPath: true,
         durableDir,
         leaseTtlMs: 5000,
         autoStart: false,
@@ -192,6 +198,7 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
 
   second = await openSnapshotApplyDatabase({
     localPath: path.join(dir, "lease-local-2", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -203,6 +210,76 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
     assert.equal(second.getState().seq >= 1, true);
   } finally {
     await second.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApply defaults to direct SQLite on a local durable path", async () => {
+  const dir = tempDir("nv-snap-direct-");
+  const localPath = path.join(dir, "local", "hot.db");
+  const durableDir = path.join(dir, "durable");
+  const db = await openSnapshotApplyDatabase({
+    localPath,
+    durableDir,
+    autoStart: false,
+    runtimeOps: false,
+  });
+  try {
+    assert.equal(db.mode, "direct");
+    assert.equal(db.restoreInfo.mode, "direct");
+    assert.equal(db.restoreInfo.source, "empty");
+    assert.equal(fs.existsSync(path.dirname(localPath)), false, "local hot dir is untouched");
+    assert.equal(fs.existsSync(db.patchesDir), false);
+    assert.equal(fs.existsSync(db.statePath), false);
+    assert.equal(fs.existsSync(path.join(durableDir, "owner.json")), false);
+    assert.equal(fs.existsSync(db.snapshotPath), true, "database is written directly at durableDir/snapshot.db");
+
+    await db.write((tx: any) => {
+      tx.exec("CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+      tx.run("INSERT INTO kv(k, v) VALUES('boot', 'ok')");
+    });
+    await db.flush();
+    assert.equal(quickCheck(db.snapshotPath), "ok");
+    const value = await db.read((tx: any) => tx.get("SELECT v FROM kv WHERE k = 'boot'"));
+    assert.equal((value as any).v, "ok");
+    assert.equal(db.getState().seq, 0);
+  } finally {
+    await db.close();
+  }
+
+  const restored = await openSnapshotApplyDatabase({
+    localPath: path.join(dir, "other", "hot.db"),
+    durableDir,
+    autoStart: false,
+    runtimeOps: false,
+  });
+  try {
+    assert.equal(restored.mode, "direct");
+    assert.equal(restored.restoreInfo.source, "durable");
+    const value = await restored.read((tx: any) => tx.get("SELECT v FROM kv WHERE k = 'boot'"));
+    assert.equal((value as any).v, "ok");
+  } finally {
+    await restored.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApply fastLocalPath keeps the local-hot layout on a local durable path", async () => {
+  const dir = tempDir("nv-snap-fastlocal-");
+  const db = await openSnapshotApplyDatabase({
+    localPath: path.join(dir, "local", "hot.db"),
+    durableDir: path.join(dir, "durable"),
+    fastLocalPath: true,
+    autoStart: false,
+    runtimeOps: false,
+  });
+  try {
+    assert.equal(db.mode, "snapshot-apply");
+    assert.equal(db.restoreInfo.mode, "snapshot-apply");
+    assert.equal(fs.existsSync(db.statePath), true);
+    assert.equal(fs.existsSync(db.patchesDir), true);
+  } finally {
+    await db.close();
   }
   removeDir(dir);
 });

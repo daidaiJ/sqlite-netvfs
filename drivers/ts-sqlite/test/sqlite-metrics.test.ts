@@ -68,6 +68,7 @@ test("SnapshotApplySync optional metrics observe cold start, query, write, commi
   const seen: SqliteMetricEvent[] = [];
   const db = openSnapshotApplyDatabaseSync({
     localPath,
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -115,6 +116,7 @@ test("SnapshotApplySync optional metrics observe cold start, query, write, commi
 
   const off = openSnapshotApplyDatabaseSync({
     localPath: path.join(dir, "hot2", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,
@@ -135,6 +137,7 @@ test("SnapshotApplyDatabase async optional metrics observe init, read and write"
   const durableDir = path.join(dir, "durable");
   const db = await openSnapshotApplyDatabase({
     localPath: path.join(dir, "hot", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     leaseTtlMs: 5000,
     autoStart: false,

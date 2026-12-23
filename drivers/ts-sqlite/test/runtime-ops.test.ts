@@ -25,6 +25,7 @@ test("SnapshotApply records table-driven runtime ops and attributes cold-start a
   const localPath = path.join(dir, "local", "hot.db");
   const db = await openSnapshotApplyDatabase({
     localPath,
+    fastLocalPath: true,
     durableDir,
     autoStart: false,
     leaseTtlMs: 5000,
@@ -123,6 +124,7 @@ test("SnapshotApply records table-driven runtime ops and attributes cold-start a
   // Cold restore in a fresh local directory records recover/local copy/quick_check phases.
   const restored = await openSnapshotApplyDatabase({
     localPath: path.join(dir, "local-cold", "hot.db"),
+    fastLocalPath: true,
     durableDir,
     autoStart: false,
     leaseTtlMs: 5000,

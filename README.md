@@ -52,7 +52,7 @@ sqlite-netvfs/
 
 ## Release artifacts
 
-- [`v0.2.1`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.1): `netvfs.so` (Linux x86_64, sha256 `5908c528…d7fa3bca`), `sqlite-netvfs-driver-0.2.1.tgz` (compiled JS + `.d.ts`, including SnapshotApply, runtime-ops and lightweight metrics), and `SHA256SUMS`.
+- [`v0.2.2`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.2): `netvfs.so` (Linux x86_64, sha256 `5908c528…d7fa3bca`), `sqlite-netvfs-driver-0.2.2.tgz` (compiled JS + `.d.ts`, SnapshotApply defaults to direct writes on local POSIX durable paths with `fastLocalPath` opt-in), and `SHA256SUMS`.
 - [`v0.1.0`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.1.0): initial `netvfs.so` and `sqlite-netvfs-driver-0.1.0.tgz` (group commit / inline netvfs baseline).
 
 ## Quick start

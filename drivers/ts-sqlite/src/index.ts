@@ -27,6 +27,8 @@ export {
   openSnapshotApplyDatabase,
   listPatchFiles,
   pruneAppliedPatches,
+  resolveSnapshotApplyMode,
+  type SnapshotApplyMode,
   type SnapshotApplyOptions,
   type SnapshotApplyOpMeta,
   type SnapshotApplyRuntimeOpsOptions,

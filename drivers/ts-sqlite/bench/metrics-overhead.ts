@@ -111,6 +111,7 @@ function runOne(mode: ModeName, args: Args, round: number): RoundResult {
   const db = openSnapshotApplyDatabaseSync({
     localPath: path.join(localDir, "hot.db"),
     durableDir,
+    fastLocalPath: true,
     leaseTtlMs: 10000,
     autoStart: false,
     policy: {

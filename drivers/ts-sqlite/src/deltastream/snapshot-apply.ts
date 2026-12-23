@@ -24,6 +24,7 @@ import { performance } from "node:perf_hooks";
 
 import { GroupCommitDatabase, type GroupCommitStats, type GroupPragmas } from "../group-commit.ts";
 import type { SqliteDriverOptions } from "../sqlite-driver.ts";
+import { detectStorageKind } from "../storage.ts";
 import {
   createSqliteMetrics,
   type SqliteMetricCategory,
@@ -58,11 +59,28 @@ import {
   type WalCaptureState,
 } from "./wal.ts";
 
+export type SnapshotApplyMode = "snapshot-apply" | "direct";
+
+/**
+ * Local POSIX durable paths open SQLite directly (no hot copy, patch journal
+ * or lease) unless fastLocalPath explicitly keeps the snapshot-apply path.
+ */
+export function resolveSnapshotApplyMode(durableDir: string, fastLocalPath?: boolean): SnapshotApplyMode {
+  if (fastLocalPath) return "snapshot-apply";
+  return detectStorageKind(durableDir) === "local" ? "direct" : "snapshot-apply";
+}
+
 export interface SnapshotApplyOptions {
   /** Container-local hot DB path (tmpfs/emptyDir/local NVMe). */
   localPath: string;
   /** Shared durable directory on the NFS/PVC mount. */
   durableDir: string;
+  /**
+   * Keep the local-hot snapshot-apply optimization when durableDir is on a
+   * local POSIX filesystem. Default false: write directly to
+   * durableDir/snapshot.db with SQLite.
+   */
+  fastLocalPath?: boolean;
   policy?: Partial<PolicyConfig>;
   leaseTtlMs?: number;
   leaseToken?: string;
@@ -120,7 +138,7 @@ export interface SnapshotApplyState {
 }
 
 export interface SnapshotApplyRestoreInfo {
-  mode: "snapshot-apply";
+  mode: SnapshotApplyMode;
   source: "durable" | "local-import" | "empty";
   bytes: number;
   patches: number;
@@ -234,6 +252,8 @@ export class SnapshotApplyDatabase {
   readonly patchesDir: string;
   readonly statePath: string;
   readonly walPath: string;
+  readonly mode: SnapshotApplyMode;
+  readonly fastLocalPath: boolean;
 
   db!: GroupCommitDatabase;
   lease!: Lease;
@@ -297,10 +317,12 @@ export class SnapshotApplyDatabase {
     this.opts = opts;
     this.localPath = path.resolve(opts.localPath);
     this.durableDir = path.resolve(opts.durableDir);
+    this.fastLocalPath = !!opts.fastLocalPath;
+    this.mode = resolveSnapshotApplyMode(this.durableDir, this.fastLocalPath);
     this.snapshotPath = path.join(this.durableDir, "snapshot.db");
     this.patchesDir = path.join(this.durableDir, "patches");
     this.statePath = path.join(this.durableDir, "state.json");
-    this.walPath = `${this.localPath}-wal`;
+    this.walPath = this.mode === "direct" ? `${this.snapshotPath}-wal` : `${this.localPath}-wal`;
     this.leaseTtlMs = Math.max(1000, opts.leaseTtlMs ?? 10000);
     this.policy = { ...DEFAULT_POLICY, ...(opts.policy || {}) };
     this.metrics = createSqliteMetrics(opts.metrics);
@@ -313,6 +335,10 @@ export class SnapshotApplyDatabase {
   }
 
   async init(): Promise<void> {
+    if (this.mode === "direct") {
+      await this.initDirect();
+      return;
+    }
     fs.mkdirSync(path.dirname(this.localPath), { recursive: true });
     fs.mkdirSync(this.durableDir, { recursive: true });
     fs.mkdirSync(this.patchesDir, { recursive: true });
@@ -531,6 +557,10 @@ export class SnapshotApplyDatabase {
     }
   }
 
+  private dbName(): string {
+    return path.basename(this.mode === "direct" ? this.snapshotPath : this.localPath);
+  }
+
   private coldPhase(
     phases: ColdPhaseRec[],
     name: string,
@@ -549,7 +579,7 @@ export class SnapshotApplyDatabase {
       this.runtimeOps.recordColdPhase({
         boot_id: this.runtimeOps.bootId,
         phase: name,
-        db_name: path.basename(this.localPath),
+        db_name: this.dbName(),
         duration_ms: duration,
         bytes: extra.bytes,
         files: extra.files,
@@ -557,6 +587,129 @@ export class SnapshotApplyDatabase {
         note: extra.note,
       });
     }
+  }
+
+  private async initDirect(): Promise<void> {
+    fs.mkdirSync(this.durableDir, { recursive: true });
+    const runtimeCfg = this.opts.runtimeOps;
+    if (runtimeCfg !== false) {
+      const cfg = typeof runtimeCfg === "object" && runtimeCfg ? runtimeCfg : {};
+      if (cfg.enabled !== false) {
+        const dbPath = cfg.dbPath ?? path.join(this.durableDir, "runtime-ops.db");
+        this.runtimeOps = new RuntimeOpsRecorder({
+          dbPath,
+          dbName: cfg.dbName ?? path.basename(this.snapshotPath),
+          traceId: cfg.traceId,
+          exportPath: cfg.exportPath ?? null,
+          flushThreshold: cfg.flushThreshold,
+        });
+      }
+    }
+    const initT0 = performance.now();
+    const phases: ColdPhaseRec[] = [];
+    try {
+      const hadDb = fileSize(this.snapshotPath) > 0;
+      const t0 = performance.now();
+      this.openDirectDb();
+      const pageRow = this.db.driver.prepare("PRAGMA page_size").get() as any;
+      this.pageSize = Number(pageRow?.page_size ?? Object.values(pageRow ?? {})[0] ?? 4096);
+      const dbBytes = fileSize(this.snapshotPath);
+      this.state = {
+        seq: 0,
+        db_size: dbBytes,
+        page_size: this.pageSize,
+        updated_at: new Date().toISOString(),
+      };
+      this.coldPhase(phases, "db_open", t0, {
+        bottleneck: "local_io",
+        bytes: dbBytes,
+        files: 1,
+        note: hadDb ? "direct open on local durable snapshot.db" : "create local durable snapshot.db",
+      });
+      this.restoreInfo = {
+        mode: "direct",
+        source: hadDb ? "durable" : "empty",
+        bytes: dbBytes,
+        patches: 0,
+        recovered_patches: 0,
+        recovered_pages: 0,
+        recovered_bytes: 0,
+        elapsed_ms: performance.now() - t0,
+      };
+      const coldTotal = performance.now() - initT0;
+      if (this.metrics) {
+        const phaseMap: Record<string, number> = {};
+        for (const ph of phases) phaseMap[ph.phase] = ph.duration_ms;
+        this.metrics.record("cold_start", "cold_start", coldTotal, {
+          ok: true,
+          bytes: dbBytes,
+          phases: phaseMap,
+        });
+      }
+      if (this.runtimeOps) {
+        const opId = this.runtimeOps.recordOp({
+          trace_id: this.runtimeOps.bootId,
+          phase: "cold_start",
+          op_group: "startup",
+          op_name: "cold_start",
+          db_name: this.dbName(),
+          duration_ms: coldTotal,
+          bytes_read: dbBytes,
+          fsyncs: 0,
+          status: "ok",
+        });
+        for (const ph of phases) {
+          this.runtimeOps.recordSpan(opId, {
+            span_kind: ph.phase,
+            source: "cold_start",
+            bytes: ph.bytes,
+            duration_ms: ph.duration_ms,
+            bottleneck: ph.bottleneck,
+            note: ph.note,
+          });
+        }
+      }
+      this.walState = emptyWalState();
+      this.updateLocalUsage();
+    } catch (e: any) {
+      if (this.metrics) {
+        const phaseMap: Record<string, number> = {};
+        for (const ph of phases) phaseMap[ph.phase] = ph.duration_ms;
+        this.metrics.record("cold_start", "cold_start", performance.now() - initT0, {
+          ok: false,
+          error: `${e?.code || e?.name || "Error"}: ${e?.message || e}`,
+          phases: phaseMap,
+        });
+      }
+      try {
+        if (this.db && !this.closed) await this.db.close().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+      try {
+        this.runtimeOps?.close();
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
+  private openDirectDb(): void {
+    const pragmas: GroupPragmas = {
+      journalMode: "WAL",
+      synchronous: "NORMAL",
+      busyTimeoutMs: this.opts.busyTimeoutMs ?? 30000,
+      tempStore: "MEMORY",
+      cacheSizeKiB: this.opts.cacheSizeKiB ?? 16384,
+      foreignKeys: this.opts.foreignKeys,
+    };
+    this.db = new GroupCommitDatabase(this.snapshotPath, {
+      windowMs: 0,
+      maxBatch: 1,
+      pragmas,
+      driverOptions: this.opts.driverOptions,
+    });
   }
 
   private openLocalDb(): void {
@@ -998,6 +1151,22 @@ export class SnapshotApplyDatabase {
   }
 
   private updateLocalUsage(): void {
+    if (this.mode === "direct") {
+      const dbBytes = fileSize(this.snapshotPath);
+      if (this.state) this.state = { ...this.state, db_size: dbBytes };
+      const walBytes = fileSize(this.walPath);
+      this.usage = {
+        hotBytes: 0,
+        walBytes,
+        stagedBytes: 0,
+        usedBytes: walBytes,
+        limitBytes: 0,
+        pressure: 0,
+        dbLogicalBytes: dbBytes,
+      };
+      this.backpressured = false;
+      return;
+    }
     const hotBytes = fileAllocatedBytes(this.localPath);
     const walBytes = fileSize(this.walPath);
     const stagedBytes = this.stagedEstimatedBytes();
@@ -1076,6 +1245,7 @@ export class SnapshotApplyDatabase {
   }
 
   async tick(): Promise<void> {
+    if (this.mode === "direct") return;
     if (this.closed || this.closing || this.tickBusy) return;
     this.tickBusy = true;
     try {
@@ -1113,6 +1283,19 @@ export class SnapshotApplyDatabase {
   }
 
   private localUsageNow(): SnapshotApplyUsage {
+    if (this.mode === "direct") {
+      const dbBytes = fileSize(this.snapshotPath);
+      const walBytes = fileSize(this.walPath);
+      return {
+        hotBytes: 0,
+        walBytes,
+        stagedBytes: 0,
+        usedBytes: walBytes,
+        limitBytes: 0,
+        pressure: 0,
+        dbLogicalBytes: dbBytes,
+      };
+    }
     const hotBytes = fileAllocatedBytes(this.localPath);
     const walBytes = fileSize(this.walPath);
     const stagedBytes = this.stagedEstimatedBytes();
@@ -1132,6 +1315,12 @@ export class SnapshotApplyDatabase {
   /** Force capture + apply of all committed WAL frames. */
   async flush(): Promise<void> {
     if (this.closed) return;
+    if (this.mode === "direct") {
+      await this.db.flush();
+      if (!this.db.driver.isTransaction) await this.db.checkpoint("TRUNCATE");
+      this.updateLocalUsage();
+      return;
+    }
     await this.db.flush();
     this.renewLeaseIfNeeded();
     this.captureUntilStopped(true);
@@ -1141,6 +1330,7 @@ export class SnapshotApplyDatabase {
   /** Apply a policy override at runtime (for external controllers/tests). */
   updatePolicy(next: Partial<PolicyConfig>): void {
     this.policy = { ...this.policy, ...next };
+    if (this.mode === "direct") return;
     this.db.updateBatching({
       windowMs: Math.max(0, this.policy.group_commit_window_ms),
       maxBatch: Math.max(1, Math.floor(this.policy.group_commit_max_batch)),
@@ -1151,7 +1341,9 @@ export class SnapshotApplyDatabase {
     const group = this.db.stats();
     this.lastGroupStats = group;
     return {
-      strategy: "snapshot-apply",
+      strategy: this.mode === "direct" ? "snapshot-direct" : "snapshot-apply",
+      mode: this.mode,
+      fastLocalPath: this.fastLocalPath,
       counters: { ...this.statsCounter },
       groupCommit: group,
       policy: this.policy,
@@ -1167,6 +1359,10 @@ export class SnapshotApplyDatabase {
   }
 
   getState(): SnapshotApplyState {
+    if (this.mode === "direct") {
+      const dbBytes = fileSize(this.snapshotPath);
+      if (this.state) this.state = { ...this.state, db_size: dbBytes };
+    }
     return { ...this.state };
   }
 
