@@ -283,3 +283,40 @@ test("SnapshotApply fastLocalPath keeps the local-hot layout on a local durable 
   }
   removeDir(dir);
 });
+
+test("SnapshotApply cold restore preserves local file identity on the async path", async () => {
+  const dir = tempDir("nv-snap-identity-");
+  const localPath = path.join(dir, "identity-local", "hot.db");
+  const durableDir = path.join(dir, "identity-durable");
+  const open = () =>
+    openSnapshotApplyDatabase({
+      localPath,
+      fastLocalPath: true,
+      durableDir,
+      leaseTtlMs: 5000,
+      autoStart: false,
+      runtimeOps: false,
+    });
+  const db = await open();
+  try {
+    await db.write((tx: any) => {
+      tx.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+      tx.run("INSERT INTO t(id, v) VALUES(1, 'async')");
+    });
+    await db.flush();
+  } finally {
+    await db.close();
+  }
+  const before = fs.statSync(localPath, { bigint: true });
+  const restored = await open();
+  try {
+    assert.equal(restored.restoreInfo.source, "durable");
+    assert.equal(restored.restoreInfo.local_identity_preserved, true);
+    const during = fs.statSync(localPath, { bigint: true });
+    assert.equal(during.dev, before.dev);
+    assert.equal(during.ino, before.ino);
+  } finally {
+    await restored.close();
+  }
+  removeDir(dir);
+});

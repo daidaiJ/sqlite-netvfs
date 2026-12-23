@@ -108,11 +108,86 @@ export function ownerFile(durableDir: string): string {
 
 export function readOwner(durableDir: string): Lease | null {
   try {
-    return readJsonFile<Lease>(ownerFile(durableDir));
+    const owner = readJsonFile<Partial<Lease>>(ownerFile(durableDir));
+    if (
+      !owner ||
+      typeof owner !== "object" ||
+      typeof owner.token !== "string" ||
+      typeof owner.epoch !== "number" ||
+      !Number.isFinite(owner.epoch) ||
+      typeof owner.expires_at_ms !== "number" ||
+      !Number.isFinite(owner.expires_at_ms)
+    ) {
+      return null;
+    }
+    return owner as Lease;
   } catch (e: any) {
-    if (e?.code === "ENOENT") return null;
+    if (e?.code === "ENOENT" || e instanceof SyntaxError) return null;
     throw e;
   }
+}
+
+interface ProcessDomain {
+  hostname: string;
+  boot_id?: string;
+  pid_ns?: string;
+}
+
+let cachedProcessDomain: ProcessDomain | undefined;
+
+function readProcessDomain(): ProcessDomain {
+  if (cachedProcessDomain) return cachedProcessDomain;
+  const domain: ProcessDomain = { hostname: os.hostname() };
+  if (process.platform === "linux") {
+    try {
+      const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      if (bootId) domain.boot_id = bootId;
+    } catch {
+      // best effort
+    }
+    try {
+      domain.pid_ns = fs.readlinkSync("/proc/self/ns/pid");
+    } catch {
+      // best effort
+    }
+  }
+  cachedProcessDomain = domain;
+  return domain;
+}
+
+function sameProcessDomain(owner: Lease, domain: ProcessDomain): boolean {
+  if (!owner.hostname || owner.hostname !== domain.hostname) return false;
+  if (domain.boot_id || owner.boot_id) {
+    if (!owner.boot_id || owner.boot_id !== domain.boot_id) return false;
+  }
+  if (domain.pid_ns || owner.pid_ns) {
+    if (!owner.pid_ns || owner.pid_ns !== domain.pid_ns) return false;
+  }
+  return true;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e?.code === "EPERM";
+  }
+}
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  const signal = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(signal, 0, 0, ms);
+}
+
+function leaseHeldError(owner: Lease): Error {
+  const err = new Error(
+    `durable replica is leased by ${owner.hostname || "?"} pid=${owner.pid} token=${owner.token}`,
+  );
+  (err as any).code = "ERR_LEASE_HELD";
+  return err;
 }
 
 export function maxEpoch(durableDir: string): number {
@@ -167,53 +242,87 @@ export function acquireLease(
     token,
     ttlMs = 10000,
     takeover = false,
-    now = Date.now(),
+    now,
     force = false,
-  }: { token?: string; ttlMs?: number; takeover?: boolean; now?: number; force?: boolean } = {},
+    waitMs = 0,
+    retryMs,
+  }: {
+    token?: string;
+    ttlMs?: number;
+    takeover?: boolean;
+    now?: number;
+    force?: boolean;
+    waitMs?: number;
+    retryMs?: number;
+  } = {},
 ): Lease {
   fs.mkdirSync(path.join(durableDir, "leases"), { recursive: true });
   const myToken = token || crypto.randomUUID();
-  const owner = readOwner(durableDir);
-  if (owner && owner.token !== myToken && owner.expires_at_ms > now && !takeover && !force) {
-    const err = new Error(
-      `durable replica is leased by ${owner.hostname || "?"} pid=${owner.pid} token=${owner.token}`,
-    );
-    (err as any).code = "ERR_LEASE_HELD";
+  const domain = readProcessDomain();
+  const deadline = now === undefined ? Date.now() + Math.max(0, waitMs) : 0;
+  const pollMs = Math.max(5, Math.floor(retryMs ?? Math.min(100, Math.max(10, Math.floor(ttlMs / 10)))));
+
+  for (;;) {
+    const currentNow = now ?? Date.now();
+    const owner = readOwner(durableDir);
+    if (owner && owner.token !== myToken && owner.expires_at_ms > currentNow && !takeover && !force) {
+      let reclaim = false;
+      if (sameProcessDomain(owner, domain)) {
+        if (isProcessAlive(owner.pid)) throw leaseHeldError(owner);
+        // Same host + boot + PID namespace and the PID is gone: the old
+        // process crashed or was killed without releasing its lease.
+        reclaim = true;
+      }
+      if (!reclaim) {
+        if (now === undefined && waitMs > 0) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw leaseHeldError(owner);
+          const untilExpiry = owner.expires_at_ms - Date.now();
+          const sleepFor = Math.max(1, Math.min(remaining, Math.max(pollMs, untilExpiry + 5)));
+          sleepSync(sleepFor);
+          continue;
+        }
+        throw leaseHeldError(owner);
+      }
+    }
+
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const epoch = maxEpoch(durableDir) + 1;
+      const claim = path.join(durableDir, "leases", `claim-${epoch}`);
+      let fd: number;
+      try {
+        fd = fs.openSync(claim, "wx", 0o644);
+      } catch (e: any) {
+        if (e?.code === "EEXIST") continue;
+        throw e;
+      }
+      try {
+        fs.writeSync(fd, `${myToken}\n`);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const acquiredAt = now ?? Date.now();
+      const lease: Lease = {
+        token: myToken,
+        epoch,
+        hostname: domain.hostname,
+        pid: process.pid,
+        ...(domain.boot_id ? { boot_id: domain.boot_id } : {}),
+        ...(domain.pid_ns ? { pid_ns: domain.pid_ns } : {}),
+        acquired_at_ms: acquiredAt,
+        expires_at_ms: acquiredAt + ttlMs,
+        ttl_ms: ttlMs,
+      };
+      atomicWriteFile(ownerFile(durableDir), JSON.stringify(lease, null, 2) + "\n");
+      const verify = readOwner(durableDir);
+      if (verify && verify.token === myToken && verify.epoch === epoch) return lease;
+      // A concurrent process overwrote owner.json; retry at a new epoch.
+    }
+    const err = new Error("could not acquire durable lease after 64 attempts");
+    (err as any).code = "ERR_LEASE_RACE";
     throw err;
   }
-  for (let attempt = 0; attempt < 64; attempt++) {
-    const epoch = maxEpoch(durableDir) + 1;
-    const claim = path.join(durableDir, "leases", `claim-${epoch}`);
-    let fd: number;
-    try {
-      fd = fs.openSync(claim, "wx", 0o644);
-    } catch (e: any) {
-      if (e?.code === "EEXIST") continue;
-      throw e;
-    }
-    try {
-      fs.writeSync(fd, `${myToken}\n`);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    const lease: Lease = {
-      token: myToken,
-      epoch,
-      hostname: os.hostname(),
-      pid: process.pid,
-      acquired_at_ms: now,
-      expires_at_ms: now + ttlMs,
-      ttl_ms: ttlMs,
-    };
-    atomicWriteFile(ownerFile(durableDir), JSON.stringify(lease, null, 2) + "\n");
-    const verify = readOwner(durableDir);
-    if (verify && verify.token === myToken && verify.epoch === epoch) return lease;
-    // A concurrent process overwrote owner.json; retry at a new epoch.
-  }
-  const err = new Error("could not acquire durable lease after 64 attempts");
-  (err as any).code = "ERR_LEASE_RACE";
-  throw err;
 }
 
 export function verifyFence(

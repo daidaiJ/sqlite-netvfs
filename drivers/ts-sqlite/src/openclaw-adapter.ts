@@ -131,6 +131,8 @@ export type OpenClawSnapshotApplyAdapterOptions = Omit<OpenClawAdapterOptions, "
   leaseTtlMs?: number;
   leaseToken?: string;
   takeover?: boolean;
+  /** Max time to wait for another pod's lease to expire before failing. */
+  leaseWaitMs?: number;
   autoStart?: boolean;
   tickIntervalMs?: number;
   verifyRestore?: boolean;
@@ -162,6 +164,7 @@ export function openOpenClawSnapshotApplyDatabaseSync(
     leaseTtlMs: options.leaseTtlMs,
     leaseToken: options.leaseToken,
     takeover: options.takeover,
+    leaseWaitMs: options.leaseWaitMs,
     autoStart: options.autoStart,
     tickIntervalMs: options.tickIntervalMs,
     verifyRestore: options.verifyRestore,

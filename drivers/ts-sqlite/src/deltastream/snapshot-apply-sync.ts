@@ -42,6 +42,7 @@ import {
   listPatchFiles,
   pruneAppliedPatches,
   resolveSnapshotApplyMode,
+  restoreSnapshotFilePreservingIdentity,
   type SnapshotApplyMode,
   type SnapshotApplyOpMeta,
   type SnapshotApplyOptions,
@@ -353,6 +354,7 @@ export class SnapshotApplySyncDatabase {
         token: this.opts.leaseToken,
         ttlMs: this.leaseTtlMs,
         takeover: !!this.opts.takeover,
+        waitMs: Math.max(0, this.opts.leaseWaitMs ?? this.leaseTtlMs + 2000),
       });
       this.lastLeaseRenewAt = Date.now();
       this.coldPhase(phases, "lease_acquire", initT0, {
@@ -762,17 +764,18 @@ export class SnapshotApplySyncDatabase {
           : "no pending patches",
     });
     const tCopy = performance.now();
-    unlinkQuiet(this.localPath);
     unlinkQuiet(`${this.localPath}-wal`);
     unlinkQuiet(`${this.localPath}-shm`);
     unlinkQuiet(`${this.localPath}-journal`);
-    copyFileAtomic(this.snapshotPath, this.localPath);
+    const restored = restoreSnapshotFilePreservingIdentity(this.snapshotPath, this.localPath);
     this.coldPhase(phases, "local_copy", tCopy, {
       bottleneck: "nfs_read",
       bytes: snapshotBytes,
       files: 1,
       pages: Math.ceil(snapshotBytes / this.pageSize),
-      note: "snapshot.db -> local hot DB",
+      note: restored.preserved_identity
+        ? "snapshot.db -> local hot DB (inode preserved)"
+        : "snapshot.db -> local hot DB (replaced)",
     });
     this.restoreInfo = {
       mode: "snapshot-apply",
@@ -783,6 +786,7 @@ export class SnapshotApplySyncDatabase {
       recovered_pages: recovered.recovered_pages,
       recovered_bytes: recovered.recovered_bytes,
       elapsed_ms: performance.now() - t0,
+      local_identity_preserved: restored.preserved_identity,
     };
   }
 

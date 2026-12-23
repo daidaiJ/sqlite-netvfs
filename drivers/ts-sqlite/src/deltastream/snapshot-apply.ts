@@ -85,6 +85,11 @@ export interface SnapshotApplyOptions {
   leaseTtlMs?: number;
   leaseToken?: string;
   takeover?: boolean;
+  /**
+   * Max time to wait for a lease held by another pod/host to expire before
+   * failing with ERR_LEASE_HELD. Defaults to leaseTtlMs + 2000; 0 fails fast.
+   */
+  leaseWaitMs?: number;
   /** Background tick loop (default true; timer is unref'd). */
   autoStart?: boolean;
   tickIntervalMs?: number;
@@ -146,6 +151,8 @@ export interface SnapshotApplyRestoreInfo {
   recovered_pages: number;
   recovered_bytes: number;
   elapsed_ms: number;
+  /** True when cold restore rewrote the existing local hot file in place, keeping dev/ino stable. */
+  local_identity_preserved?: boolean;
 }
 
 export interface SnapshotApplyUsage {
@@ -238,6 +245,47 @@ function copyFileAtomic(src: string, dest: string): void {
   fsyncFile(tmp);
   fs.renameSync(tmp, dest);
   fsyncDir(path.dirname(dest));
+}
+
+/**
+ * Restore the local hot copy from the durable snapshot. When localPath already
+ * exists as a regular file, overwrite it in place so its dev/ino stay stable;
+ * external identity checks (OpenClaw leases, clean-close proofs, quarantine
+ * generations) remain valid across container restarts. Crash safety comes from
+ * the durable snapshot: an interrupted in-place restore is redone next open.
+ */
+export function restoreSnapshotFilePreservingIdentity(
+  src: string,
+  dest: string,
+): { preserved_identity: boolean } {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  if (path.resolve(src) === path.resolve(dest)) return { preserved_identity: true };
+
+  let before: fs.BigIntStats | undefined;
+  try {
+    const st = fs.lstatSync(dest, { bigint: true });
+    if (st.isFile()) before = st;
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") throw e;
+  }
+
+  if (before) {
+    try {
+      fs.copyFileSync(src, dest);
+      fsyncFile(dest);
+      const after = fs.lstatSync(dest, { bigint: true });
+      if (after.isFile() && after.dev === before.dev && after.ino === before.ino) {
+        return { preserved_identity: true };
+      }
+      return { preserved_identity: false };
+    } catch {
+      // Fall through to atomic replacement if in-place overwrite fails.
+    }
+  }
+
+  unlinkQuiet(dest);
+  copyFileAtomic(src, dest);
+  return { preserved_identity: false };
 }
 
 function estimatePatchBytes(pageCount: number, pageSize: number): number {
@@ -363,6 +411,7 @@ export class SnapshotApplyDatabase {
         token: this.opts.leaseToken,
         ttlMs: this.leaseTtlMs,
         takeover: !!this.opts.takeover,
+        waitMs: Math.max(0, this.opts.leaseWaitMs ?? this.leaseTtlMs + 2000),
       });
       this.lastLeaseRenewAt = Date.now();
       this.coldPhase(phases, "lease_acquire", initT0, {
@@ -748,17 +797,18 @@ export class SnapshotApplyDatabase {
           : "no pending patches",
     });
     const tCopy = performance.now();
-    unlinkQuiet(this.localPath);
     unlinkQuiet(`${this.localPath}-wal`);
     unlinkQuiet(`${this.localPath}-shm`);
     unlinkQuiet(`${this.localPath}-journal`);
-    copyFileAtomic(this.snapshotPath, this.localPath);
+    const restored = restoreSnapshotFilePreservingIdentity(this.snapshotPath, this.localPath);
     this.coldPhase(phases, "local_copy", tCopy, {
       bottleneck: "nfs_read",
       bytes: snapshotBytes,
       files: 1,
       pages: Math.ceil(snapshotBytes / this.pageSize),
-      note: "snapshot.db -> local hot DB",
+      note: restored.preserved_identity
+        ? "snapshot.db -> local hot DB (inode preserved)"
+        : "snapshot.db -> local hot DB (replaced)",
     });
     this.restoreInfo = {
       mode: "snapshot-apply",
@@ -769,6 +819,7 @@ export class SnapshotApplyDatabase {
       recovered_pages: recovered.recovered_pages,
       recovered_bytes: recovered.recovered_bytes,
       elapsed_ms: performance.now() - t0,
+      local_identity_preserved: restored.preserved_identity,
     };
   }
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -440,6 +441,346 @@ test("OpenClaw sync SnapshotApply adapter defaults to direct writes on a local d
     assert.equal(quickCheck(db.snapshotPath), "ok");
   } finally {
     db.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync cold restore preserves local file identity when the hot file exists", () => {
+  const dir = tempDir("nv-snapsync-identity-");
+  const localPath = path.join(dir, "identity-local", "hot.db");
+  const durableDir = path.join(dir, "identity-durable");
+  const open = () =>
+    openSnapshotApplyDatabaseSync({
+      localPath,
+      fastLocalPath: true,
+      durableDir,
+      leaseTtlMs: 5000,
+      autoStart: false,
+      runtimeOps: false,
+      metrics: false,
+    });
+
+  const first = open();
+  try {
+    assert.equal(first.restoreInfo.source, "empty");
+    first.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+    first.prepare("INSERT INTO t(id, v) VALUES(1, 'kept')").run();
+    first.flush();
+  } finally {
+    first.close();
+  }
+  const before = fs.statSync(localPath, { bigint: true });
+
+  const second = open();
+  try {
+    assert.equal(second.restoreInfo.source, "durable");
+    assert.equal(second.restoreInfo.local_identity_preserved, true);
+    const row = second.prepare("SELECT v FROM t WHERE id = 1").get() as any;
+    assert.equal(row.v, "kept");
+    const during = fs.statSync(localPath, { bigint: true });
+    assert.equal(during.dev, before.dev);
+    assert.equal(during.ino, before.ino);
+  } finally {
+    second.close();
+  }
+  removeDir(dir);
+
+  // A missing hot file still restores through the atomic path and reports replacement.
+  const dir2 = tempDir("nv-snapsync-identity-new-");
+  const localPath2 = path.join(dir2, "identity-local", "hot.db");
+  const durableDir2 = path.join(dir2, "identity-durable");
+  const seed = openSnapshotApplyDatabaseSync({
+    localPath: localPath2,
+    fastLocalPath: true,
+    durableDir: durableDir2,
+    leaseTtlMs: 5000,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  try {
+    seed.exec("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+    seed.prepare("INSERT INTO t(id) VALUES(1)").run();
+    seed.flush();
+  } finally {
+    seed.close();
+  }
+  removeDir(path.dirname(localPath2));
+  const replaced = openSnapshotApplyDatabaseSync({
+    localPath: localPath2,
+    fastLocalPath: true,
+    durableDir: durableDir2,
+    leaseTtlMs: 5000,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  try {
+    assert.equal(replaced.restoreInfo.source, "durable");
+    assert.equal(replaced.restoreInfo.local_identity_preserved, false);
+    assert.equal(Number((replaced.prepare("SELECT COUNT(*) AS n FROM t").get() as any).n), 1);
+  } finally {
+    replaced.close();
+  }
+  removeDir(dir2);
+});
+
+test("SnapshotApplySync waits out another pod's force-deleted lease and takes over after expiry", () => {
+  const dir = tempDir("nv-snapsync-lease-wait-");
+  const durableDir = path.join(dir, "wait-durable");
+  const seed = openSnapshotApplyDatabaseSync({
+    localPath: path.join(dir, "wait-local-1", "hot.db"),
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 5000,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  try {
+    seed.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    seed.prepare("INSERT INTO t(id, v) VALUES(1, 'seed')").run();
+    seed.flush();
+  } finally {
+    seed.close();
+  }
+
+  const now = Date.now();
+  fs.writeFileSync(
+    path.join(durableDir, "owner.json"),
+    JSON.stringify({
+      token: "old-pod-token",
+      epoch: 77,
+      hostname: "old-openclaw-pod",
+      pid: 1,
+      boot_id: "old-boot",
+      pid_ns: "pid:[4026539999]",
+      acquired_at_ms: now,
+      expires_at_ms: now + 200,
+      ttl_ms: 10000,
+    }),
+  );
+
+  const t0 = Date.now();
+  const db = openSnapshotApplyDatabaseSync({
+    localPath: path.join(dir, "wait-local-2", "hot.db"),
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 5000,
+    leaseWaitMs: 3000,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  const elapsed = Date.now() - t0;
+  try {
+    assert.ok(elapsed >= 150, `expected to wait for lease expiry, elapsed=${elapsed}ms`);
+    assert.ok(elapsed < 2500, `lease wait took too long: ${elapsed}ms`);
+    assert.equal(db.restoreInfo.source, "durable");
+    const row = db.prepare("SELECT v FROM t WHERE id = 1").get() as any;
+    assert.equal(row.v, "seed");
+  } finally {
+    db.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync fails fast when another pod keeps renewing its lease", () => {
+  const dir = tempDir("nv-snapsync-lease-timeout-");
+  const durableDir = path.join(dir, "timeout-durable");
+  fs.mkdirSync(durableDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(durableDir, "owner.json"),
+    JSON.stringify({
+      token: "live-other-pod-token",
+      epoch: 5,
+      hostname: "other-openclaw-pod",
+      pid: 1,
+      acquired_at_ms: Date.now(),
+      expires_at_ms: Date.now() + 60000,
+      ttl_ms: 60000,
+    }),
+  );
+  const t0 = Date.now();
+  assert.throws(
+    () =>
+      openSnapshotApplyDatabaseSync({
+        localPath: path.join(dir, "timeout-local", "hot.db"),
+        fastLocalPath: true,
+        durableDir,
+        leaseTtlMs: 5000,
+        leaseWaitMs: 150,
+        autoStart: false,
+        runtimeOps: false,
+        metrics: false,
+      }),
+    (e: any) => e?.code === "ERR_LEASE_HELD",
+  );
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed >= 100 && elapsed < 2000, `expected bounded wait, elapsed=${elapsed}ms`);
+  removeDir(dir);
+});
+
+test("SnapshotApplySync fences an open writer after force-deleting owner.json and leases", () => {
+  const dir = tempDir("nv-snapsync-lease-delete-");
+  const durableDir = path.join(dir, "delete-durable");
+  const first = openSnapshotApplyDatabaseSync({
+    localPath: path.join(dir, "delete-local-1", "hot.db"),
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 5000,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  let second: SnapshotApplySyncDatabase | undefined;
+  try {
+    first.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    first.prepare("INSERT INTO t(v) VALUES('before-delete')").run();
+    first.flush();
+
+    fs.rmSync(path.join(durableDir, "owner.json"), { force: true });
+    fs.rmSync(path.join(durableDir, "leases"), { recursive: true, force: true });
+
+    first.prepare("INSERT INTO t(v) VALUES('stale-write')").run();
+    assert.throws(
+      () => first.flush(),
+      (e: any) => e?.code === "ERR_FENCED",
+      "force-deleted lease must fence the old writer",
+    );
+    assert.equal(first.fenced, true);
+
+    second = openSnapshotApplyDatabaseSync({
+      localPath: path.join(dir, "delete-local-2", "hot.db"),
+      fastLocalPath: true,
+      durableDir,
+      leaseTtlMs: 5000,
+      leaseWaitMs: 0,
+      autoStart: false,
+      runtimeOps: false,
+      metrics: false,
+    });
+    assert.equal(second.restoreInfo.source, "durable");
+    second.prepare("INSERT INTO t(v) VALUES('from-new-owner')").run();
+    second.flush();
+    assert.equal(quickCheck(second.snapshotPath), "ok");
+
+    const ownerBeforeClose = JSON.parse(
+      fs.readFileSync(path.join(durableDir, "owner.json"), "utf8"),
+    );
+    assert.equal(ownerBeforeClose.pid, process.pid);
+    first.close();
+    assert.equal(
+      fs.existsSync(path.join(durableDir, "owner.json")),
+      true,
+      "closing the fenced writer must not delete the new owner's lease",
+    );
+    const ownerAfterClose = JSON.parse(
+      fs.readFileSync(path.join(durableDir, "owner.json"), "utf8"),
+    );
+    assert.equal(ownerAfterClose.token, ownerBeforeClose.token);
+    assert.equal(ownerAfterClose.epoch, ownerBeforeClose.epoch);
+  } finally {
+    try {
+      first.close();
+    } catch {
+      // already closed
+    }
+    second?.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync recovers after a same-host child process is SIGKILLed mid-write", async () => {
+  const dir = tempDir("nv-snapsync-kill-");
+  const durableDir = path.join(dir, "kill-durable");
+  const localPath = path.join(dir, "kill-local", "hot.db");
+  const childScript = path.join(dir, "holder.mjs");
+  const moduleUrl = new URL("../src/index.ts", import.meta.url).href;
+  fs.writeFileSync(
+    childScript,
+    `import { openSnapshotApplyDatabaseSync } from ${JSON.stringify(moduleUrl)};
+const [localPath, durableDir] = process.argv.slice(2);
+const db = openSnapshotApplyDatabaseSync({
+  localPath,
+  durableDir,
+  fastLocalPath: true,
+  autoStart: false,
+  leaseTtlMs: 60000,
+  leaseWaitMs: 0,
+  runtimeOps: false,
+  metrics: false,
+});
+db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+db.prepare("INSERT INTO t(v) VALUES('flushed-before-kill')").run();
+db.flush();
+db.prepare("INSERT INTO t(v) VALUES('unflushed-at-kill')").run();
+console.log("READY");
+setInterval(() => {}, 1000);
+`,
+  );
+
+  const child = spawn(process.execPath, [childScript, localPath, durableDir], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += String(chunk);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`child did not become ready: ${stderr}`));
+    }, 15000);
+    let stdout = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += String(chunk);
+      if (stdout.includes("READY")) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.once("exit", (code, signal) => {
+      if (!stdout.includes("READY")) {
+        clearTimeout(timer);
+        reject(new Error(`child exited before READY code=${code} signal=${signal}: ${stderr}`));
+      }
+    });
+  });
+
+  const ownerBeforeKill = JSON.parse(fs.readFileSync(path.join(durableDir, "owner.json"), "utf8"));
+  assert.equal(ownerBeforeKill.pid, child.pid);
+  assert.equal(ownerBeforeKill.ttl_ms, 60000);
+  child.kill("SIGKILL");
+  await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+
+  const t0 = Date.now();
+  const recovered = openSnapshotApplyDatabaseSync({
+    localPath: path.join(dir, "kill-local-2", "hot.db"),
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 60000,
+    leaseWaitMs: 0,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  const elapsed = Date.now() - t0;
+  try {
+    assert.ok(elapsed < 2000, `dead same-host owner should be reclaimed immediately, elapsed=${elapsed}ms`);
+    assert.equal(recovered.restoreInfo.source, "durable");
+    const rows = recovered.prepare("SELECT v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(
+      rows.map((r) => r.v),
+      ["flushed-before-kill"],
+    );
+    assert.equal(quickCheck(recovered.snapshotPath), "ok");
+  } finally {
+    recovered.close();
   }
   removeDir(dir);
 });

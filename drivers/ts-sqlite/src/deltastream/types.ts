@@ -87,6 +87,9 @@ export interface Lease {
   epoch: number;
   hostname: string;
   pid: number;
+  /** Kernel boot id and PID namespace of the owner (Linux); used to prove a dead same-host owner. */
+  boot_id?: string;
+  pid_ns?: string;
   acquired_at_ms: number;
   expires_at_ms: number;
   ttl_ms: number;

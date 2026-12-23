@@ -116,7 +116,7 @@ console.log(sdbSync.runtimeOpsRootCause("query_recent_sessions"));
 sdbSync.close();
 ```
 
-`SnapshotApplyDatabase` / `SnapshotApplySyncDatabase` 的持久化布局：`snapshot.db`（单文件物化 SQLite 快照）、`patches/patch-NNNNNNNN.dsp`（页 delta + CRC）、`state.json`（`{ seq, db_size, page_size, updated_at }`）、`policy.json`，以及单写者租约 `owner.json`/`leases/`。当 `durableDir` 为本地 POSIX 文件系统时，默认直写模式不创建任何辅助文件：由 SQLite 直接以 WAL 写入 `durableDir/snapshot.db`，`localPath` 不被使用。冷启动先幂等重放 `seq > state.seq` 的 pending patch，再把 `snapshot.db` 拷贝到 `localPath` 并执行 `PRAGMA quick_check`。`write()`/`read()` 支持可选的 `SnapshotApplyOpMeta`（`phase`、`op_group`、`op_name`、`sql_text`），让运行时统计与查询计划带上调用方语义。同步门面在构造函数内完成冷恢复与 `quick_check`，并由主线程后台定时器应用 patch（`flush()`/`close()` 强制触发）；完全不让出事件循环的循环会把 patch 推迟到 flush，若要去除事件循环阻塞需改用 worker thread/sidecar。
+`SnapshotApplyDatabase` / `SnapshotApplySyncDatabase` 的持久化布局：`snapshot.db`（单文件物化 SQLite 快照）、`patches/patch-NNNNNNNN.dsp`（页 delta + CRC）、`state.json`（`{ seq, db_size, page_size, updated_at }`）、`policy.json`，以及单写者租约 `owner.json`/`leases/`。当 `durableDir` 为本地 POSIX 文件系统时，默认直写模式不创建任何辅助文件：由 SQLite 直接以 WAL 写入 `durableDir/snapshot.db`，`localPath` 不被使用。冷启动先幂等重放 `seq > state.seq` 的 pending patch，再把 `snapshot.db` 拷贝到 `localPath` 并执行 `PRAGMA quick_check`。`localPath` 已是普通文件时原地覆盖以保持 `dev/ino` 不变（`restoreInfo.local_identity_preserved`），文件缺失或原地覆盖失败时回退为原子替换。租约记录 `boot_id`/`pid_ns`：同 host/boot/PID 命名空间的死进程立即接管，其他 Pod 的租约在 `leaseWaitMs` 内等待到期后再接管，否则抛 `ERR_LEASE_HELD`；损坏的 `owner.json` 视为缺失，旧 writer 在下次 flush 时被 fence（`ERR_FENCED`）。`write()`/`read()` 支持可选的 `SnapshotApplyOpMeta`（`phase`、`op_group`、`op_name`、`sql_text`），让运行时统计与查询计划带上调用方语义。同步门面在构造函数内完成冷恢复与 `quick_check`，并由主线程后台定时器应用 patch（`flush()`/`close()` 强制触发）；完全不让出事件循环的循环会把 patch 推迟到 flush，若要去除事件循环阻塞需改用 worker thread/sidecar。
 
 ## 选项与 OpenClaw 策略
 
@@ -134,6 +134,8 @@ sdbSync.close();
 | `windowMs` / `maxBatch` | `2` / `64` | 组提交聚合窗口与单批上限 |
 | `driverOptions` | `{}` | 透传 node:sqlite `DatabaseSync` 选项（`readOnly`、`timeout` 等） |
 | `fastLocalPath` | `false` | 仅 SnapshotApply 工厂：`durableDir` 为本地 POSIX 文件系统时仍保留本地热库 snapshot-apply 路径；默认直写 `durableDir/snapshot.db` |
+| `leaseTtlMs` | `10000` | 仅 SnapshotApply 工厂：单写者租约 TTL（毫秒） |
+| `leaseWaitMs` | `leaseTtlMs + 2000` | 仅 SnapshotApply 工厂：等待其他 Pod 租约到期的上限，超时抛 `ERR_LEASE_HELD`；`0` 为立即失败 |
 
 `detectStorageKind()` 能识别 NFS/NFSv4、CIFS/SMB、9p、virtiofs、Ceph/Gluster、WebDAV 与 SSHFS；SSHFS 会被拒绝，与 OpenClaw 一致。`SqliteDriver` 覆盖 OpenClaw 使用的 `DatabaseSync` 方法（`prepare`、`exec`、`function`、`aggregate`、`location`、`isOpen`、`isTransaction`、`enableLoadExtension`、`loadExtension` 以及 session/changeset 辅助方法）。
 
