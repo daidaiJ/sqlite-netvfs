@@ -52,6 +52,7 @@ sqlite-netvfs/
 
 ## 发布产物
 
+- [`v0.2.3`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.3)：`sqlite-netvfs-driver-0.2.3.tgz`（SnapshotApply 冷恢复保留本地热库文件身份；租约支持同机死进程立即接管、跨 Pod 在 `leaseWaitMs` 内等待到期，并对强删/损坏 owner 执行 fence）、`netvfs.so`（与 v0.2.2 同一构建）与 `SHA256SUMS`。
 - [`v0.2.2`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.2)：`netvfs.so`（Linux x86_64，sha256 `5908c528…d7fa3bca`）、`sqlite-netvfs-driver-0.2.2.tgz`（编译后的 JS + `.d.ts`，SnapshotApply 在本地 POSIX 持久化路径默认直写，`fastLocalPath` 可开启优化）与 `SHA256SUMS`。
 - [`v0.1.0`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.1.0)：初始 `netvfs.so` 与 `sqlite-netvfs-driver-0.1.0.tgz`（组提交 / 内联 netvfs 基线）。
 
