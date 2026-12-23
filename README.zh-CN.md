@@ -11,6 +11,7 @@
 - **可选的 `syncfs(2)` 组提交**（同一进程内的多个数据库；默认关闭，先在目标存储上评估）。
 - **可选的 `PERSIST` 冷 journal 缓存**（`journal_cache=1`，默认关闭）：在单写者假设下，VFS 观察到保留的 `-journal` 头已清零后，跳过重复的 NFS 热 journal 探测。
 - **DeltaStream 增量复制层**（`drivers/ts-sqlite/src/deltastream/`）：页级 WAL delta、增量组提交 + 定时 manifest 同步，替代定时全量快照；并提供统计表驱动的冷热虚拟分片、有界页缓存参考实现与增量 compaction。2026-12-22 基准负载下写入共享目录的字节比定时全量快照少 **63.96×**（写放大 154.26× → 2.41×）；详见 [`docs/zh-CN/deltastream.md`](docs/zh-CN/deltastream.md)。
+- **Snapshot-apply 策略 + 运行时 ops 慢根因统计表**（异步 `SnapshotApplyDatabase` 与面向 OpenClaw 同步 `DatabaseSync` 调用点的 `SnapshotApplySyncDatabase`）：本地热 WAL 库 + patch-ahead 日志 + 页级原地写入 PVC 上物化的 `snapshot.db`，幂等崩溃重放、单写者租约 fencing、零 compaction；跨节点 k3s NFS 的 OpenClaw 形态实测 948.1 turns/s（同次原版 68.4 的 13.9×），2.01 MB state 快照冷恢复 23.25 ms，5 个库 `integrity_check=ok` 且 725 会话 / 14,590 消息精确匹配。`runtime_ops` / `runtime_op_spans` / `cold_start_phases` / `query_plan_stats` 把冷启动、历史查询与 patch 应用归因到具体瓶颈；详见 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md) §15 与 [`docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md`](docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md)。
 
 仓库同时提供**实测验证结果**、崩溃/完整性测试、Kubernetes PVC 使用指南、迁移手册，以及 **OpenClaw 2.x SQLite 迁移示例**。
 
@@ -37,9 +38,10 @@ sqlite-netvfs/
 │  ├─ migration-runbook.md         # 安全切换 / 迁移 / 回滚清单
 │  ├─ validation-report.md         # 实测结果与 H1-H14 覆盖情况
 │  ├─ deltastream.md               # 增量 delta 流、冷加载调研与扩展下推方案
+│  ├─ runtime-ops-and-index-layer.md # 运行时 ops 统计表、慢根因追溯与索引层方案
 │  ├─ data-guarantees.md           # 已验证与未验证的数据保证
 │  ├─ nfs-lab.md                   # 用 Docker 复现 NFSv4.2 测试端点
-│  └─ zh-CN/                       # 以上文档的中文版
+│  └─ zh-CN/                       # 以上文档的中文版（含 sqlite-netvfs-adoption-validation-v2.md）
 └─ examples/
    ├─ python_open.py
    ├─ k8s/                         # 通用 PVC 清单（RWO、RWX NFS、本地热库）

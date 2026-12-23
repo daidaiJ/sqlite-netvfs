@@ -332,6 +332,14 @@ export class HotMetrics {
       accesses = reads + writes,
       bytes = 0,
       now = Date.now(),
+    }: {
+      reads?: number;
+      writes?: number;
+      fetches?: number;
+      cacheHits?: number;
+      accesses?: number;
+      bytes?: number;
+      now?: number;
     } = {},
   ): void {
     const s = this.touchShard(shardId, now);

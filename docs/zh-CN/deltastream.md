@@ -211,11 +211,15 @@ heat.json / policy.json             跨 Pod 的热度与策略快照
 - 构建与 ABI：针对 SQLite 3.x 头文件编译，VFS/IO 方法结构随版本向后兼容；不同平台（glibc/musl）需分别构建；`xShm*` 方法必须完整转发给基础 VFS。
 - 本轮未编译/运行 C 扩展；`shardvfs.c` 与 Makefile 目标、WSL 端到端测试仍需后续完成，文档中的读路径数据来自 TS 参考实现。在 C 扩展验证前，生产落地应继续使用 TS 运行时（或保持全量恢复模式）。
 
+- Snapshot-apply 补充（PVC 物化快照）：页增量直接应用到 `snapshot.db`，配幂等 patch-ahead 日志，**无 compaction/merge 重写**。48 轮：工作负载持久写入 7.33 MB（3.663 MB journal + 3.658 MB apply），compaction 0 次，最终目录 7.07 MB / 3 文件；冷启动内部 28.48 ms / 进程总耗时 166.61 ms；崩溃恢复重放 1 个未应用 patch（22 页）后 `integrity_check=ok` 且 3704 条消息完整。见验证报告 §15.1。
+- 可复用驱动策略（2026-12-23）：`src/deltastream/snapshot-apply.ts` 的 `SnapshotApplyDatabase` / `openSnapshotApplyDatabase()` 实现同一协议，带租约 fencing、幂等重放、本地预算/背压与驱动内 `runtime_ops` 统计表（`src/deltastream/runtime-ops.ts`）。OpenClaw 形态端到端：持久写入 7.76 MB（6.24×）、52 个 patch / 946 页 / 1476 帧、compaction 0、冷恢复内部 33.00 ms（崩溃变体重放 1 个 pending patch / 10 页后 45.79 ms），`integrity_check=ok` 且 3704/3707 条消息完整。runtime ops 归因：冷启动 `metadata_rpc` 54%（租约）+ `nfs_read` 34%（拷贝）+ `verify_cpu` 9.6%；最近会话查询 `temp_sort`、最近 50 条消息 `sql_table_lookup`；patch 应用 `nfs_write` 69.4% + 元数据 RPC 24.8%。见验证报告 §15.2。
+
 ## 7. 测试与复现
 
 - 单元/集成：`cd drivers/ts-sqlite && node --test test/deltastream.test.ts`（覆盖二进制格式、WAL 解析/撕裂尾/超大事务、全量恢复、组提交批处理与跨提交页合并、压缩/GC/租约 fencing/损坏检测、checkpoint、compaction 复用、虚拟分片计划、参考页缓存、策略联动与本地背压）。
 - 基准：`cd drivers/ts-sqlite && node bench/deltastream-bench.ts --out bench/results/deltastream-bench.json`（约 31 s；场景：旧全量快照、DeltaStream 固定/自适应策略、逐提交 vs 组提交合并、冷缓存参考、压缩）。
-- 原始结果：`drivers/ts-sqlite/bench/results/deltastream-bench.json`。
+- 跨节点 NFS E2E：`cd drivers/ts-sqlite && node bench/deltastream-nfs-e2e.ts all --root /pvc/dsvfs-lab --local-root /hot/dsvfs-lab --rounds 48 --delta-flush-ms 100 --compact-deltas 16 --local-limit-mb 10 --out /pvc/dsvfs-lab/results/result.json`（`npm run bench:nfs-e2e`）。
+- 原始结果：`drivers/ts-sqlite/bench/results/deltastream-bench.json`、`drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-crossnode-nfs.json`。
 
 ## 8. 限制
 
@@ -223,3 +227,16 @@ heat.json / policy.json             跨 Pod 的热度与策略快照
 - 冷缓存实验是 TS 页级参考模拟，不是编译后的 `shardvfs` C VFS；访问轨迹和压缩文本均为合成负载，绝对值不可直接外推到生产。
 - 尚未实现：C `shardvfs`/写捕获扩展、后台水合、冷分片压缩、块级分片、`sqlite3_rsync` 集成、跨 Pod 多写者（设计假设单写者）。
 - 数据持久性边界：增量异步复制在进程崩溃时最多丢失一个未 flush 的 delta 窗口（默认 100 ms，可由策略调整）；本地 SQLite 已提交数据在 `WAL+NORMAL` 下的断电行为未做硬件验证。完整崩溃恢复协议（同卷 WAL 游标补传、租约接管）仍应按 `docs/data-guarantees.md` 的边界评估。
+
+## 9. 跨节点 k3s NFS golden case（2026-12-23）
+
+在 Ubuntu/CentOS k3s 集群验证：PV 从 `10.254.254.105` 通过 NFSv4.2 挂载到固定在 worker `10.254.254.103` 的 Pod（`/pvc` 为 NFS，`/hot` 为 emptyDir）。验证脚本：`node bench/deltastream-nfs-e2e.ts all ...`；原始 JSON：`bench/results/openclaw-deltastream-k3s-crossnode-nfs.json`；清单：`examples/k8s/deltastream-golden-lab.yaml`；完整表格与原始 SQLite 操作延迟见 `docs/zh-CN/validation-report.md` §15。
+
+- Golden 配置：本地热库 WAL+NORMAL，组提交 5 ms / maxBatch 64，定时 delta flush 100 ms，max_delta_pages 256，compact_delta_count 16，本地预算 10 MiB + 自适应批处理，读路径立即执行。
+- 48 轮（OpenClaw sessions/messages，768 turn，1.244 MB 逻辑负载）：持久写入 **10.58 MB**，全量快照 309.51 MB（约 29× 更少）；写放大 8.50× vs 248.8×；写阶段 8.14 ms；历史读取 p50 **0.058 / 0.096 ms**；冷启动内部 80.14 ms（读 7.61 MB），进程总耗时 259.72 ms。
+- 同负载 8 轮对比：逐提交 128 次上传 / 3.272 MB / 写阶段 285 ms；组提交 + 定时窗口 8 次上传 / 0.537 MB / 11.4 ms（上传次数 16×、delta 字节 6.1×）。
+- 读路径修复：`GroupCommitDatabase.read()` 在无排队写时立即执行，不再等待写批处理窗口或开启写事务；历史读取 p50 从 ~5.3 ms 降到 0.06–0.11 ms（回归测试见 `test/driver.test.ts`）。
+- compaction 阈值 16：链保持 1 delta / 冷读 7.05 MB / 66.94 ms；不压缩为 58 delta / 10.14 MB / 144.89 ms，代价约 +5.3 MB compaction 写入。
+- 冷启动注意：7 MB 时 DeltaStream 全量恢复比单快照拷贝慢约 3.4×（66.94 vs 19.41 ms）；小库适合快照，大库/长期运行需要按 §6 设计的按需页/分片索引 VFS（`shardvfs`）。运行时 ops 统计表与索引层方案见 `docs/runtime-ops-and-index-layer.md`。
+- 驱动策略 + runtime ops 端到端（`snapshot_apply_driver_openclaw` / `_crash`）：`SnapshotApplyDatabase` 持久写入 7.76–7.84 MB（6.24–6.30×），compaction 0，冷恢复内部 33.0 ms；崩溃恢复重放 1 个 pending patch（10 页）后 `integrity_check=ok`。runtime ops 表把冷启动归因到租约元数据 RPC（6–28 ms）+ 快照拷贝（22–28 ms）+ `quick_check`（~6 ms），历史查询归因到 `temp_sort`（最近会话）与 `sql_table_lookup`（最近 50 条消息），patch 应用归因到 NFS 写入（69%）+ 元数据 RPC（25%）。见验证报告 §15.2。
+- OpenClaw 同步门面（`SnapshotApplySyncDatabase` / `openOpenClawSnapshotApplyDatabaseSync`）：OpenClaw 用同步 `DatabaseSync`（`prepare/exec`）调用 `node:sqlite`，而非异步 `write(tx => ...)`。同步门面包 `SqliteDriver`，构造时从 durable 冷恢复，代理 `prepare().run/get/all/iterate` 自动归类语义操作与查询计划，并由后台定时器在主线程应用 patch。同一跨节点 k3s 运行（`ported_snapshot_apply_sync`，5 库、800 会话 × 20 消息、120 turn、15 次删除）：948.1 turns/s（p50 0.133 ms，原版 68.4 的 13.9×），历史读取 p50 0.099 ms，state 冷恢复 23.25 ms（拷贝 2.01 MB 15.72 ms + `quick_check` 4.88 ms + 租约 3.59 ms），state 持久层 4 个 patch / 205 KB journal + 205 KB apply，compaction 0，5 个 `snapshot.db` 全部 `integrity_check=ok` 且 725 会话 / 14,590 消息精确匹配。runtime ops：冷启动 `nfs_read` 60.5% + `metadata_rpc` 18.9% + `verify_cpu` 18.8%；`patch_apply` `nfs_write` 50.7% + `local_io` 34.1%；warm 历史读取 `sql_table_lookup` 86–100%（均在 0.05 ms 内，本地热库）。见验证报告 §15.3。

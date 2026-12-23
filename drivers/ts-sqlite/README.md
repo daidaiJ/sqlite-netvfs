@@ -2,12 +2,13 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-An optional TypeScript SQLite driver layer for OpenClaw-style `node:sqlite` (`DatabaseSync`) workloads on network-backed PVCs. It combines four independent capabilities:
+An optional TypeScript SQLite driver layer for OpenClaw-style `node:sqlite` (`DatabaseSync`) workloads on network-backed PVCs. It combines five independent capabilities:
 
 1. **OpenClaw-compatible synchronous facade** — `openOpenClawDatabaseSync()` applies the same filesystem policy as OpenClaw (local → `WAL+NORMAL`, shared filesystem → `DELETE` or `PERSIST` + `FULL`, SSHFS refused) and returns a `DatabaseSync`-shaped object.
 2. **Inline `netvfs.so` integration** — with the `netvfs` option it opens `file:<path>?vfs=netvfs`, loads the C extension in the same connection, and exposes its counters and optional `group=1` configuration via SQL.
 3. **Driver-level group commit** — `openOpenClawGroupCommitDatabase()` / `GroupCommitDatabase` folds concurrent `write()`/`transaction()` callbacks into one SQLite transaction and one `COMMIT` (one fsync group under `synchronous=FULL`).
 4. **DeltaStream incremental sync (`src/deltastream/`)** — local hot SQLite + page-level WAL deltas + timed manifest publish on the shared dir, replacing periodic full snapshots; includes incremental group commit, stats-table-driven hot/cold virtual sharding, startup prefetch planning and incremental compaction. Measured **63.96× fewer durable bytes** than periodic full snapshots on the benchmark workload (write amplification 154.26× → 2.41×). See [`../../docs/deltastream.md`](../../docs/deltastream.md).
+5. **Snapshot-apply strategy (`SnapshotApplyDatabase`, plus synchronous `SnapshotApplySyncDatabase` for OpenClaw's `DatabaseSync` call sites)** — local hot WAL DB + patch-ahead journal + in-place page writes to a materialized `snapshot.db` on the shared directory, with idempotent crash replay and single-writer lease fencing; no shard rebuild and no compaction. The same instance records driver-internal `runtime_ops`, `runtime_op_spans`, `cold_start_phases` and `query_plan_stats` tables and attributes slow cold start / history queries to a bottleneck (`nfs_read`, `nfs_write`, `metadata_rpc`, `local_fsync`, `sql_scan`, `sql_table_lookup`, `sql_index_lookup`, `temp_sort`, ...). The sync facade wraps `SqliteDriver` directly and mirrors `DatabaseSync`'s `prepare/exec` surface, classifying proxied statements automatically.
 
 No external runtime dependencies: it uses Node's built-in `node:sqlite` (Node 24+; tested on Node 24.14.0, SQLite 3.51.2). Source is erasable TypeScript and runs directly with Node 24's type stripping (older Node 22.6+ can run it with `--experimental-strip-types`).
 
@@ -28,6 +29,8 @@ import {
   GroupCommitDatabase,
   openOpenClawDatabaseSync,
   openOpenClawGroupCommitDatabase,
+  openOpenClawSnapshotApplyDatabaseSync,
+  openSnapshotApplyDatabase,
 } from "sqlite-netvfs-driver";
 
 // 1) Synchronous drop-in for OpenClaw's new DatabaseSync(path) call sites:
@@ -59,7 +62,61 @@ await Promise.all([
 await gc.flush();
 console.log(gc.stats());              // { batches, commits, ops, avgBatchSize, ... }
 await gc.close();
+
+// 4) Snapshot-apply strategy: local hot DB + durable snapshot.db + patch-ahead journal:
+const sdb = await openSnapshotApplyDatabase({
+  localPath: "/hot/openclaw/state.db",
+  durableDir: "/pvc/openclaw/dsvfs",
+  policy: {
+    group_commit_window_ms: 5,
+    delta_flush_interval_ms: 100,
+    local_storage_limit_bytes: 10 * 1024 * 1024,
+  },
+  runtimeOps: {
+    dbPath: "/hot/openclaw/runtime-ops.db",
+    exportPath: "/pvc/openclaw/runtime-ops-summary.json",
+  },
+});
+await sdb.write((tx: any) =>
+  tx.run("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)", 1, Date.now(), "user", "hi"),
+);
+await sdb.flush();
+await sdb.read(
+  (tx: any) => tx.all("SELECT id, ts, role, content FROM messages WHERE session_id = ? ORDER BY ts DESC LIMIT 50", 1),
+  {
+    phase: "warm",
+    op_group: "history_read",
+    op_name: "query_session_last50",
+    sql_text: "SELECT id, ts, role, content FROM messages WHERE session_id = ? ORDER BY ts DESC LIMIT 50",
+  },
+);
+console.log(sdb.runtimeOpsRootCause("query_session_last50")); // { dominant, breakdown: [...] }
+console.log(sdb.runtimeOpsSummary());                         // { ops, bottlenecks, cold_start, query_plans, root_causes }
+await sdb.close();
+
+// 5) Synchronous SnapshotApply facade for OpenClaw's DatabaseSync call sites:
+const sdbSync = openOpenClawSnapshotApplyDatabaseSync(
+  "/hot/openclaw/state.db",
+  "/pvc/openclaw/state",
+  {
+    storageKind: "shared_network",
+    tickIntervalMs: 20,
+    runtimeOps: { dbPath: "/hot/openclaw/runtime-ops.db" },
+  },
+);
+sdbSync.prepare("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)").run(
+  1,
+  Date.now(),
+  "user",
+  "hi",
+);
+sdbSync.flush(); // force WAL capture + patch apply; close() also flushes
+console.log(sdbSync.prepare("SELECT COUNT(*) AS n FROM messages").get());
+console.log(sdbSync.runtimeOpsRootCause("query_recent_sessions"));
+sdbSync.close();
 ```
+
+Durable layout for `SnapshotApplyDatabase` / `SnapshotApplySyncDatabase`: `snapshot.db` (single materialized SQLite file), `patches/patch-NNNNNNNN.dsp` (page delta + CRC), `state.json` (`{ seq, db_size, page_size, updated_at }`), `policy.json`, and `owner.json`/`leases/` for the single-writer lease. On cold start the pending patches with `seq > state.seq` are replayed idempotently, then `snapshot.db` is copied to `localPath` and verified with `PRAGMA quick_check`. `write()`/`read()` accept an optional `SnapshotApplyOpMeta` (`phase`, `op_group`, `op_name`, `sql_text`) so runtime ops and query plans are labelled with the caller's semantic operation. The sync facade restores in its constructor, runs `quick_check` there, and applies patches from a background timer on the main thread (`flush()`/`close()` force it); a loop that never yields defers patches until flush, and a worker thread/sidecar would be needed to remove event-loop blocking.
 
 ## Options and OpenClaw policy
 
@@ -130,7 +187,7 @@ Interpretation:
 
 ## OpenClaw-like end-to-end workload
 
-`bench/openclaw-e2e.ts` models the OpenClaw SQLite mode on a cross-node k3s NFSv4.2 PVC: a shared `state.db` (`sessions`, `messages`, `meta`) plus 4 per-agent DBs (`memory`, `agent_state`), seeded with 800 sessions × 20 messages. Timed phases: startup (open 5 DBs + `quick_check`), history read (100× recent-session list + last 50 messages), 120 agent turns (each turn = 4 state statements + 2 agent statements), and 15 history-delete operations (5 sessions + their messages per transaction). The local-hot scenarios run a separate snapshot sidecar that snapshots all 5 DBs to NFS with `VACUUM INTO` every 250 ms. All scenarios finish with `integrity_check=ok` and exact row-count checks.
+`bench/openclaw-e2e.ts` models the OpenClaw SQLite mode on a cross-node k3s NFSv4.2 PVC: a shared `state.db` (`sessions`, `messages`, `meta`) plus 4 per-agent DBs (`memory`, `agent_state`), seeded with 800 sessions × 20 messages. Timed phases: startup (open 5 DBs + `quick_check`), history read (100× recent-session list + last 50 messages), 120 agent turns (each turn = 4 state statements + 2 agent statements), and 15 history-delete operations (5 sessions + their messages per transaction). The local-hot scenarios run a separate snapshot sidecar that snapshots all 5 DBs to NFS with `VACUUM INTO` every 250 ms. The `ported_snapshot_apply_sync` scenario runs the same sync `DatabaseSync` calls through `openOpenClawSnapshotApplyDatabaseSync`: `/hot` local WAL hot DBs, durable `snapshot.db` + patches on `/pvc`, `/hot` deleted after seeding so startup is a true cold restore, and timing plus runtime ops collected from the facade. All scenarios finish with `integrity_check=ok` and exact row-count checks.
 
 Primary results: cross-node k3s NFSv4.2 static PV (NFS server on Ubuntu `10.254.254.105`, pod pinned to CentOS worker `10.254.254.103`), Node 24.14.0, SQLite 3.51.2, **8 sequential runs** (`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`, 9 scenarios each). Ranges show min–max; medians and multipliers use the same 8-run set (baseline median 80.3 turns/s). The stock baseline spread is wide (34.3–114.6), so read multipliers as approximate and alongside the ranges.
 
@@ -159,7 +216,8 @@ Observations:
 - Run-to-run variance is large on this path (host/network jitter); report medians and ranges. The container-loopback run below gave different multipliers and is not a universal baseline.
 - A fresh process still performs one real hot-journal probe per DB; the cache is populated by VFS-observed journal writes/reads in that process. `EXCLUSIVE` and `journal_cache` assume one writer; do not use them with multiple connections per DB, snapshot sidecars, or multiple hosts.
 - Container-loopback reference (same-host Docker NFSv4.2, `bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`, 3 runs): stock 13.6–14.8 turns/s, PERSIST 18.5–20.4, direct-NFS full stack 245.0–261.6 (~17–19×), local-hot 1,817.8–1,975.5 (snapshot 88.9–113.1 ms mean / 90.7–133.9 ms max). The PERSIST read penalty was much larger there, so `journal_cache` helped more; those multipliers are environment-specific.
-- This is workload emulation, not the OpenClaw binary; the real `openclaw doctor`/Gateway end-to-end path remains H12. See `../../docs/adoption-guide.md` for layer-by-layer adoption and `../../docs/validation-report.md` §12 for the cross-node run details.
+- **Sync SnapshotApply on the same cross-node PVC** (`bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`, one sequential run of 7 scenarios, Node 24.24.0 / SQLite 3.54.1): 948.1 turns/s (p50 0.133 ms / p95 0.314 ms; 13.9× the same-run stock 68.4), history read p50 0.099 ms, delete p50 0.304 ms. State DB cold restore is 23.25 ms internal for a 2.01 MB snapshot (`local_copy` 15.72 ms, `quick_check` 4.88 ms, lease 3.59 ms); total 5-DB startup 253.69 ms includes five runtime-ops recorder schema inits. Durable writes: 4 patches per DB (state 205 KB journal + 205 KB apply; agents 94 KB + 94 KB each), zero compaction; all 5 `snapshot.db` files pass `integrity_check` with exact counts (725 sessions / 14,590 messages). Runtime-ops root cause: cold start `nfs_read` 60.5% + `metadata_rpc` 18.9% + `verify_cpu` 18.8%; `patch_apply` `nfs_write` 50.7% + `local_io` 34.1%; warm history reads `sql_table_lookup` 86–100% (0.024–0.038 ms p50 on the local hot DB, next lever is a covering index for the recent-session list). The sync timer applies patches on the main thread (~6 ms per apply here); yields between turns drive it.
+- This is workload emulation, not the OpenClaw binary; the real `openclaw doctor`/Gateway end-to-end path remains H12. See `../../docs/adoption-guide.md` for layer-by-layer adoption and `../../docs/validation-report.md` §12 and §15.3 for the cross-node run details.
 
 ## DeltaStream incremental sync
 
@@ -199,7 +257,7 @@ NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # also runs netvfs tes
 SHARDVFS_SO=/path/to/shardvfs.so node --test test/*.test.ts  # also runs sharded VFS test when built
 ```
 
-Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application and SSHFS rejection, group-commit batching and row integrity, savepoint error isolation, async-callback rejection, clean close/reopen integrity, WAL checkpoint, `lockingMode=EXCLUSIVE`, adapter behavior, inline netvfs counters, `journal_cache`, and inline `netvfs group=1` syncfs path.
+Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application and SSHFS rejection, group-commit batching and row integrity, savepoint error isolation, async-callback rejection, clean close/reopen integrity, WAL checkpoint, `lockingMode=EXCLUSIVE`, adapter behavior, inline netvfs counters, `journal_cache`, inline `netvfs group=1` syncfs path, async + synchronous SnapshotApply (cold restore, crash replay, lease, runtime-ops attribution, query plans), and the OpenClaw sync SnapshotApply factory.
 
 ## Files
 
@@ -207,20 +265,21 @@ Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application
 drivers/ts-sqlite/
 ├─ src/sqlite-driver.ts      # DatabaseSync-compatible wrapper + netvfs VFS/extension loading
 ├─ src/group-commit.ts       # single-writer group-commit queue with per-callback savepoints
-├─ src/openclaw-adapter.ts   # storage detection, OpenClaw policy, sync + group-commit factories
-├─ src/deltastream/          # delta-stream runtime: WAL parser, durable manifests/leases, metrics/policy, prefetch, shard store
+├─ src/openclaw-adapter.ts   # storage detection, OpenClaw policy, sync/group-commit/snapshot-apply factories
+├─ src/deltastream/          # delta-stream + snapshot-apply runtime, WAL parser, durable leases, runtime-ops stats, prefetch, shard store
 ├─ src/index.ts              # exports
 ├─ test/driver.test.ts       # node:test suite
 ├─ test/deltastream.test.ts  # delta-stream codec/restore/coalescing/compaction/policy/cache tests
+├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts
 ├─ bench/bench.ts            # reproducible microbenchmark script
-├─ bench/openclaw-e2e.ts     # OpenClaw-like end-to-end workload (startup/read/turns/delete/snapshot)
+├─ bench/openclaw-e2e.ts     # OpenClaw-like end-to-end workload (startup/read/turns/delete/snapshot/snapshot-apply)
 ├─ bench/deltastream-bench.ts # full-snapshot vs delta-stream + cold-cache/compression benchmark
-└─ bench/results/            # raw JSON (linux-ext4, nfs-v42, openclaw-e2e-nfs*)
+└─ bench/results/            # raw JSON (linux-ext4, nfs-v42, openclaw-e2e-nfs*, openclaw-snapshot-apply-*)
 ```
 
 ## Limits
 
-- OpenClaw's `sqlite-wal.ts` uses a synchronous `DatabaseSync` API; the group-commit driver requires changing write call sites to `await db.write(tx => ...)` (the synchronous facade remains available for a drop-in swap without group commit).
+- OpenClaw's `sqlite-wal.ts` uses a synchronous `DatabaseSync` API; the group-commit driver requires changing write call sites to `await db.write(tx => ...)`. `openOpenClawSnapshotApplyDatabaseSync` is a drop-in synchronous facade without call-site changes, but its background patch apply runs on the main-thread timer (~6 ms per apply on the k3s run); a non-yielding loop defers patches until `flush()`/`close()`, and removing event-loop blocking requires a worker thread/sidecar (not implemented).
 - `node:sqlite` is still marked experimental by Node; validate against your Node/OpenClaw version.
 - Group commit is single-process and single-writer. It does not make multi-writer network filesystems safe; keep `replicas: 1`, `Recreate`, and the single-writer constraints from `../../docs/pvc-guide.md`.
 - `lockingMode: "EXCLUSIVE"` holds the database lock across transactions and prevents other connections/processes (including snapshot sidecars) from opening the DB; use it only when each database has exactly one connection.

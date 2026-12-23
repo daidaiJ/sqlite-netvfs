@@ -228,9 +228,25 @@ export class GroupCommitDatabase {
     return this.#enqueue(fn);
   }
 
-  /** Queued read; ordered after previously submitted writes and before later ones. */
+  /**
+   * Read path; ordered after previously submitted writes and before later ones.
+   * Executes immediately when no work is queued, avoiding group-commit window
+   * latency and an unnecessary write transaction on hot history reads.
+   */
   read<T>(fn: (tx: TransactionContext) => T): Promise<T> {
-    return this.#enqueue(fn);
+    if (this.#closing || this.#closed) {
+      return Promise.reject(new Error("GroupCommitDatabase is closed"));
+    }
+    if (this.#paused || this.#draining || this.#queue.length > 0) {
+      const pending = this.#enqueue(fn);
+      if (!this.#paused) this.#kick();
+      return pending;
+    }
+    try {
+      return Promise.resolve(fn(this.#tx));
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
   #enqueue<T>(fn: (tx: TransactionContext) => T): Promise<T> {

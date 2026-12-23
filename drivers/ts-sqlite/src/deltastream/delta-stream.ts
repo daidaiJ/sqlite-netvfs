@@ -566,7 +566,7 @@ export class DeltaStreamDatabase {
       bytes: res.bytes,
       shards: res.shards,
       deltas: res.deltas,
-      delta_pages: res.delta_pages,
+      delta_pages: res.deltaPages,
       elapsed_ms: res.elapsed_ms,
       prefetch_shards: res.shards,
       prefetch_pages: Math.ceil(res.bytes / this.currentManifest.page_size),

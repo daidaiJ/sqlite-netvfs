@@ -2,6 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { GroupCommitDatabase, type GroupCommitOptions, type GroupPragmas } from "./group-commit.ts";
 import { SqliteDriver, type NetVfsOptions, type SqliteDriverOptions } from "./sqlite-driver.ts";
+import {
+  SnapshotApplySyncDatabase,
+  openSnapshotApplyDatabaseSync,
+  type SnapshotApplySyncOptions,
+} from "./deltastream/snapshot-apply-sync.ts";
+import type { PolicyConfig } from "./deltastream/types.ts";
 
 export type StorageKind = "local" | "shared_network" | "unsupported";
 export type OpenClawJournalPolicy = "WAL" | "DELETE" | "PERSIST";
@@ -210,4 +216,48 @@ export function openOpenClawGroupCommitDatabase(
     driverOptions,
   };
   return new GroupCommitDatabase(path, groupOptions);
+}
+
+export type OpenClawSnapshotApplyAdapterOptions = Omit<OpenClawAdapterOptions, "driverOptions"> & {
+  policy?: Partial<PolicyConfig>;
+  leaseTtlMs?: number;
+  leaseToken?: string;
+  takeover?: boolean;
+  autoStart?: boolean;
+  tickIntervalMs?: number;
+  verifyRestore?: boolean;
+  runtimeOps?: SnapshotApplySyncOptions["runtimeOps"];
+  driverOptions?: Partial<SqliteDriverOptions>;
+};
+
+/**
+ * Drop-in synchronous SnapshotApply factory for OpenClaw's DatabaseSync call
+ * sites. The hot DB stays local (WAL+NORMAL); committed WAL frames are applied
+ * as page deltas to durableDir/snapshot.db and restored on cold start.
+ */
+export function openOpenClawSnapshotApplyDatabaseSync(
+  localPath: string,
+  durableDir: string,
+  options: OpenClawSnapshotApplyAdapterOptions = {},
+): SnapshotApplySyncDatabase {
+  const kind = options.storageKind ?? detectStorageKind(localPath);
+  if (kind === "unsupported") {
+    resolveOpenClawJournalPolicy(kind, options);
+  }
+  return openSnapshotApplyDatabaseSync({
+    localPath,
+    durableDir,
+    policy: options.policy,
+    leaseTtlMs: options.leaseTtlMs,
+    leaseToken: options.leaseToken,
+    takeover: options.takeover,
+    autoStart: options.autoStart,
+    tickIntervalMs: options.tickIntervalMs,
+    verifyRestore: options.verifyRestore,
+    busyTimeoutMs: options.busyTimeoutMs,
+    cacheSizeKiB: options.cacheSizeKiB,
+    foreignKeys: options.foreignKeys,
+    driverOptions: options.driverOptions,
+    runtimeOps: options.runtimeOps,
+  });
 }

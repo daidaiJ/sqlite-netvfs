@@ -942,8 +942,6 @@ function runCompressionExperiment(dbPath: string, shardBytes: Buffer, pageSize: 
       compress_ms_per_page: round(perPageCompressMs / Math.max(1, pages), 4),
       decompress_ms_per_page: round(perPageDecompressMs / Math.max(1, pages), 4),
     },
-    sample_shard_bytes: shardBytes.length,
-    sample_gzip_ratio: round(shardBytes.length / Math.max(1, zlib.gzipSync(shardBytes).length)),
   };
 }
 

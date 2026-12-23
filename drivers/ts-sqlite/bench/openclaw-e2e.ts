@@ -8,8 +8,10 @@ import { fileURLToPath } from "node:url";
 
 import {
   GroupCommitDatabase,
+  SnapshotApplySyncDatabase,
   openOpenClawDatabaseSync,
   openOpenClawGroupCommitDatabase,
+  openOpenClawSnapshotApplyDatabaseSync,
   type SqliteDriver,
 } from "../src/index.ts";
 
@@ -30,6 +32,7 @@ interface Args {
   jsonOut: string | null;
   keep: boolean;
   netvfsSo: string | null;
+  only: string[];
 }
 
 function parseArgs(argv: string[]): Args {
@@ -50,6 +53,7 @@ function parseArgs(argv: string[]): Args {
     jsonOut: null,
     keep: false,
     netvfsSo: null,
+    only: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -69,10 +73,11 @@ function parseArgs(argv: string[]): Args {
     else if (a === "--snapshot-interval-ms") args.snapshotIntervalMs = Number(next());
     else if (a === "--json") args.jsonOut = next();
     else if (a === "--netvfs-so") args.netvfsSo = next();
+    else if (a === "--only") args.only = next().split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--keep") args.keep = true;
     else if (a === "--help" || a === "-h") {
       console.log(
-        "usage: node bench/openclaw-e2e.ts --nfs-dir DIR --local-dir DIR [--netvfs-so FILE] [--agents N] [--sessions N] [--messages-per-session N] [--turns N] [--turns-concurrency N] [--reads N] [--deletes N] [--delete-batch N] [--window-ms N] [--max-batch N] [--snapshot-interval-ms N] [--json FILE] [--keep]",
+        "usage: node bench/openclaw-e2e.ts --nfs-dir DIR --local-dir DIR [--netvfs-so FILE] [--agents N] [--sessions N] [--messages-per-session N] [--turns N] [--turns-concurrency N] [--reads N] [--deletes N] [--delete-batch N] [--window-ms N] [--max-batch N] [--snapshot-interval-ms N] [--json FILE] [--only name1,name2] [--keep]",
       );
       process.exit(0);
     } else {
@@ -230,15 +235,41 @@ CREATE INDEX IF NOT EXISTS idx_memory_session ON memory(session_id);
 CREATE TABLE IF NOT EXISTS agent_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
-type AnyDb = SqliteDriver | GroupCommitDatabase;
+type AnyDb = SqliteDriver | GroupCommitDatabase | SnapshotApplySyncDatabase;
+type RawDb = SqliteDriver | SnapshotApplySyncDatabase;
 
-function rawDriver(db: AnyDb): SqliteDriver {
+function rawDriver(db: AnyDb): RawDb {
   return db instanceof GroupCommitDatabase ? db.driver : db;
 }
 
-function openDb(dbPath: string, kind: "local" | "shared_network", scenario: Scenario, args: Args): AnyDb {
+function openDb(
+  dbPath: string,
+  kind: "local" | "shared_network",
+  scenario: Scenario,
+  args: Args,
+  durableDir?: string,
+): AnyDb {
   if (scenario.netvfs && !args.netvfsSo) {
     throw new Error(`${scenario.name}: --netvfs-so is required`);
+  }
+  if (scenario.mode === "snapshot-sync") {
+    if (!durableDir) throw new Error(`${scenario.name}: snapshot-sync requires a durableDir`);
+    const localRoot = path.dirname(dbPath);
+    return openOpenClawSnapshotApplyDatabaseSync(dbPath, durableDir, {
+      storageKind: kind,
+      busyTimeoutMs: 30000,
+      cacheSizeKiB: 32768,
+      tickIntervalMs: scenario.tickIntervalMs ?? 20,
+      policy: {
+        delta_flush_interval_ms: scenario.deltaFlushMs ?? 50,
+        max_delta_pages: 256,
+        max_delta_bytes: 4 * 1024 * 1024,
+        local_storage_limit_bytes: 192 * 1024 * 1024,
+      },
+      runtimeOps: {
+        dbPath: path.join(localRoot, `runtime-ops-${path.basename(dbPath, ".db")}.db`),
+      },
+    });
   }
   const base = {
     storageKind: kind,
@@ -278,12 +309,14 @@ interface Scenario {
   store: "nfs" | "local";
   journalMode: "DELETE" | "PERSIST" | "WAL";
   synchronous: "FULL" | "NORMAL";
-  mode: "sync" | "group";
+  mode: "sync" | "group" | "snapshot-sync";
   snapshot: boolean;
   lockingMode?: "NORMAL" | "EXCLUSIVE";
   netvfs?: { journalCache?: 0 | 1 };
   /** Override group-commit collection window for this scenario (local storage uses 0 ms). */
   windowMs?: number;
+  deltaFlushMs?: number;
+  tickIntervalMs?: number;
 }
 
 const SCENARIOS: Scenario[] = [
@@ -375,6 +408,15 @@ const SCENARIOS: Scenario[] = [
     mode: "sync",
     snapshot: false,
   },
+  {
+    name: "ported_snapshot_apply_sync",
+    label: "Ported SnapshotApply (sync DatabaseSync): local hot WAL+NORMAL + incremental page deltas applied to NFS snapshot.db",
+    store: "local",
+    journalMode: "WAL",
+    synchronous: "NORMAL",
+    mode: "snapshot-sync",
+    snapshot: false,
+  },
 ];
 
 function percentile(values: number[], p: number): number {
@@ -401,7 +443,9 @@ function summarizeLatency(values: number[]): Record<string, number> {
   };
 }
 
-function seedDatabases(state: SqliteDriver, agents: SqliteDriver[], args: Args): void {
+type Seedable = { prepare(sql: string): any; exec(sql: string): void };
+
+function seedDatabases(state: Seedable, agents: Seedable[], args: Args): void {
   const now = 1_700_000_000_000;
   state.exec(STATE_SCHEMA);
   for (const agent of agents) agent.exec(AGENT_SCHEMA);
@@ -460,24 +504,32 @@ function seedDatabases(state: SqliteDriver, agents: SqliteDriver[], args: Args):
   });
 }
 
+function durableBaseFor(scenario: Scenario, args: Args): string | null {
+  if (scenario.mode !== "snapshot-sync") return null;
+  return path.join(args.nfsDir, `oc-e2e-${scenario.name}-${process.pid}-durable`);
+}
+
 function openAll(
   dbDir: string,
   kind: "local" | "shared_network",
   scenario: Scenario,
   args: Args,
-): { state: AnyDb; agents: AnyDb[]; statePath: string; agentPaths: string[] } {
+  durableBase: string | null,
+): { state: AnyDb; agents: AnyDb[]; statePath: string; agentPaths: string[]; durableBase: string | null } {
   fs.mkdirSync(dbDir, { recursive: true });
   const statePath = path.join(dbDir, "state.db");
   const agentPaths = Array.from({ length: args.agents }, (_, i) => path.join(dbDir, `agent-${i}.db`));
+  const durableFor = (p: string) => (durableBase ? path.join(durableBase, path.basename(p, ".db")) : undefined);
   return {
-    state: openDb(statePath, kind, scenario, args),
-    agents: agentPaths.map((p) => openDb(p, kind, scenario, args)),
+    state: openDb(statePath, kind, scenario, args, durableFor(statePath)),
+    agents: agentPaths.map((p) => openDb(p, kind, scenario, args, durableFor(p))),
     statePath,
     agentPaths,
+    durableBase,
   };
 }
 
-function seedAll(rawState: SqliteDriver, rawAgents: SqliteDriver[], args: Args): void {
+function seedAll(rawState: Seedable, rawAgents: Seedable[], args: Args): void {
   seedDatabases(rawState, rawAgents, args);
 }
 
@@ -486,16 +538,22 @@ async function runScenario(scenario: Scenario, args: Args, sqliteVersion: string
   const scenarioRoot = path.join(storeRoot, `oc-e2e-${scenario.name}-${process.pid}`);
   const dbDir = path.join(scenarioRoot, "data");
   const snapDir = path.join(scenario.store === "nfs" ? args.nfsDir : args.nfsDir, `snapshots-${scenario.name}-${process.pid}`);
+  const durableBase = durableBaseFor(scenario, args);
   fs.rmSync(scenarioRoot, { force: true, recursive: true });
   fs.rmSync(snapDir, { force: true, recursive: true });
+  if (durableBase) fs.rmSync(durableBase, { force: true, recursive: true });
 
   // Seed via the same driver but before timings; seeding is one transaction per DB.
   const kind = scenario.store === "nfs" ? "shared_network" : "local";
-  const seedHandle = openAll(dbDir, kind, scenario, args);
+  const seedHandle = openAll(dbDir, kind, scenario, args, durableBase);
   const seedStart = performance.now();
   seedAll(rawDriver(seedHandle.state), seedHandle.agents.map(rawDriver), args);
   const seedMs = performance.now() - seedStart;
   await closeAll(seedHandle.state, seedHandle.agents);
+  if (scenario.mode === "snapshot-sync") {
+    // Cold start must restore from the durable snapshot, so drop the seeded local hot DBs.
+    fs.rmSync(dbDir, { force: true, recursive: true });
+  }
 
   const result: Record<string, unknown> = {
     name: scenario.name,
@@ -509,9 +567,20 @@ async function runScenario(scenario: Scenario, args: Args, sqliteVersion: string
 
   // ---- Startup: open DBs + policy pragmas + quick_check + counts ----
   const startupStart = performance.now();
-  const handle = openAll(dbDir, kind, scenario, args);
+  const handle = openAll(dbDir, kind, scenario, args, durableBase);
   const rawState = rawDriver(handle.state);
   const rawAgents = handle.agents.map(rawDriver);
+  if (scenario.mode === "snapshot-sync") {
+    const stateFacade = handle.state as SnapshotApplySyncDatabase;
+    result.snapshotApplyRestore = {
+      source: stateFacade.restoreInfo.source,
+      bytes: stateFacade.restoreInfo.bytes,
+      patches: stateFacade.restoreInfo.patches,
+      recoveredPatches: stateFacade.restoreInfo.recovered_patches,
+      elapsedMs: round(stateFacade.restoreInfo.elapsed_ms),
+      agentSources: (handle.agents as SnapshotApplySyncDatabase[]).map((a) => a.restoreInfo.source),
+    };
+  }
   let sessions = 0;
   let messages = 0;
   for (const db of [rawState, ...rawAgents]) {
@@ -665,13 +734,22 @@ async function runScenario(scenario: Scenario, args: Args, sqliteVersion: string
     await Promise.all(Array.from({ length: workers }, () => worker()));
     await Promise.all([stateDb.flush(), ...agentDbs.map((d) => d.flush())]);
   } else {
+    const snapshotFacades =
+      scenario.mode === "snapshot-sync"
+        ? ([handle.state, ...handle.agents] as SnapshotApplySyncDatabase[])
+        : [];
     for (let turn = 0; turn < args.turns; turn++) {
       turnLatencies.push(runSyncTurn(turn));
-      if (scenario.snapshot && turn % 8 === 7) {
+      if (scenario.mode === "snapshot-sync" && turn % 8 === 7) {
+        // Yield so the background patch-apply timer can run between turns.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (turn % 32 === 31) for (const f of snapshotFacades) f.flush();
+      } else if (scenario.snapshot && turn % 8 === 7) {
         // Yield so the snapshot sidecar can run (real deployment uses a separate container).
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
+    if (scenario.mode === "snapshot-sync") for (const f of snapshotFacades) f.flush();
   }
   const writesWallMs = performance.now() - writeStart;
   result.turnWrite = {
@@ -777,16 +855,86 @@ async function runScenario(scenario: Scenario, args: Args, sqliteVersion: string
     throw new Error(`${scenario.name}: count mismatch at end`);
   }
   if (rawState.netvfs) result.netvfs = rawState.netvfsStats();
+  if (scenario.mode === "snapshot-sync") {
+    const stateFacade = handle.state as SnapshotApplySyncDatabase;
+    const agentFacades = handle.agents as SnapshotApplySyncDatabase[];
+    result.snapshotApply = {
+      state: {
+        stats: stateFacade.stats(),
+        runtimeOps: stateFacade.runtimeOpsSummary(),
+      },
+      agents: agentFacades.map((a) => ({
+        stats: a.stats(),
+        runtimeOps: a.runtimeOpsSummary(),
+      })),
+    };
+  }
   await closeAll(handle.state, handle.agents);
   if (scenario.snapshot) {
     result.snapshotVerify = verifyLatestSnapshot(snapDir);
   }
+  if (scenario.mode === "snapshot-sync" && durableBase) {
+    const verify = verifySnapshotApplyDurable(durableBase, args.agents, {
+      sessions: finalSessions,
+      messages: finalMessages,
+    });
+    result.snapshotApplyVerify = verify;
+    if (verify.integrity !== "ok") throw new Error(`${scenario.name}: durable snapshot integrity failed`);
+    if (verify.sessions !== finalSessions || verify.messages !== finalMessages) {
+      throw new Error(
+        `${scenario.name}: durable snapshot count mismatch (${verify.sessions}/${verify.messages} vs ${finalSessions}/${finalMessages})`,
+      );
+    }
+  }
   if (!args.keep) {
     fs.rmSync(scenarioRoot, { recursive: true, force: true });
     fs.rmSync(snapDir, { recursive: true, force: true });
+    if (durableBase) fs.rmSync(durableBase, { recursive: true, force: true });
   }
   void sqliteVersion;
   return result;
+}
+
+function verifySnapshotApplyDurable(
+  durableBase: string,
+  agentCount: number,
+  expected: { sessions: number; messages: number },
+): Record<string, unknown> & { integrity: string; sessions: number; messages: number } {
+  const checkDb = (dir: string) => {
+    const snapshot = path.join(dir, "snapshot.db");
+    const db = new DatabaseSync(snapshot, { readOnly: true });
+    try {
+      const integrity = String(
+        Object.values(db.prepare("PRAGMA integrity_check").get() as Record<string, unknown>)[0],
+      );
+      const state = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+      const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as any[])
+        .map((r) => String(r.name))
+        .filter((t) => !t.startsWith("sqlite_"));
+      const counts: Record<string, number> = {};
+      for (const t of tables) {
+        counts[t] = Number((db.prepare(`SELECT COUNT(*) AS n FROM "${t}"`).get() as any).n);
+      }
+      return { integrity, seq: Number(state.seq), snapshotBytes: fs.statSync(snapshot).size, counts };
+    } finally {
+      db.close();
+    }
+  };
+  const stateRes = checkDb(path.join(durableBase, "state"));
+  const agents = Array.from({ length: agentCount }, (_, i) => checkDb(path.join(durableBase, `agent-${i}`)));
+  const all = [stateRes, ...agents];
+  return {
+    integrity: all.every((r) => r.integrity === "ok") ? "ok" : "failed",
+    sessions: stateRes.counts.sessions ?? 0,
+    messages: stateRes.counts.messages ?? 0,
+    expected,
+    agentMemory: agents.reduce((sum, a) => sum + (a.counts.memory ?? 0), 0),
+    seq: { state: stateRes.seq, agents: agents.map((a) => a.seq) },
+    snapshotBytes: {
+      state: stateRes.snapshotBytes,
+      agents: agents.reduce((sum, a) => sum + a.snapshotBytes, 0),
+    },
+  };
 }
 
 function verifyLatestSnapshot(snapDir: string): Record<string, unknown> | null {
@@ -840,7 +988,11 @@ async function main(): Promise<void> {
       "OpenClaw-like workload emulation (shared state DB + per-agent DBs; sync DatabaseSync turns vs TS group-commit adapter). The OpenClaw binary itself was not run.",
     scenarios: [] as unknown[],
   };
-  const scenarios = SCENARIOS.filter((s) => !s.netvfs || args.netvfsSo);
+  const scenarios = SCENARIOS.filter(
+    (s) =>
+      (!s.netvfs || args.netvfsSo) &&
+      (args.only.length === 0 || args.only.some((needle) => s.name.includes(needle))),
+  );
   for (const scenario of scenarios) {
     const entry = await runScenario(scenario, args, sqliteVersion);
     (env.scenarios as unknown[]).push(entry);

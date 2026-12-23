@@ -1,0 +1,208 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+import {
+  SnapshotApplyDatabase,
+  listPatchFiles,
+  openSnapshotApplyDatabase,
+} from "../src/index.ts";
+
+function tempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function removeDir(dir: string): void {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // best effort on Windows when handles are still unwinding
+  }
+}
+
+function quickCheck(file: string): string {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const row = db.prepare("PRAGMA quick_check").get();
+    return String((row as any)?.quick_check ?? Object.values(row ?? {})[0] ?? "");
+  } finally {
+    db.close();
+  }
+}
+
+async function openDb(dir: string, name: string, extra: Record<string, any> = {}) {
+  const db = await openSnapshotApplyDatabase({
+    localPath: path.join(dir, `${name}-local`, "hot.db"),
+    durableDir: path.join(dir, `${name}-durable`),
+    leaseTtlMs: 5000,
+    tickIntervalMs: 10,
+    policy: {
+      group_commit_window_ms: 2,
+      group_commit_max_batch: 32,
+      delta_flush_interval_ms: 20,
+      max_delta_pages: 256,
+      max_delta_bytes: 1024 * 1024,
+      local_storage_limit_bytes: 64 * 1024 * 1024,
+    },
+    ...extra,
+  });
+  return db;
+}
+
+test("SnapshotApply applies committed pages to snapshot.db and restores on cold open", async () => {
+  const dir = tempDir("nv-snap-basic-");
+  const durableDir = path.join(dir, "basic-durable");
+  const db = await openDb(dir, "basic");
+  try {
+    assert.equal(db.restoreInfo.source, "empty");
+    await db.write((tx: any) => {
+      tx.exec("CREATE TABLE sessions(id INTEGER PRIMARY KEY, title TEXT NOT NULL)");
+      tx.exec("CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id INTEGER, body TEXT)");
+      tx.run("INSERT INTO sessions(id, title) VALUES(1, 'hello')");
+    });
+    await db.write((tx: any) => tx.run("INSERT INTO messages(session_id, body) VALUES(1, 'world')"));
+    await db.flush();
+
+    assert.ok(db.getState().seq >= 1, "state seq advanced after flush");
+    assert.ok(listPatchFiles(db.patchesDir).length <= 1, "applied patches are pruned");
+    assert.equal(quickCheck(db.snapshotPath), "ok");
+
+    const snapshotDb = new DatabaseSync(db.snapshotPath, { readOnly: true });
+    try {
+      const rows = snapshotDb.prepare("SELECT body FROM messages").all() as any[];
+      assert.deepEqual(rows.map((r) => r.body), ["world"]);
+    } finally {
+      snapshotDb.close();
+    }
+  } finally {
+    await db.close();
+  }
+
+  const restored = await openSnapshotApplyDatabase({
+    localPath: path.join(dir, "basic-local-2", "hot.db"),
+    durableDir,
+    leaseTtlMs: 5000,
+    autoStart: false,
+  });
+  try {
+    assert.equal(restored.restoreInfo.source, "durable");
+    const row = await restored.read((tx: any) => tx.get("SELECT body FROM messages LIMIT 1"));
+    assert.equal((row as any).body, "world");
+    const count = (await restored.read((tx: any) => tx.get("SELECT COUNT(*) AS n FROM sessions"))) as any;
+    assert.equal(Number(count.n), 1);
+  } finally {
+    await restored.close();
+  }
+});
+
+test("SnapshotApply replays a pending patch after a simulated crash before apply/state advance", async () => {
+  const dir = tempDir("nv-snap-recover-");
+  const durableDir = path.join(dir, "recover-durable");
+  const localPath = path.join(dir, "recover-local", "hot.db");
+  const db = await openSnapshotApplyDatabase({
+    localPath,
+    durableDir,
+    leaseTtlMs: 5000,
+    autoStart: false,
+  });
+  let backupSnapshot: string;
+  let backupState: string;
+  try {
+    await db.write((tx: any) => {
+      tx.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+      tx.run("INSERT INTO t(id, v) VALUES(1, 'one')");
+    });
+    await db.flush();
+    const stateAfterFirst = db.getState();
+    assert.ok(stateAfterFirst.seq >= 1);
+    backupSnapshot = `${path.join(dir, "backup.db")}`;
+    backupState = `${path.join(dir, "backup-state.json")}`;
+    fs.copyFileSync(db.snapshotPath, backupSnapshot);
+    fs.copyFileSync(db.statePath, backupState);
+
+    await db.write((tx: any) => tx.run("INSERT INTO t(id, v) VALUES(2, 'two')"));
+    await db.flush();
+    assert.ok(db.getState().seq > stateAfterFirst.seq);
+  } finally {
+    await db.close();
+  }
+
+  const patches = listPatchFiles(path.join(durableDir, "patches"));
+  assert.equal(patches.length, 1, "only the latest applied patch is retained");
+  assert.ok(patches[0].seq > JSON.parse(fs.readFileSync(backupState, "utf8")).seq);
+
+  // Roll the durable snapshot back to the pre-patch image, keeping the newer patch file.
+  fs.copyFileSync(backupSnapshot, path.join(durableDir, "snapshot.db"));
+  fs.copyFileSync(backupState, path.join(durableDir, "state.json"));
+
+  const recovered = await openSnapshotApplyDatabase({
+    localPath: path.join(dir, "recover-local-2", "hot.db"),
+    durableDir,
+    leaseTtlMs: 5000,
+    autoStart: false,
+  });
+  try {
+    assert.equal(recovered.restoreInfo.source, "durable");
+    assert.equal(recovered.restoreInfo.recovered_patches, 1);
+    assert.ok(recovered.restoreInfo.recovered_pages > 0);
+    const rows = await recovered.read((tx: any) => tx.all("SELECT id, v FROM t ORDER BY id"));
+    assert.deepEqual(
+      (rows as any[]).map((r) => [r.id, r.v]),
+      [
+        [1, "one"],
+        [2, "two"],
+      ],
+    );
+    assert.equal(recovered.getState().seq, patches[0].seq);
+    assert.equal(quickCheck(recovered.snapshotPath), "ok");
+  } finally {
+    await recovered.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApply enforces the single-writer lease and fences a takeover", async () => {
+  const dir = tempDir("nv-snap-lease-");
+  const durableDir = path.join(dir, "lease-durable");
+  const first = await openSnapshotApplyDatabase({
+    localPath: path.join(dir, "lease-local-1", "hot.db"),
+    durableDir,
+    leaseTtlMs: 5000,
+    autoStart: false,
+  });
+  let second: SnapshotApplyDatabase | null = null;
+  try {
+    await first.write((tx: any) => tx.exec("CREATE TABLE t(id INTEGER PRIMARY KEY)"));
+    await first.flush();
+    await assert.rejects(
+      openSnapshotApplyDatabase({
+        localPath: path.join(dir, "lease-local-2", "hot.db"),
+        durableDir,
+        leaseTtlMs: 5000,
+        autoStart: false,
+      }),
+      (e: any) => e?.code === "ERR_LEASE_HELD",
+    );
+  } finally {
+    await first.close();
+  }
+
+  second = await openSnapshotApplyDatabase({
+    localPath: path.join(dir, "lease-local-2", "hot.db"),
+    durableDir,
+    leaseTtlMs: 5000,
+    autoStart: false,
+  });
+  try {
+    await second.write((tx: any) => tx.run("INSERT INTO t(id) VALUES(1)"));
+    await second.flush();
+    assert.equal(second.fenced, false);
+    assert.equal(second.getState().seq >= 1, true);
+  } finally {
+    await second.close();
+  }
+  removeDir(dir);
+});

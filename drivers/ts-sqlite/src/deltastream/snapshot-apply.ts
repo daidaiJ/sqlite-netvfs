@@ -1,0 +1,1189 @@
+/**
+ * SnapshotApplyDatabase: local hot SQLite + incremental page deltas applied
+ * directly to a materialized SQLite snapshot on the shared durable directory.
+ *
+ * Durable layout:
+ *   snapshot.db                 latest valid SQLite snapshot (single file)
+ *   patches/patch-NNNNNNNN.dsp  patch-ahead journal (DSDELTA1 page images + CRC)
+ *   state.json                  { seq, db_size, page_size, updated_at }
+ *   policy.json / owner.json / leases/  policy + single-writer lease
+ *
+ * Write path:
+ *   capture committed local WAL frames -> encode one patch segment -> write
+ *   patch atomically (fsync + rename) -> pwrite changed pages into snapshot.db
+ *   (ftruncate + fsync) -> atomically advance state.json -> prune applied
+ *   patches. A crash after the patch write is recovered by replaying patches
+ *   with seq > state.seq (idempotent page writes), then the single snapshot file
+ *   is copied to local storage on cold start. There is no shard rebuild and no
+ *   compaction/merge write amplification.
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { performance } from "node:perf_hooks";
+
+import { GroupCommitDatabase, type GroupCommitStats, type GroupPragmas } from "../group-commit.ts";
+import type { SqliteDriverOptions } from "../sqlite-driver.ts";
+import {
+  acquireLease,
+  atomicWriteFile,
+  fsyncDir,
+  readJsonFile,
+  releaseLease,
+  renewLease,
+  verifyFence,
+  writePolicySnapshot,
+} from "./durable.ts";
+import {
+  RuntimeOpsRecorder,
+  classifyQueryPlan,
+  type RuntimeBottleneck,
+  type RuntimeOpsOptions,
+  type RuntimeOpsSummary,
+  type RuntimePhase,
+} from "./runtime-ops.ts";
+import { DEFAULT_POLICY, type Lease, type PolicyConfig } from "./types.ts";
+import {
+  captureWalChanges,
+  decodeDeltaSegment,
+  emptyWalState,
+  encodeDeltaSegment,
+  type WalCaptureState,
+} from "./wal.ts";
+
+export interface SnapshotApplyOptions {
+  /** Container-local hot DB path (tmpfs/emptyDir/local NVMe). */
+  localPath: string;
+  /** Shared durable directory on the NFS/PVC mount. */
+  durableDir: string;
+  policy?: Partial<PolicyConfig>;
+  leaseTtlMs?: number;
+  leaseToken?: string;
+  takeover?: boolean;
+  /** Background tick loop (default true; timer is unref'd). */
+  autoStart?: boolean;
+  tickIntervalMs?: number;
+  verifyRestore?: boolean;
+  busyTimeoutMs?: number;
+  cacheSizeKiB?: number;
+  foreignKeys?: boolean;
+  driverOptions?: Partial<SqliteDriverOptions>;
+  /** Number of history-read statements charged to the cold_start phase on first access. */
+  coldStartHistoryOps?: number;
+  /**
+   * Runtime ops statistics recorder (default enabled, buffered into a local
+   * metrics SQLite file). Pass false to disable, or an object to choose the
+   * dbPath/traceId/exportPath.
+   */
+  runtimeOps?: boolean | SnapshotApplyRuntimeOpsOptions;
+}
+
+export interface SnapshotApplyRuntimeOpsOptions extends RuntimeOpsOptions {
+  enabled?: boolean;
+}
+
+export interface SnapshotApplyOpMeta {
+  phase?: RuntimePhase;
+  op_group?: string;
+  op_name?: string;
+  sql_text?: string;
+}
+
+interface ColdPhaseRec {
+  phase: string;
+  duration_ms: number;
+  bottleneck: RuntimeBottleneck;
+  bytes?: number;
+  files?: number;
+  pages?: number;
+  note?: string;
+}
+
+export interface SnapshotApplyState {
+  seq: number;
+  db_size: number;
+  page_size: number;
+  updated_at: string;
+}
+
+export interface SnapshotApplyRestoreInfo {
+  mode: "snapshot-apply";
+  source: "durable" | "local-import" | "empty";
+  bytes: number;
+  patches: number;
+  recovered_patches: number;
+  recovered_pages: number;
+  recovered_bytes: number;
+  elapsed_ms: number;
+}
+
+export interface SnapshotApplyUsage {
+  hotBytes: number;
+  walBytes: number;
+  stagedBytes: number;
+  usedBytes: number;
+  limitBytes: number;
+  pressure: number;
+  dbLogicalBytes: number;
+}
+
+const PATCH_HEADER_BYTES = 32;
+const CRC_BYTES = 4;
+
+function fileSize(p: string): number {
+  try {
+    return fs.statSync(p).size;
+  } catch (e: any) {
+    if (e?.code === "ENOENT") return 0;
+    throw e;
+  }
+}
+
+function fileAllocatedBytes(p: string): number {
+  try {
+    const st = fs.statSync(p);
+    const blocks = (st as any).blocks;
+    if (typeof blocks === "number" && blocks > 0) return blocks * 512;
+    return st.size;
+  } catch (e: any) {
+    if (e?.code === "ENOENT") return 0;
+    throw e;
+  }
+}
+
+function unlinkQuiet(p: string): void {
+  try {
+    fs.unlinkSync(p);
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") throw e;
+  }
+}
+
+function fsyncFile(p: string): void {
+  // Windows rejects fsync on read-only descriptors; r+ works on both POSIX and Windows.
+  const fd = fs.openSync(p, "r+");
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function patchFileName(seq: number): string {
+  return `patch-${String(seq).padStart(8, "0")}.dsp`;
+}
+
+function writeAllSync(fd: number, buf: Buffer, position: number): void {
+  let off = 0;
+  while (off < buf.length) {
+    const n = fs.writeSync(fd, buf, off, buf.length - off, position + off);
+    if (n <= 0) throw new Error("short write applying snapshot patch");
+    off += n;
+  }
+}
+
+function applyPagesToSnapshot(
+  snapshotPath: string,
+  dbSize: number,
+  pages: Map<number, Buffer>,
+  pageSize: number,
+): number {
+  const fd = fs.openSync(snapshotPath, "r+");
+  try {
+    for (const [pgno, page] of pages) writeAllSync(fd, page, (pgno - 1) * pageSize);
+    const st = fs.fstatSync(fd);
+    if (st.size !== dbSize) fs.ftruncateSync(fd, dbSize);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return pages.size * pageSize;
+}
+
+function copyFileAtomic(src: string, dest: string): void {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = `${dest}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  fs.copyFileSync(src, tmp);
+  fsyncFile(tmp);
+  fs.renameSync(tmp, dest);
+  fsyncDir(path.dirname(dest));
+}
+
+function estimatePatchBytes(pageCount: number, pageSize: number): number {
+  if (pageCount === 0) return 0;
+  return PATCH_HEADER_BYTES + pageCount * (4 + pageSize) + CRC_BYTES;
+}
+
+export class SnapshotApplyDatabase {
+  readonly localPath: string;
+  readonly durableDir: string;
+  readonly snapshotPath: string;
+  readonly patchesDir: string;
+  readonly statePath: string;
+  readonly walPath: string;
+
+  db!: GroupCommitDatabase;
+  lease!: Lease;
+  state!: SnapshotApplyState;
+  policy: PolicyConfig;
+  pageSize = 4096;
+  restoreInfo!: SnapshotApplyRestoreInfo;
+  usage: SnapshotApplyUsage = {
+    hotBytes: 0,
+    walBytes: 0,
+    stagedBytes: 0,
+    usedBytes: 0,
+    limitBytes: 0,
+    pressure: 0,
+    dbLogicalBytes: 0,
+  };
+  backpressured = false;
+  fenced = false;
+  lastError: string | null = null;
+  lastCheckpoint: any = null;
+  lastGroupStats: GroupCommitStats | null = null;
+  runtimeOps: RuntimeOpsRecorder | null = null;
+
+  statsCounter = {
+    patchesWritten: 0,
+    patchJournalBytes: 0,
+    snapshotApplyBytes: 0,
+    metadataBytes: 0,
+    patchesApplied: 0,
+    pagesApplied: 0,
+    walFramesCaptured: 0,
+    capturedCommits: 0,
+    checkpoints: 0,
+    chainResets: 0,
+    prunedPatches: 0,
+    recoveredPatches: 0,
+    recoveredPages: 0,
+    recoveredBytes: 0,
+  };
+
+  private opts: SnapshotApplyOptions;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private tickBusy = false;
+  private closed = false;
+  private closing = false;
+  private lastLeaseRenewAt = 0;
+  private leaseTtlMs: number;
+  private walState: WalCaptureState = emptyWalState();
+  private stagedPages = new Map<number, Buffer>();
+  private stagedCommits = 0;
+  private stagedDbSize = 0;
+  private stagedFirstCaptureAt = 0;
+  private pendingCaptureMs = 0;
+  private queryPlans = new Map<string, { uses_index: number; explain_plan: string } | null>();
+  private startedAt = performance.now();
+
+  constructor(opts: SnapshotApplyOptions) {
+    if (!opts || !opts.localPath) throw new Error("SnapshotApplyDatabase requires localPath");
+    if (!opts.durableDir) throw new Error("SnapshotApplyDatabase requires durableDir");
+    this.opts = opts;
+    this.localPath = path.resolve(opts.localPath);
+    this.durableDir = path.resolve(opts.durableDir);
+    this.snapshotPath = path.join(this.durableDir, "snapshot.db");
+    this.patchesDir = path.join(this.durableDir, "patches");
+    this.statePath = path.join(this.durableDir, "state.json");
+    this.walPath = `${this.localPath}-wal`;
+    this.leaseTtlMs = Math.max(1000, opts.leaseTtlMs ?? 10000);
+    this.policy = { ...DEFAULT_POLICY, ...(opts.policy || {}) };
+  }
+
+  static async open(opts: SnapshotApplyOptions): Promise<SnapshotApplyDatabase> {
+    const db = new SnapshotApplyDatabase(opts);
+    await db.init();
+    return db;
+  }
+
+  async init(): Promise<void> {
+    fs.mkdirSync(path.dirname(this.localPath), { recursive: true });
+    fs.mkdirSync(this.durableDir, { recursive: true });
+    fs.mkdirSync(this.patchesDir, { recursive: true });
+    const runtimeCfg = this.opts.runtimeOps;
+    if (runtimeCfg !== false) {
+      const cfg = typeof runtimeCfg === "object" && runtimeCfg ? runtimeCfg : {};
+      if (cfg.enabled !== false) {
+        const dbPath = cfg.dbPath ?? path.join(path.dirname(this.localPath), "runtime-ops.db");
+        this.runtimeOps = new RuntimeOpsRecorder({
+          dbPath,
+          dbName: cfg.dbName ?? path.basename(this.localPath),
+          traceId: cfg.traceId,
+          exportPath: cfg.exportPath ?? null,
+          flushThreshold: cfg.flushThreshold,
+        });
+      }
+    }
+    const initT0 = performance.now();
+    const phases: ColdPhaseRec[] = [];
+    try {
+      this.lease = acquireLease(this.durableDir, {
+        token: this.opts.leaseToken,
+        ttlMs: this.leaseTtlMs,
+        takeover: !!this.opts.takeover,
+      });
+      this.lastLeaseRenewAt = Date.now();
+      this.coldPhase(phases, "lease_acquire", initT0, {
+        bottleneck: "metadata_rpc",
+        files: 2,
+        note: "single-writer lease on durable dir",
+      });
+
+      const tPolicy = performance.now();
+      let durablePolicy: Partial<PolicyConfig> | null = null;
+      try {
+        const snap = readJsonFile<{ policy?: Partial<PolicyConfig> }>(
+          path.join(this.durableDir, "policy.json"),
+        );
+        if (snap?.policy) durablePolicy = snap.policy;
+      } catch (e: any) {
+        if (e?.code !== "ENOENT") throw e;
+      }
+      this.policy = {
+        ...DEFAULT_POLICY,
+        ...(durablePolicy || {}),
+        ...(this.opts.policy || {}),
+      };
+      this.coldPhase(phases, "policy_load", tPolicy, {
+        bottleneck: "metadata_rpc",
+        files: 1,
+        note: durablePolicy ? "policy.json loaded" : "policy.json absent, defaults used",
+      });
+
+      const t0 = performance.now();
+      const hasDurable = fs.existsSync(this.statePath) && fs.existsSync(this.snapshotPath);
+      let coldBytes = 0;
+      if (hasDurable) {
+        this.restoreLocalFromDurable(t0, phases);
+        const tOpen = performance.now();
+        this.openLocalDb();
+        this.pageSize = this.state.page_size || 4096;
+        this.coldPhase(phases, "db_open", tOpen, {
+          bottleneck: "local_io",
+          note: "open local WAL hot DB",
+        });
+        if (this.opts.verifyRestore !== false) {
+          const tCheck = performance.now();
+          const row = this.db.driver.prepare("PRAGMA quick_check").get() as any;
+          const value = String(Object.values(row ?? {})[0] ?? "").toLowerCase();
+          if (value !== "ok") throw new Error(`snapshot restore quick_check failed: ${value}`);
+          this.coldPhase(phases, "quick_check", tCheck, {
+            bottleneck: "verify_cpu",
+            note: "PRAGMA quick_check on restored snapshot",
+          });
+        }
+        coldBytes = this.restoreInfo.bytes;
+        this.restoreInfo.elapsed_ms = performance.now() - t0;
+      } else {
+        // Bootstrap from an existing local DB or a fresh empty DB.
+        const hadLocal = fileSize(this.localPath) > 0;
+        const tOpen = performance.now();
+        this.openLocalDb();
+        this.coldPhase(phases, "local_open", tOpen, {
+          bottleneck: "local_io",
+          note: hadLocal ? "open existing local DB for bootstrap" : "create empty local DB",
+        });
+        const pageRow = this.db.driver.prepare("PRAGMA page_size").get() as any;
+        this.pageSize = Number(pageRow?.page_size ?? Object.values(pageRow ?? {})[0] ?? 4096);
+        const tCkpt = performance.now();
+        await this.db.checkpoint("TRUNCATE");
+        this.coldPhase(phases, "local_checkpoint", tCkpt, {
+          bottleneck: "local_fsync",
+          note: "PRAGMA wal_checkpoint(TRUNCATE) before bootstrap",
+        });
+        await this.db.close();
+        const tCopy = performance.now();
+        copyFileAtomic(this.localPath, this.snapshotPath);
+        this.coldPhase(phases, "import_snapshot", tCopy, {
+          bottleneck: "nfs_write",
+          bytes: fileSize(this.snapshotPath),
+          files: 1,
+          note: hadLocal ? "local DB -> durable snapshot.db" : "empty DB -> durable snapshot.db",
+        });
+        this.state = {
+          seq: 0,
+          db_size: fileSize(this.snapshotPath),
+          page_size: this.pageSize,
+          updated_at: new Date().toISOString(),
+        };
+        const tState = performance.now();
+        const stateText = JSON.stringify(this.state, null, 2) + "\n";
+        this.statsCounter.metadataBytes += Buffer.byteLength(stateText);
+        atomicWriteFile(this.statePath, stateText);
+        this.coldPhase(phases, "state_write", tState, {
+          bottleneck: "nfs_write",
+          files: 1,
+          note: "initial state.json",
+        });
+        const tOpen2 = performance.now();
+        this.openLocalDb();
+        this.coldPhase(phases, "db_open", tOpen2, {
+          bottleneck: "local_io",
+          note: "open local WAL hot DB",
+        });
+        this.restoreInfo = {
+          mode: "snapshot-apply",
+          source: hadLocal ? "local-import" : "empty",
+          bytes: fileSize(this.snapshotPath),
+          patches: 0,
+          recovered_patches: 0,
+          recovered_pages: 0,
+          recovered_bytes: 0,
+          elapsed_ms: performance.now() - t0,
+        };
+        coldBytes = this.restoreInfo.bytes;
+      }
+
+      const coldTotal = performance.now() - initT0;
+      if (this.runtimeOps) {
+        const opId = this.runtimeOps.recordOp({
+          trace_id: this.runtimeOps.bootId,
+          phase: "cold_start",
+          op_group: "startup",
+          op_name: "cold_start",
+          db_name: path.basename(this.localPath),
+          duration_ms: coldTotal,
+          bytes_read: coldBytes,
+          fsyncs: phases.filter(
+            (ph) => ph.bottleneck === "local_fsync" || ph.bottleneck === "nfs_write",
+          ).length,
+          status: "ok",
+        });
+        for (const ph of phases) {
+          this.runtimeOps.recordSpan(opId, {
+            span_kind: ph.phase,
+            source: "cold_start",
+            bytes: ph.bytes,
+            duration_ms: ph.duration_ms,
+            bottleneck: ph.bottleneck,
+            note: ph.note,
+          });
+        }
+      }
+
+      try {
+        writePolicySnapshot(this.durableDir, this.policy, "snapshot-apply init");
+      } catch {
+        // policy snapshot is advisory
+      }
+      this.walState = emptyWalState();
+      this.updateLocalUsage();
+      if (this.opts.autoStart !== false) {
+        const interval = Math.max(5, this.opts.tickIntervalMs ?? 20);
+        this.timer = setInterval(() => {
+          this.tick().catch((e: any) => {
+            this.lastError = `${e?.code || e?.name || "Error"}: ${e?.message || e}`;
+          });
+        }, interval);
+        (this.timer as any).unref?.();
+      }
+    } catch (e) {
+      try {
+        if (this.db && !this.closed) await this.db.close().catch(() => undefined);
+      } catch {
+        // ignore
+      }
+      try {
+        if (this.lease) releaseLease(this.durableDir, this.lease);
+      } catch {
+        // ignore
+      }
+      try {
+        this.runtimeOps?.close();
+      } catch {
+        // ignore
+      }
+      throw e;
+    }
+  }
+
+  private coldPhase(
+    phases: ColdPhaseRec[],
+    name: string,
+    t0: number,
+    extra: {
+      bottleneck: RuntimeBottleneck;
+      bytes?: number;
+      files?: number;
+      pages?: number;
+      note?: string;
+    },
+  ): void {
+    const duration = performance.now() - t0;
+    phases.push({ phase: name, duration_ms: duration, ...extra });
+    if (this.runtimeOps) {
+      this.runtimeOps.recordColdPhase({
+        boot_id: this.runtimeOps.bootId,
+        phase: name,
+        db_name: path.basename(this.localPath),
+        duration_ms: duration,
+        bytes: extra.bytes,
+        files: extra.files,
+        pages: extra.pages,
+        note: extra.note,
+      });
+    }
+  }
+
+  private openLocalDb(): void {
+    const pragmas: GroupPragmas = {
+      journalMode: "WAL",
+      synchronous: "NORMAL",
+      busyTimeoutMs: this.opts.busyTimeoutMs ?? 30000,
+      tempStore: "MEMORY",
+      cacheSizeKiB: this.opts.cacheSizeKiB ?? 16384,
+      foreignKeys: this.opts.foreignKeys,
+      extra: ["PRAGMA wal_autocheckpoint = 0;"],
+    };
+    this.db = new GroupCommitDatabase(this.localPath, {
+      windowMs: Math.max(0, this.policy.group_commit_window_ms),
+      maxBatch: Math.max(1, Math.floor(this.policy.group_commit_max_batch)),
+      pragmas,
+      driverOptions: this.opts.driverOptions,
+    });
+  }
+
+  private restoreLocalFromDurable(t0: number, phases: ColdPhaseRec[]): void {
+    this.state = readJsonFile<SnapshotApplyState>(this.statePath);
+    this.pageSize = this.state.page_size || 4096;
+    const tRecover = performance.now();
+    const recovered = this.recoverDurablePatches();
+    this.state = recovered.state;
+    const snapshotBytes = fileSize(this.snapshotPath);
+    this.coldPhase(phases, "recover_patches", tRecover, {
+      bottleneck: recovered.recovered_patches > 0 ? "nfs_read" : "metadata_rpc",
+      bytes: recovered.recovered_bytes,
+      files: listPatchFiles(this.patchesDir).length,
+      pages: recovered.recovered_pages,
+      note:
+        recovered.recovered_patches > 0
+          ? `replayed ${recovered.recovered_patches} pending patch(es) onto snapshot.db`
+          : "no pending patches",
+    });
+    const tCopy = performance.now();
+    unlinkQuiet(this.localPath);
+    unlinkQuiet(`${this.localPath}-wal`);
+    unlinkQuiet(`${this.localPath}-shm`);
+    unlinkQuiet(`${this.localPath}-journal`);
+    copyFileAtomic(this.snapshotPath, this.localPath);
+    this.coldPhase(phases, "local_copy", tCopy, {
+      bottleneck: "nfs_read",
+      bytes: snapshotBytes,
+      files: 1,
+      pages: Math.ceil(snapshotBytes / this.pageSize),
+      note: "snapshot.db -> local hot DB",
+    });
+    this.restoreInfo = {
+      mode: "snapshot-apply",
+      source: "durable",
+      bytes: snapshotBytes,
+      patches: listPatchFiles(this.patchesDir).length,
+      recovered_patches: recovered.recovered_patches,
+      recovered_pages: recovered.recovered_pages,
+      recovered_bytes: recovered.recovered_bytes,
+      elapsed_ms: performance.now() - t0,
+    };
+  }
+
+  private recoverDurablePatches(): {
+    state: SnapshotApplyState;
+    recovered_patches: number;
+    recovered_pages: number;
+    recovered_bytes: number;
+  } {
+    let state = readJsonFile<SnapshotApplyState>(this.statePath);
+    if (!Number.isFinite(state.seq)) state.seq = 0;
+    if (!Number.isFinite(state.page_size) || state.page_size <= 0) state.page_size = 4096;
+    let recoveredPatches = 0;
+    let recoveredPages = 0;
+    let recoveredBytes = 0;
+    for (const patch of listPatchFiles(this.patchesDir)) {
+      if (patch.seq <= state.seq) continue;
+      const buf = fs.readFileSync(patch.file);
+      const decoded = decodeDeltaSegment(buf, state.page_size);
+      recoveredBytes += applyPagesToSnapshot(
+        this.snapshotPath,
+        decoded.meta.dbSize,
+        decoded.pages,
+        decoded.meta.pageSize,
+      );
+      recoveredPages += decoded.meta.pageCount;
+      recoveredPatches++;
+      state = {
+        seq: patch.seq,
+        db_size: decoded.meta.dbSize,
+        page_size: decoded.meta.pageSize,
+        updated_at: new Date().toISOString(),
+      };
+      atomicWriteFile(this.statePath, JSON.stringify(state, null, 2) + "\n");
+    }
+    this.statsCounter.recoveredPatches += recoveredPatches;
+    this.statsCounter.recoveredPages += recoveredPages;
+    this.statsCounter.recoveredBytes += recoveredBytes;
+    this.statsCounter.prunedPatches += pruneAppliedPatches(this.patchesDir, state.seq, 1);
+    return {
+      state,
+      recovered_patches: recoveredPatches,
+      recovered_pages: recoveredPages,
+      recovered_bytes: recoveredBytes,
+    };
+  }
+
+  async write<T>(fn: (tx: any) => T, meta?: SnapshotApplyOpMeta): Promise<T> {
+    if (this.closed || this.closing) throw new Error("SnapshotApplyDatabase is closed");
+    const t0 = performance.now();
+    try {
+      if (this.backpressured) await this.drainLocalPressure();
+      const res = await this.db.write(fn);
+      if (this.runtimeOps) {
+        const duration = performance.now() - t0;
+        const opId = this.runtimeOps.recordOp({
+          phase: meta?.phase ?? "steady",
+          op_group: meta?.op_group ?? "turn_write",
+          op_name: meta?.op_name ?? "write",
+          duration_ms: duration,
+          sql_text: meta?.sql_text ?? null,
+          rows_returned: Number((res as any)?.changes ?? 0),
+          status: "ok",
+        });
+        this.runtimeOps.recordSpan(opId, {
+          span_kind: "group_commit",
+          source: "local_file",
+          duration_ms: duration,
+          bottleneck: "local_fsync",
+          note: "write committed via GroupCommitDatabase WAL+NORMAL",
+        });
+      }
+      return res;
+    } catch (e: any) {
+      if (this.runtimeOps) {
+        this.runtimeOps.recordOp({
+          phase: meta?.phase ?? "steady",
+          op_group: meta?.op_group ?? "turn_write",
+          op_name: meta?.op_name ?? "write",
+          duration_ms: performance.now() - t0,
+          sql_text: meta?.sql_text ?? null,
+          status: "error",
+          error: `${e?.code || e?.name || "Error"}: ${e?.message || e}`,
+        });
+      }
+      throw e;
+    }
+  }
+
+  async read<T>(fn: (tx: any) => T, meta?: SnapshotApplyOpMeta): Promise<T> {
+    if (this.closed || this.closing) throw new Error("SnapshotApplyDatabase is closed");
+    const t0 = performance.now();
+    try {
+      const res = await this.db.read(fn);
+      if (this.runtimeOps) {
+        const duration = performance.now() - t0;
+        const rowsReturned = Array.isArray(res) ? res.length : res === null || res === undefined ? 0 : 1;
+        const opName = meta?.op_name ?? "read";
+        const opId = this.runtimeOps.recordOp({
+          phase: meta?.phase ?? "steady",
+          op_group: meta?.op_group ?? "history_read",
+          op_name: opName,
+          duration_ms: duration,
+          sql_text: meta?.sql_text ?? null,
+          rows_returned: rowsReturned,
+          status: "ok",
+        });
+        let bottleneck: RuntimeBottleneck = "local_io";
+        let planNote: string | null = null;
+        if (meta?.sql_text) {
+          const plan = this.queryPlanFor(meta.sql_text);
+          if (plan) {
+            planNote = plan.explain_plan;
+            const upper = plan.explain_plan.toUpperCase();
+            if (plan.uses_index === 0) bottleneck = "sql_scan";
+            else if (upper.includes("TEMP B-TREE")) bottleneck = "temp_sort";
+            else if (plan.uses_index === 1) bottleneck = "sql_table_lookup";
+            else bottleneck = "sql_index_lookup";
+            this.runtimeOps.recordQueryPlanResult(meta.sql_text, plan, rowsReturned, duration);
+          }
+        }
+        this.runtimeOps.recordSpan(opId, {
+          span_kind: bottleneck === "sql_scan" || bottleneck === "temp_sort" ? "sql_scan" : "sql_exec",
+          source: "local_file",
+          duration_ms: duration,
+          bottleneck,
+          note: planNote,
+        });
+      }
+      return res;
+    } catch (e: any) {
+      if (this.runtimeOps) {
+        this.runtimeOps.recordOp({
+          phase: meta?.phase ?? "steady",
+          op_group: meta?.op_group ?? "history_read",
+          op_name: meta?.op_name ?? "read",
+          duration_ms: performance.now() - t0,
+          sql_text: meta?.sql_text ?? null,
+          status: "error",
+          error: `${e?.code || e?.name || "Error"}: ${e?.message || e}`,
+        });
+      }
+      throw e;
+    }
+  }
+
+  private queryPlanFor(sql: string): { uses_index: number; explain_plan: string } | null {
+    if (this.queryPlans.has(sql)) return this.queryPlans.get(sql) ?? null;
+    let classified: { uses_index: number; explain_plan: string } | null = null;
+    try {
+      const stmt = this.db.driver.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+      const placeholderCount = (sql.match(/\?/g) || []).length;
+      const rows = placeholderCount > 0 ? stmt.all(...Array(placeholderCount).fill(null)) : stmt.all();
+      classified = classifyQueryPlan(rows);
+    } catch {
+      classified = null;
+    }
+    this.queryPlans.set(sql, classified);
+    return classified;
+  }
+
+  private renewLeaseIfNeeded(force = false): void {
+    const now = Date.now();
+    if (!force && now - this.lastLeaseRenewAt < Math.max(200, Math.floor(this.leaseTtlMs / 3))) return;
+    const res = renewLease(this.durableDir, this.lease, this.leaseTtlMs);
+    if (!res.ok) {
+      this.fenced = true;
+      const err = new Error(`lease lost: ${res.reason}`);
+      (err as any).code = "ERR_FENCED";
+      (err as any).reason = res.reason;
+      throw err;
+    }
+    this.lastLeaseRenewAt = now;
+  }
+
+  private checkFence(): void {
+    const chk = verifyFence(this.durableDir, this.lease);
+    if (!chk.ok) {
+      this.fenced = true;
+      const err = new Error(`lease lost: ${chk.reason}`);
+      (err as any).code = "ERR_FENCED";
+      (err as any).reason = chk.reason;
+      throw err;
+    }
+  }
+
+  private stagedEstimatedBytes(): number {
+    return estimatePatchBytes(this.stagedPages.size, this.pageSize);
+  }
+
+  private captureOnce(): boolean {
+    if (this.fenced) return false;
+    const maxPages = Math.max(1, Math.floor(this.policy.max_delta_pages));
+    const maxBytes = Math.max(this.pageSize, Math.floor(this.policy.max_delta_bytes));
+    const remainingPages = Math.max(1, maxPages - this.stagedPages.size);
+    const remainingBytes = Math.max(this.pageSize, maxBytes - this.stagedEstimatedBytes());
+    const tCapture = performance.now();
+    const res = captureWalChanges(this.walPath, this.walState, {
+      maxPages: remainingPages,
+      maxBytes: remainingBytes,
+    });
+    const captureMs = performance.now() - tCapture;
+    this.walState = res.state;
+    if (res.chainReset) this.statsCounter.chainResets++;
+    if (res.pages.size === 0 && res.dbSizeBytes === 0 && res.commits === 0) return false;
+    this.pendingCaptureMs += captureMs;
+    if (this.stagedFirstCaptureAt === 0) this.stagedFirstCaptureAt = Date.now();
+    for (const [pgno, page] of res.pages) this.stagedPages.set(pgno, page);
+    this.stagedCommits += res.commits;
+    this.statsCounter.capturedCommits += res.commits;
+    this.statsCounter.walFramesCaptured += res.frames;
+    if (res.dbSizeBytes > 0) this.stagedDbSize = res.dbSizeBytes;
+    return true;
+  }
+
+  private flushPatch(): boolean {
+    if (this.stagedPages.size === 0) return false;
+    this.checkFence();
+    const tFlush = performance.now();
+    const captureMs = this.pendingCaptureMs;
+    const pages = this.stagedPages;
+    const dbSize = this.stagedDbSize > 0 ? this.stagedDbSize : this.state.db_size;
+    const seq = this.state.seq + 1;
+    const tEncode = performance.now();
+    const buf = encodeDeltaSegment(this.pageSize, dbSize, pages);
+    const encodeMs = performance.now() - tEncode;
+    const file = path.join(this.patchesDir, patchFileName(seq));
+    const tJournal = performance.now();
+    atomicWriteFile(file, buf);
+    const journalMs = performance.now() - tJournal;
+    this.statsCounter.patchesWritten++;
+    this.statsCounter.patchJournalBytes += buf.length;
+    this.statsCounter.pagesApplied += pages.size;
+
+    const tApply = performance.now();
+    const applyBytes = applyPagesToSnapshot(this.snapshotPath, dbSize, pages, this.pageSize);
+    const applyMs = performance.now() - tApply;
+    this.statsCounter.snapshotApplyBytes += applyBytes;
+    const nextState: SnapshotApplyState = {
+      seq,
+      db_size: dbSize,
+      page_size: this.pageSize,
+      updated_at: new Date().toISOString(),
+    };
+    const stateText = JSON.stringify(nextState, null, 2) + "\n";
+    const tState = performance.now();
+    atomicWriteFile(this.statePath, stateText);
+    const stateMs = performance.now() - tState;
+    this.statsCounter.metadataBytes += Buffer.byteLength(stateText);
+    this.state = nextState;
+    const tPrune = performance.now();
+    this.statsCounter.prunedPatches += pruneAppliedPatches(this.patchesDir, this.state.seq, 1);
+    const pruneMs = performance.now() - tPrune;
+    const flushMs = performance.now() - tFlush + captureMs;
+    if (this.runtimeOps) {
+      const written = buf.length + applyBytes + Buffer.byteLength(stateText);
+      const opId = this.runtimeOps.recordOp({
+        phase: "steady",
+        op_group: "maintenance",
+        op_name: "patch_apply",
+        duration_ms: flushMs,
+        bytes_written: written,
+        pages_read: pages.size,
+        pages_missed: pages.size,
+        nfs_writes: 3,
+        nfs_bytes: written,
+        fsyncs: 4,
+        status: "ok",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "wal_capture",
+        source: "local_file",
+        duration_ms: captureMs,
+        bottleneck: "local_io",
+        note: `${pages.size} distinct page(s) coalesced from committed WAL frames`,
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "delta_encode",
+        source: "local_file",
+        duration_ms: encodeMs,
+        bottleneck: "local_io",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "journal_write",
+        source: "nfs",
+        bytes: buf.length,
+        duration_ms: journalMs,
+        bottleneck: "nfs_write",
+        note: `patch-${seq} atomic write + fsync + rename`,
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "snapshot_apply",
+        source: "nfs",
+        bytes: applyBytes,
+        duration_ms: applyMs,
+        bottleneck: "nfs_write",
+        note: "pwrite changed pages into snapshot.db + fsync",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "state_write",
+        source: "nfs",
+        bytes: Buffer.byteLength(stateText),
+        duration_ms: stateMs,
+        bottleneck: "nfs_write",
+        note: "atomic state.json advance",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "patch_prune",
+        source: "nfs",
+        duration_ms: pruneMs,
+        bottleneck: "metadata_rpc",
+      });
+    }
+    this.pendingCaptureMs = 0;
+
+    this.stagedPages = new Map();
+    this.stagedCommits = 0;
+    this.stagedDbSize = 0;
+    this.stagedFirstCaptureAt = 0;
+    this.updateLocalUsage();
+    return true;
+  }
+
+  private captureUntilStopped(forceFlush: boolean): number {
+    let flushed = 0;
+    for (let i = 0; i < 4096; i++) {
+      const progressed = this.captureOnce();
+      const stagedBytes = this.stagedEstimatedBytes();
+      if (
+        this.stagedPages.size >= Math.max(1, Math.floor(this.policy.max_delta_pages)) ||
+        stagedBytes >= Math.max(this.pageSize, Math.floor(this.policy.max_delta_bytes))
+      ) {
+        if (this.flushPatch()) flushed++;
+        if (!progressed) continue;
+      }
+      if (!progressed) break;
+    }
+    if (forceFlush && this.stagedPages.size > 0) {
+      if (this.flushPatch()) flushed++;
+    }
+    return flushed;
+  }
+
+  private updateLocalUsage(): void {
+    const hotBytes = fileAllocatedBytes(this.localPath);
+    const walBytes = fileSize(this.walPath);
+    const stagedBytes = this.stagedEstimatedBytes();
+    const usedBytes = hotBytes + walBytes + stagedBytes;
+    const limitBytes = Math.max(0, Math.floor(this.policy.local_storage_limit_bytes));
+    const pressure = limitBytes > 0 ? usedBytes / limitBytes : 0;
+    this.usage = {
+      hotBytes,
+      walBytes,
+      stagedBytes,
+      usedBytes,
+      limitBytes,
+      pressure,
+      dbLogicalBytes: this.state?.db_size ?? 0,
+    };
+    if (pressure >= 0.95) this.backpressured = true;
+    else if (pressure <= this.policy.local_low_water_ratio) this.backpressured = false;
+  }
+
+  private async checkpointLocal(): Promise<void> {
+    // Drain every committed WAL frame before truncating the WAL.
+    const t0 = performance.now();
+    await this.db.flush();
+    this.renewLeaseIfNeeded();
+    this.captureUntilStopped(true);
+    this.updateLocalUsage();
+    this.lastCheckpoint = await this.db.checkpoint("TRUNCATE");
+    this.statsCounter.checkpoints++;
+    this.updateLocalUsage();
+    if (this.runtimeOps) {
+      const duration = performance.now() - t0;
+      const opId = this.runtimeOps.recordOp({
+        phase: "steady",
+        op_group: "maintenance",
+        op_name: "local_checkpoint",
+        duration_ms: duration,
+        fsyncs: 2,
+        status: "ok",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "local_fsync",
+        source: "local_file",
+        duration_ms: duration,
+        bottleneck: "local_fsync",
+        note: "PRAGMA wal_checkpoint(TRUNCATE)",
+      });
+    }
+  }
+
+  private async handleLocalPressure(): Promise<void> {
+    this.updateLocalUsage();
+    const high = this.policy.local_high_water_ratio;
+    if (
+      this.usage.limitBytes > 0 &&
+      this.usage.pressure >= high &&
+      (this.usage.walBytes > 0 || this.usage.pressure >= 0.8)
+    ) {
+      await this.checkpointLocal();
+    }
+  }
+
+  private async drainLocalPressure(): Promise<void> {
+    await this.flush();
+    await this.handleLocalPressure();
+    if (this.usage.pressure >= 0.95) {
+      const err = new Error(
+        `local storage budget exhausted (used=${this.usage.usedBytes} limit=${this.usage.limitBytes}, mode=snapshot-apply)`,
+      );
+      (err as any).code = "ERR_LOCAL_STORAGE_LIMIT";
+      throw err;
+    }
+    this.backpressured = false;
+  }
+
+  async tick(): Promise<void> {
+    if (this.closed || this.closing || this.tickBusy) return;
+    this.tickBusy = true;
+    try {
+      if (this.fenced) return;
+      this.renewLeaseIfNeeded();
+      // Capture committed frames; flush at thresholds, elapsed window, or high pressure.
+      for (let i = 0; i < 16; i++) {
+        const progressed = this.captureOnce();
+        const stagedBytes = this.stagedEstimatedBytes();
+        const elapsed = this.stagedFirstCaptureAt ? Date.now() - this.stagedFirstCaptureAt : 0;
+        const pressure =
+          this.policy.local_storage_limit_bytes > 0
+            ? this.localUsageNow().usedBytes / this.policy.local_storage_limit_bytes
+            : 0;
+        if (
+          this.stagedPages.size >= Math.max(1, Math.floor(this.policy.max_delta_pages)) ||
+          stagedBytes >= Math.max(this.pageSize, Math.floor(this.policy.max_delta_bytes)) ||
+          (this.stagedPages.size > 0 &&
+            (elapsed >= this.policy.delta_flush_interval_ms ||
+              pressure >= this.policy.local_high_water_ratio))
+        ) {
+          this.flushPatch();
+        }
+        if (!progressed) break;
+      }
+      this.updateLocalUsage();
+      if (this.usage.pressure >= this.policy.local_high_water_ratio) await this.handleLocalPressure();
+      if (this.backpressured) await this.drainLocalPressure();
+    } catch (e: any) {
+      this.lastError = `${e?.code || e?.name || "Error"}: ${e?.message || e}`;
+      if (e?.code === "ERR_FENCED") this.fenced = true;
+    } finally {
+      this.tickBusy = false;
+    }
+  }
+
+  private localUsageNow(): SnapshotApplyUsage {
+    const hotBytes = fileAllocatedBytes(this.localPath);
+    const walBytes = fileSize(this.walPath);
+    const stagedBytes = this.stagedEstimatedBytes();
+    const usedBytes = hotBytes + walBytes + stagedBytes;
+    const limitBytes = Math.max(0, Math.floor(this.policy.local_storage_limit_bytes));
+    return {
+      hotBytes,
+      walBytes,
+      stagedBytes,
+      usedBytes,
+      limitBytes,
+      pressure: limitBytes > 0 ? usedBytes / limitBytes : 0,
+      dbLogicalBytes: this.state?.db_size ?? 0,
+    };
+  }
+
+  /** Force capture + apply of all committed WAL frames. */
+  async flush(): Promise<void> {
+    if (this.closed) return;
+    await this.db.flush();
+    this.renewLeaseIfNeeded();
+    this.captureUntilStopped(true);
+    this.updateLocalUsage();
+  }
+
+  /** Apply a policy override at runtime (for external controllers/tests). */
+  updatePolicy(next: Partial<PolicyConfig>): void {
+    this.policy = { ...this.policy, ...next };
+    this.db.updateBatching({
+      windowMs: Math.max(0, this.policy.group_commit_window_ms),
+      maxBatch: Math.max(1, Math.floor(this.policy.group_commit_max_batch)),
+    });
+  }
+
+  stats(): any {
+    const group = this.db.stats();
+    this.lastGroupStats = group;
+    return {
+      strategy: "snapshot-apply",
+      counters: { ...this.statsCounter },
+      groupCommit: group,
+      policy: this.policy,
+      usage: this.usage,
+      state: this.state,
+      restoreInfo: this.restoreInfo,
+      lastCheckpoint: this.lastCheckpoint,
+      lastError: this.lastError,
+      backpressured: this.backpressured,
+      fenced: this.fenced,
+      uptime_ms: performance.now() - this.startedAt,
+    };
+  }
+
+  getState(): SnapshotApplyState {
+    return { ...this.state };
+  }
+
+  /** Aggregate recorded runtime ops with bottleneck attribution. */
+  runtimeOpsSummary(exportFile?: string | null): RuntimeOpsSummary {
+    if (!this.runtimeOps) throw new Error("runtime ops recording is disabled");
+    return this.runtimeOps.exportSummary(exportFile);
+  }
+
+  /** Dominant bottleneck breakdown for one op name (optionally per phase). */
+  runtimeOpsRootCause(opName: string, phase?: string) {
+    if (!this.runtimeOps) throw new Error("runtime ops recording is disabled");
+    return this.runtimeOps.rootCause(opName, phase);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    if (this.closing) return;
+    this.closing = true;
+    const tClose = performance.now();
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    try {
+      if (!this.fenced) await this.flush();
+    } finally {
+      try {
+        if (this.db) await this.db.close();
+      } finally {
+        try {
+          if (this.lease) releaseLease(this.durableDir, this.lease);
+        } catch {
+          // ignore release failure during close
+        }
+        try {
+          if (this.runtimeOps) {
+            this.runtimeOps.recordOp({
+              phase: "steady",
+              op_group: "maintenance",
+              op_name: "close",
+              duration_ms: performance.now() - tClose,
+              status: "ok",
+            });
+            this.runtimeOps.close();
+          }
+        } catch {
+          // metrics export failure must not mask close
+        }
+        this.closed = true;
+      }
+    }
+  }
+}
+
+export async function openSnapshotApplyDatabase(
+  opts: SnapshotApplyOptions,
+): Promise<SnapshotApplyDatabase> {
+  return SnapshotApplyDatabase.open(opts);
+}
+
+export function listPatchFiles(patchesDir: string): Array<{ seq: number; file: string; bytes: number }> {
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(patchesDir);
+  } catch {
+    return [];
+  }
+  const out: Array<{ seq: number; file: string; bytes: number }> = [];
+  for (const name of names) {
+    const m = /^patch-(\d+)\.dsp$/.exec(name);
+    if (!m) continue;
+    const file = path.join(patchesDir, name);
+    out.push({ seq: Number(m[1]), file, bytes: fileSize(file) });
+  }
+  out.sort((a, b) => a.seq - b.seq);
+  return out;
+}
+
+export function pruneAppliedPatches(patchesDir: string, appliedSeq: number, keep = 1): number {
+  const applied = listPatchFiles(patchesDir).filter((p) => p.seq <= appliedSeq);
+  let deleted = 0;
+  for (const p of applied.slice(0, Math.max(0, applied.length - keep))) {
+    try {
+      fs.rmSync(p.file, { force: true });
+      deleted++;
+    } catch {
+      // ignore
+    }
+  }
+  if (deleted > 0) fsyncDir(patchesDir);
+  return deleted;
+}
+

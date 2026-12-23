@@ -11,6 +11,7 @@ SQLite loadable VFS extension and validation toolkit for **SQLite on network-bac
 - **Optional `syncfs(2)` group commit** across multiple databases in one process (disabled by default; evaluate on the target storage first).
 - **Optional cold-journal cache for `PERSIST`** (`journal_cache=1`, disabled by default): under the single-writer assumption, skips repeated NFS hot-journal probes once the VFS has observed the retained `-journal` header is zeroed.
 - **DeltaStream incremental replication layer** (`drivers/ts-sqlite/src/deltastream/`): page-level WAL deltas, incremental group commit + timed manifest sync to replace periodic full snapshots, plus statistics-table-driven hot/cold virtual sharding, bounded page-cache reference and incremental compaction. On the 2026-12-22 benchmark workload it writes **63.96× fewer durable bytes** than periodic full snapshots (write amplification 154.26× → 2.41×); see [`docs/deltastream.md`](docs/deltastream.md).
+- **Snapshot-apply strategy + runtime-ops root-cause tables** (`SnapshotApplyDatabase` async and `SnapshotApplySyncDatabase` for OpenClaw's synchronous `DatabaseSync` call sites): local hot WAL DB + patch-ahead journal + in-place page writes to a materialized `snapshot.db` on the PVC, idempotent crash replay, single-writer lease fencing, zero compaction; an OpenClaw-shaped k3s cross-node NFS run measured 948.1 turns/s (13.9× the same-run stock 68.4), 23.25 ms state cold restore for a 2.01 MB snapshot, exact 725 sessions / 14,590 messages with `integrity_check=ok`. `runtime_ops` / `runtime_op_spans` / `cold_start_phases` / `query_plan_stats` attribute cold start, history reads and patch apply to concrete bottlenecks; see [`docs/validation-report.md`](docs/validation-report.md) §15 and [`docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md`](docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md).
 
 The repository also ships **measured validation results**, crash/integrity tests, a Kubernetes PVC usage guide, a migration runbook, and an **OpenClaw 2.x SQLite migration example**.
 
@@ -37,9 +38,10 @@ sqlite-netvfs/
 │  ├─ migration-runbook.md         # safe switch / migration / rollback checklist
 │  ├─ validation-report.md         # measured results and H1-H14 coverage
 │  ├─ deltastream.md               # incremental delta stream, cold-load research, extension pushdown plan
+│  ├─ runtime-ops-and-index-layer.md # runtime-ops tables, slow root-cause tracing, index-layer plan
 │  ├─ data-guarantees.md           # what is verified, what is not
 │  ├─ nfs-lab.md                   # reproduce the NFSv4.2 test endpoint with Docker
-│  └─ zh-CN/                       # Chinese translations of the docs
+│  └─ zh-CN/                       # Chinese translations (plus sqlite-netvfs-adoption-validation-v2.md)
 └─ examples/
    ├─ python_open.py
    ├─ k8s/                         # generic PVC manifests (RWO, RWX NFS, local-hot)

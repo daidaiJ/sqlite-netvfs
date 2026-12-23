@@ -23,6 +23,36 @@ export {
   type VfsStats,
 } from "./deltastream/delta-stream.ts";
 export {
+  SnapshotApplyDatabase,
+  openSnapshotApplyDatabase,
+  listPatchFiles,
+  pruneAppliedPatches,
+  type SnapshotApplyOptions,
+  type SnapshotApplyOpMeta,
+  type SnapshotApplyRuntimeOpsOptions,
+  type SnapshotApplyState,
+  type SnapshotApplyRestoreInfo,
+  type SnapshotApplyUsage,
+} from "./deltastream/snapshot-apply.ts";
+export {
+  SnapshotApplySyncDatabase,
+  openSnapshotApplyDatabaseSync,
+  type SnapshotApplySyncOptions,
+} from "./deltastream/snapshot-apply-sync.ts";
+export {
+  RuntimeOpsRecorder,
+  openRuntimeOpsRecorder,
+  classifyQueryPlan,
+  explainQueryPlan,
+  type ColdPhaseInput,
+  type RuntimeBottleneck,
+  type RuntimeOpInput,
+  type RuntimeOpsOptions,
+  type RuntimeOpsSummary,
+  type RuntimePhase,
+  type RuntimeSpanInput,
+} from "./deltastream/runtime-ops.ts";
+export {
   DEFAULT_POLICY,
   type DeltaStreamMode,
   type Manifest,
@@ -48,7 +78,9 @@ export {
   resolveOpenClawJournalPolicy,
   openOpenClawDatabaseSync,
   openOpenClawGroupCommitDatabase,
+  openOpenClawSnapshotApplyDatabaseSync,
   type OpenClawAdapterOptions,
+  type OpenClawSnapshotApplyAdapterOptions,
   type OpenClawJournalPolicy,
   type StorageKind,
 } from "./openclaw-adapter.ts";

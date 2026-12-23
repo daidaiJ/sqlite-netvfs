@@ -2,12 +2,13 @@
 
 [English](README.md) | **简体中文**
 
-面向 OpenClaw 风格 `node:sqlite`（`DatabaseSync`）负载的可选 TypeScript SQLite 驱动层，用于网络存储 PVC。它组合四项相互独立的能力：
+面向 OpenClaw 风格 `node:sqlite`（`DatabaseSync`）负载的可选 TypeScript SQLite 驱动层，用于网络存储 PVC。它组合五项相互独立的能力：
 
 1. **兼容 OpenClaw 的同步门面**：`openOpenClawDatabaseSync()` 按与 OpenClaw 相同的文件系统策略配置连接（本地 → `WAL+NORMAL`，共享文件系统 → `DELETE` 或 `PERSIST` + `FULL`，SSHFS 直接拒绝），返回与 `DatabaseSync` 同形的对象。
 2. **内联 `netvfs.so`**：传入 `netvfs` 选项后以 `file:<path>?vfs=netvfs` 打开，在同一连接内加载 C 扩展，并通过 SQL 暴露计数器与可选的 `group=1` 配置。
 3. **驱动层组提交**：`openOpenClawGroupCommitDatabase()` / `GroupCommitDatabase` 把并发的 `write()`/`transaction()` 回调合并进一个 SQLite 事务、一次 `COMMIT`（`synchronous=FULL` 下合并为一组 fsync）。
 4. **DeltaStream 增量同步（`src/deltastream/`）**：本地热 SQLite + 页级 WAL delta + 共享目录定时 manifest 发布，替代定时全量快照；包含增量组提交、统计表驱动的冷热虚拟分片、启动预取规划与增量 compaction。基准负载下写入共享目录的字节比定时全量快照少 **63.96×**（写放大 154.26× → 2.41×）。详见 [`../../docs/zh-CN/deltastream.md`](../../docs/zh-CN/deltastream.md)。
+5. **Snapshot-apply 策略（`SnapshotApplyDatabase`，以及面向 OpenClaw `DatabaseSync` 调用点的同步 `SnapshotApplySyncDatabase`）**：本地热 WAL 库 + patch-ahead 日志 + 页级原地写入共享目录上物化的 `snapshot.db`，支持幂等崩溃重放与单写者租约 fencing，无 shard 重组、无 compaction。实例内部把 `runtime_ops`、`runtime_op_spans`、`cold_start_phases`、`query_plan_stats` 写入本地统计库，并把冷启动/历史查询慢归因到瓶颈（`nfs_read`、`nfs_write`、`metadata_rpc`、`local_fsync`、`sql_scan`、`sql_table_lookup`、`sql_index_lookup`、`temp_sort` 等）。同步门面直接包 `SqliteDriver`，提供与 `DatabaseSync` 同形的 `prepare/exec` 接口，并自动归类被代理的语句。
 
 无外部运行时依赖：使用 Node 内置 `node:sqlite`（Node 24+；已在 Node 24.14.0、SQLite 3.51.2 验证）。源码是可擦除 TypeScript，Node 24 可直接运行（更老的 Node 22.6+ 可加 `--experimental-strip-types`）。
 
@@ -28,6 +29,8 @@ import {
   GroupCommitDatabase,
   openOpenClawDatabaseSync,
   openOpenClawGroupCommitDatabase,
+  openOpenClawSnapshotApplyDatabaseSync,
+  openSnapshotApplyDatabase,
 } from "sqlite-netvfs-driver";
 
 // 1) 同步 drop-in，替换 OpenClaw 的 new DatabaseSync(path):
@@ -59,7 +62,61 @@ await Promise.all([
 await gc.flush();
 console.log(gc.stats());              // { batches, commits, ops, avgBatchSize, ... }
 await gc.close();
+
+// 4) Snapshot-apply 策略：本地热库 + 持久化 snapshot.db + patch-ahead 日志:
+const sdb = await openSnapshotApplyDatabase({
+  localPath: "/hot/openclaw/state.db",
+  durableDir: "/pvc/openclaw/dsvfs",
+  policy: {
+    group_commit_window_ms: 5,
+    delta_flush_interval_ms: 100,
+    local_storage_limit_bytes: 10 * 1024 * 1024,
+  },
+  runtimeOps: {
+    dbPath: "/hot/openclaw/runtime-ops.db",
+    exportPath: "/pvc/openclaw/runtime-ops-summary.json",
+  },
+});
+await sdb.write((tx: any) =>
+  tx.run("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)", 1, Date.now(), "user", "hi"),
+);
+await sdb.flush();
+await sdb.read(
+  (tx: any) => tx.all("SELECT id, ts, role, content FROM messages WHERE session_id = ? ORDER BY ts DESC LIMIT 50", 1),
+  {
+    phase: "warm",
+    op_group: "history_read",
+    op_name: "query_session_last50",
+    sql_text: "SELECT id, ts, role, content FROM messages WHERE session_id = ? ORDER BY ts DESC LIMIT 50",
+  },
+);
+console.log(sdb.runtimeOpsRootCause("query_session_last50")); // { dominant, breakdown: [...] }
+console.log(sdb.runtimeOpsSummary());                         // { ops, bottlenecks, cold_start, query_plans, root_causes }
+await sdb.close();
+
+// 5) 面向 OpenClaw DatabaseSync 调用点的同步 SnapshotApply 门面:
+const sdbSync = openOpenClawSnapshotApplyDatabaseSync(
+  "/hot/openclaw/state.db",
+  "/pvc/openclaw/state",
+  {
+    storageKind: "shared_network",
+    tickIntervalMs: 20,
+    runtimeOps: { dbPath: "/hot/openclaw/runtime-ops.db" },
+  },
+);
+sdbSync.prepare("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)").run(
+  1,
+  Date.now(),
+  "user",
+  "hi",
+);
+sdbSync.flush(); // 强制 WAL 捕获 + patch 应用；close() 也会冲刷
+console.log(sdbSync.prepare("SELECT COUNT(*) AS n FROM messages").get());
+console.log(sdbSync.runtimeOpsRootCause("query_recent_sessions"));
+sdbSync.close();
 ```
+
+`SnapshotApplyDatabase` / `SnapshotApplySyncDatabase` 的持久化布局：`snapshot.db`（单文件物化 SQLite 快照）、`patches/patch-NNNNNNNN.dsp`（页 delta + CRC）、`state.json`（`{ seq, db_size, page_size, updated_at }`）、`policy.json`，以及单写者租约 `owner.json`/`leases/`。冷启动先幂等重放 `seq > state.seq` 的 pending patch，再把 `snapshot.db` 拷贝到 `localPath` 并执行 `PRAGMA quick_check`。`write()`/`read()` 支持可选的 `SnapshotApplyOpMeta`（`phase`、`op_group`、`op_name`、`sql_text`），让运行时统计与查询计划带上调用方语义。同步门面在构造函数内完成冷恢复与 `quick_check`，并由主线程后台定时器应用 patch（`flush()`/`close()` 强制触发）；完全不让出事件循环的循环会把 patch 推迟到 flush，若要去除事件循环阻塞需改用 worker thread/sidecar。
 
 ## 选项与 OpenClaw 策略
 
@@ -126,7 +183,7 @@ node bench/bench.ts --rounds 100 --writers 8 --window-ms 2 --max-batch 64 \
 
 ## OpenClaw 风格端到端负载
 
-`bench/openclaw-e2e.ts` 在跨节点 k3s NFSv4.2 PVC 上模拟 OpenClaw SQLite 模式：共享 `state.db`（`sessions`、`messages`、`meta`）+ 4 个 per-agent DB（`memory`、`agent_state`），初始 800 个会话 × 20 条消息。计时阶段：启动（打开 5 个库 + `quick_check`）、历史读取（100 次最近会话列表 + 最近 50 条消息）、120 个 agent turn（每 turn 4 条 state 语句 + 2 条 agent 语句）、15 次历史删除（每事务删 5 个会话及其消息）。本地热库场景额外启动独立快照 sidecar 进程，每 250 ms 用 `VACUUM INTO` 把 5 个库快照到 NFS。全部场景以 `integrity_check=ok` 与精确行数校验结束。
+`bench/openclaw-e2e.ts` 在跨节点 k3s NFSv4.2 PVC 上模拟 OpenClaw SQLite 模式：共享 `state.db`（`sessions`、`messages`、`meta`）+ 4 个 per-agent DB（`memory`、`agent_state`），初始 800 个会话 × 20 条消息。计时阶段：启动（打开 5 个库 + `quick_check`）、历史读取（100 次最近会话列表 + 最近 50 条消息）、120 个 agent turn（每 turn 4 条 state 语句 + 2 条 agent 语句）、15 次历史删除（每事务删 5 个会话及其消息）。本地热库场景额外启动独立快照 sidecar 进程，每 250 ms 用 `VACUUM INTO` 把 5 个库快照到 NFS。`ported_snapshot_apply_sync` 场景把同一组同步 `DatabaseSync` 调用接到 `openOpenClawSnapshotApplyDatabaseSync`：`/hot` 本地 WAL 热库，`/pvc` 上持久化 `snapshot.db` + patch，seed 后删除 `/hot` 以测量真实冷恢复，并从门面收集耗时与 runtime ops。全部场景以 `integrity_check=ok` 与精确行数校验结束。
 
 主要结果：跨节点 k3s NFSv4.2 静态 PV（NFS 服务端在 Ubuntu `10.254.254.105`，Pod 固定调度在 CentOS worker `10.254.254.103`），Node 24.14.0、SQLite 3.51.2，**连续 8 次运行**（`bench/results/openclaw-e2e-k3s-crossnode-nfs-opt1.json`…`-opt8.json`，每次 9 个场景）。范围表示最小–最大；中位数与倍率均取同一组 8 次运行（基线中位 80.3 turns/s）。原版基线波动较大（34.3–114.6），倍率应视为近似值并结合范围阅读。
 
@@ -155,7 +212,8 @@ node bench/bench.ts --rounds 100 --writers 8 --window-ms 2 --max-batch 64 \
 - 该路径运行间波动大（主机/网络抖动），请报告中位数与范围。下方回环结果倍数不同，不能当作通用基线。
 - 新进程仍对每个库执行一次真实热 journal 探测；缓存由该进程内 VFS 观察到的 journal 读写在内存维护。`EXCLUSIVE` 与 `journal_cache` 均为单写者假设；每库多连接、快照 sidecar 或多主机时勿用。
 - 容器回环参考（同主机 Docker NFSv4.2，`bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`，3 次）：原版 13.6–14.8 turns/s、PERSIST 18.5–20.4、直连 NFS 全栈 245.0–261.6（约 17–19×）、本地热库 1,817.8–1,975.5（快照均值 88.9–113.1 ms / 最大 90.7–133.9 ms）。那里 PERSIST 读惩罚大得多，所以 `journal_cache` 帮助更明显；这些倍数属于特定环境。
-- 这是负载模拟，不是 OpenClaw 二进制实测；真实 `openclaw doctor`/Gateway 全链路仍属 H12。分层采纳与组合选型见 `../../docs/zh-CN/adoption-guide.md`，跨节点运行细节见 `../../docs/zh-CN/validation-report.md` §12。
+- **同一跨节点 PVC 上的同步 SnapshotApply**（`bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`，7 个场景单次顺序运行，Node 24.24.0 / SQLite 3.54.1）：948.1 turns/s（p50 0.133 ms / p95 0.314 ms，为同次运行原版 68.4 的 13.9×），历史读取 p50 0.099 ms，删除 p50 0.304 ms。state 库 2.01 MB 快照冷恢复内部 23.25 ms（`local_copy` 15.72 ms、`quick_check` 4.88 ms、租约 3.59 ms）；5 库总启动 253.69 ms 包含 5 次 runtime-ops 统计库建表。持久写入每库 4 个 patch（state 205 KB journal + 205 KB apply；agent 各 94 KB + 94 KB），compaction 0；5 个 `snapshot.db` 全部 `integrity_check=ok` 且行数精确一致（725 会话 / 14,590 消息）。runtime ops 根因：冷启动 `nfs_read` 60.5% + `metadata_rpc` 18.9% + `verify_cpu` 18.8%；`patch_apply` `nfs_write` 50.7% + `local_io` 34.1%；warm 历史读取 `sql_table_lookup` 86–100%（本地热库 p50 0.024–0.038 ms，下一步是最近会话列表的覆盖索引）。同步定时器在主线程应用 patch（本次每次约 6 ms），需靠 turn 之间的让出驱动。
+- 这是负载模拟，不是 OpenClaw 二进制实测；真实 `openclaw doctor`/Gateway 全链路仍属 H12。分层采纳与组合选型见 `../../docs/zh-CN/adoption-guide.md`，跨节点运行细节见 `../../docs/zh-CN/validation-report.md` §12 与 §15.3。
 
 ## DeltaStream 增量同步
 
@@ -195,7 +253,7 @@ NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # 额外运行 netvfs 
 SHARDVFS_SO=/path/to/shardvfs.so node --test test/*.test.ts  # 扩展构建后额外运行分片 VFS 测试
 ```
 
-覆盖：`DatabaseSync` 接口兼容、OpenClaw 策略/PRAGMA 应用与 SSHFS 拒绝、组提交聚合与行完整性、savepoint 错误隔离、异步回调拒绝、关闭/重开完整性、WAL checkpoint、`lockingMode=EXCLUSIVE`、适配器行为、内联 netvfs 计数器、`journal_cache`，以及内联 `netvfs group=1` syncfs 路径。
+覆盖：`DatabaseSync` 接口兼容、OpenClaw 策略/PRAGMA 应用与 SSHFS 拒绝、组提交聚合与行完整性、savepoint 错误隔离、异步回调拒绝、关闭/重开完整性、WAL checkpoint、`lockingMode=EXCLUSIVE`、适配器行为、内联 netvfs 计数器、`journal_cache`、内联 `netvfs group=1` syncfs 路径、异步与同步 SnapshotApply（冷恢复、崩溃重放、租约、runtime-ops 归因、查询计划），以及 OpenClaw 同步 SnapshotApply 工厂。
 
 ## 目录
 
@@ -203,20 +261,21 @@ SHARDVFS_SO=/path/to/shardvfs.so node --test test/*.test.ts  # 扩展构建后�
 drivers/ts-sqlite/
 ├─ src/sqlite-driver.ts      # DatabaseSync 兼容包装 + netvfs VFS/扩展加载
 ├─ src/group-commit.ts       # 单写者组提交队列与逐回调 savepoint
-├─ src/openclaw-adapter.ts   # 存储检测、OpenClaw 策略、同步与组提交工厂
-├─ src/deltastream/          # delta 流运行时：WAL 解析、durable manifest/租约、统计/策略、预取、分片存储
+├─ src/openclaw-adapter.ts   # 存储检测、OpenClaw 策略、同步/组提交/snapshot-apply 工厂
+├─ src/deltastream/          # delta 流 + snapshot-apply 运行时、WAL 解析、durable 租约、runtime-ops 统计、预取、分片存储
 ├─ src/index.ts              # 导出
 ├─ test/driver.test.ts       # node:test 测试
 ├─ test/deltastream.test.ts  # delta 流编解码/恢复/合并/compaction/策略/缓存测试
+├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts
 ├─ bench/bench.ts            # 可复现微基准脚本
-├─ bench/openclaw-e2e.ts     # OpenClaw 风格端到端负载（启动/读取/turn/删除/快照）
+├─ bench/openclaw-e2e.ts     # OpenClaw 风格端到端负载（启动/读取/turn/删除/快照/snapshot-apply）
 ├─ bench/deltastream-bench.ts # 全量快照 vs DeltaStream + 冷缓存/压缩基准
-└─ bench/results/            # 原始 JSON（linux-ext4、nfs-v42、openclaw-e2e-nfs*）
+└─ bench/results/            # 原始 JSON（linux-ext4、nfs-v42、openclaw-e2e-nfs*、openclaw-snapshot-apply-*）
 ```
 
 ## 限制
 
-- OpenClaw 的 `sqlite-wal.ts` 使用同步 `DatabaseSync` 接口；启用驱动组提交需要把写调用点改为 `await db.write(tx => ...)`（同步门面仍可直接替换，只是不含组提交）。
+- OpenClaw 的 `sqlite-wal.ts` 使用同步 `DatabaseSync` 接口；启用驱动组提交需要把写调用点改为 `await db.write(tx => ...)`。`openOpenClawSnapshotApplyDatabaseSync` 是无需改调用点的同步 drop-in 门面，但后台 patch 应用运行在主线程定时器（k3s 实测每次约 6 ms）；不让出事件循环的循环会把 patch 推迟到 `flush()`/`close()`，彻底消除阻塞需要 worker thread/sidecar（未实现）。
 - `node:sqlite` 在 Node 中仍标记为实验特性；请在你的 Node/OpenClaw 版本上复测。
 - 组提交限定单进程、单写者，不会让多写者网络文件系统变安全；继续遵守 `replicas: 1`、`Recreate` 与 `../../docs/zh-CN/pvc-guide.md` 中的单写者约束。
 - `lockingMode: "EXCLUSIVE"` 在事务间保持数据库锁，会阻止其他连接/进程（含快照 sidecar）打开该库；仅当每个库只有一个连接时使用。

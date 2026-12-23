@@ -121,6 +121,34 @@ test("GroupCommitDatabase batches concurrent writes into fewer commits and keeps
   }
 });
 
+test("GroupCommitDatabase reads bypass the write batching window and stay ordered after pending writes", async () => {
+  const dir = tempDir("nv-driver-read-");
+  const db = new GroupCommitDatabase(path.join(dir, "read.db"), {
+    windowMs: 200,
+    maxBatch: 64,
+    pragmas: { journalMode: "WAL", synchronous: "NORMAL" },
+  });
+  try {
+    db.driver.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    await db.write((tx) => tx.run("INSERT INTO t(id, v) VALUES(1, 'a')"));
+
+    const t0 = performance.now();
+    const row = await db.read((tx) => tx.get("SELECT v FROM t WHERE id = 1"));
+    const elapsed = performance.now() - t0;
+    assert.equal((row as any).v, "a");
+    assert.ok(elapsed < 100, `read waited ${elapsed.toFixed(1)}ms under a 200ms batching window`);
+
+    const pendingWrite = db.write((tx) => tx.run("INSERT INTO t(id, v) VALUES(2, 'b')"));
+    const ordered = await db.read((tx) => tx.get("SELECT v FROM t WHERE id = 2"));
+    assert.equal((ordered as any).v, "b");
+    await pendingWrite;
+    await db.flush();
+  } finally {
+    await db.close().catch(() => undefined);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("GroupCommitDatabase isolates failing callbacks and reverts only their savepoint", async () => {
   const dir = tempDir("nv-driver-iso-");
   const db = new GroupCommitDatabase(path.join(dir, "iso.db"), {

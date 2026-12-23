@@ -108,10 +108,11 @@ OpenClaw 现有逻辑在 `src/infra/sqlite-wal-filesystem.ts` 把 NFS/SMB 等映
 
 ### 3.4 专属 TypeScript 驱动（可选：组提交 / 内联 netvfs）
 
-OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。本仓库提供 `drivers/ts-sqlite/`，两种模式都保持同一套 PRAGMA/存储策略：
+OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。本仓库提供 `drivers/ts-sqlite/`，三种模式都保持同一套 PRAGMA/存储策略：
 
 1. **同步 drop-in 门面**：`openOpenClawDatabaseSync(path, opts)` 返回与 `DatabaseSync` 同形接口的对象（`prepare/exec/function/aggregate/location/isOpen/...`），按 OpenClaw 策略自动设置 `local → WAL+NORMAL`、`network → DELETE/PERSIST + FULL`；传 `netvfs` 选项时通过 `file:...?vfs=netvfs` 内联加载 `netvfs.so`，可在同进程获得计数器与可选扩展 `group=1`。
 2. **驱动层组提交**：`openOpenClawGroupCommitDatabase(path, opts)` 暴露 `write(tx => ...)` / `transaction(tx => ...)` / `read(tx => ...)`。同一进程内并发提交的操作在 `windowMs`（默认 2 ms）窗口内合并为**一个 SQLite 事务、一次 COMMIT**；每个回调有独立 `SAVEPOINT`，单个回调失败只回滚自己，其余仍一起提交。回调必须同步。
+3. **同步 SnapshotApply 门面（推荐用于本地存储受限 + 冷启动慢）**：`openOpenClawSnapshotApplyDatabaseSync(localPath, durableDir, opts)` 直接替换 `new DatabaseSync(hotPath)` 的调用形态，无需改调用点。本地热库用 `WAL+NORMAL`，后台定时器把已提交 WAL 帧编码成 patch 写入 durable 目录（先 fsync patch，再按页 `pwrite` 到物化的 `snapshot.db`，最后原子推进 `state.json`）；冷启动从单文件 `snapshot.db` 恢复并幂等重放未应用 patch，无 shard 重组/compaction。同一跨节点 k3s NFSv4.2 负载实测（800 会话 × 20 消息、120 turn、100 次历史读取、15 次删除）：948.1 turns/s（p50 0.133 ms，原版同步基线 68.4 的 13.9×），2.01 MB state 快照冷恢复 23.25 ms，5 个 `snapshot.db` `integrity_check=ok` 且 725 会话 / 14,590 消息精确匹配，compaction 0；门面自带 `runtime_ops` 表，可直接追溯冷启动/历史查询/patch 应用瓶颈。注意主线程定时器每次应用 patch 约 6 ms，适合在 turn 之间让出事件循环的 OpenClaw 调用；需要完全零阻塞需改 worker thread/sidecar。详见 `../docs/zh-CN/validation-report.md` §15.3。
 
 真实 NFSv4.2 回环实测（Node 24.14.0、SQLite 3.51.2、8 个并发 async 写者、每批 8 个操作、`windowMs=2`；`bench/results/nfs-v42.json`）：
 

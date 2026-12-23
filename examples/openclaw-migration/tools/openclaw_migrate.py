@@ -117,17 +117,18 @@ def migrate_one(src, dst, args):
     if dst_tables != info["tables"]:
         raise RuntimeError(f"row count mismatch: source={info['tables']} target={dst_tables}")
 
-    fd = os.open(tmp, os.O_RDONLY)
+    fd = os.open(tmp, os.O_RDWR | getattr(os, "O_BINARY", 0)) if os.name == "nt" else os.open(tmp, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
     os.replace(tmp, dst)
-    dfd = os.open(os.path.dirname(dst) or ".", os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+    if os.name == "posix":
+        dfd = os.open(os.path.dirname(dst) or ".", os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
 
     # Best-effort cleanup of sidecars at the target (single-file snapshot).
     for suffix in ("-wal", "-shm", "-journal"):

@@ -229,6 +229,186 @@ Workload: OpenClaw-shaped `sessions` + `messages` (240 sessions, 1400 rows × 2.
 - Key caveats: full restore from 47 verified shard files was slower than copying one snapshot file on this host (240.5 vs 128.8 ms); avoid full restore for large DBs and use sharded on-demand reads/background hydration. The cold-cache experiment is a TS page-level reference (not the compiled C VFS); compression ratios use repetitive synthetic text and are upper bounds. C `shardvfs` + extension-side write capture, background hydration, cold compression and block-level sharding are design options for later validation, including the “stock driver + loadable extension” pushdown path in `deltastream.md` §6.
 - Tests: `node --test drivers/ts-sqlite/test/deltastream.test.ts` covers codecs, WAL parsing/torn tails/oversized transactions, full restore, group commit/coalescing, checkpoint, compaction reuse, lease fencing/GC/corruption, virtual shard plan, reference page cache, policy coupling and local-storage backpressure. `node bench/deltastream-bench.ts` reproduces the numbers above.
 
+## 15. Cross-node k3s NFS golden case: DeltaStream incremental sync, bounded local storage and cold start (2026-12-23)
+
+Raw JSON: `drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-crossnode-nfs.json`; harness: `drivers/ts-sqlite/bench/deltastream-nfs-e2e.ts` (`npm run bench:nfs-e2e`); lab manifest: `examples/k8s/deltastream-golden-lab.yaml`.
+
+Environment: k3s v1.30.5; Ubuntu 24.04 control-plane `10.254.254.105` runs the NFSv4.2 server (`itsthenetwork/nfs-server-alpine`, privileged host-network container exporting `/`); CentOS Stream 9 worker `k3s-103` (`10.254.254.103`) mounts the PV. Pod is pinned to `k3s-103` (`node:24-bookworm`); `/pvc` is the NFS mount and `/hot` is an `emptyDir`. Mount line: `10.254.254.105:/ /pvc nfs4 rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,namlen=255,hard,proto=tcp,timeo=600,retrans=2,sec=sys,clientaddr=10.254.254.103,local_lock=none`; Node v24.24.0, SQLite 3.54.1.
+
+Workload: OpenClaw-shaped `sessions` + `messages` (240 sessions; 1,400 baseline messages × 2.6 KB; seed DB 5.9 MB), 48 rounds × 2 waves × 8 concurrent `turn` transactions × 3 messages = 768 turns / 2,304 inserted messages; logical payload 1.244 MB. Each round waits 140 ms (timed delta window). Golden config: local hot WAL+NORMAL; group commit window 5 ms / maxBatch 64; delta flush 100 ms; max_delta_pages 256; max_delta_bytes 1 MiB; compact_delta_count 16; compact_delta_bytes 8 MiB; local budget 10 MiB with `adaptive_batching=1`; read path bypasses the write window and write transaction.
+
+| Metric (48 rounds) | Full snapshot | Delta fixed (compact 16) | Delta golden (adaptive, 10 MiB) | Delta no compaction |
+|---|---:|---:|---:|---:|
+| Durable bytes written in workload | 309.51 MB | 10.40 MB | **10.58 MB** | 5.06 MB |
+| Total durable bytes incl. base import | 315.41 MB | 16.30 MB | 16.49 MB | 10.96 MB |
+| Write amp vs workload logical bytes | 248.8× | 8.36× | **8.50×** | 4.07× |
+| Round write phase mean (16 turns over 2 waves) | 11.30 ms | 11.42 ms | **8.14 ms** | 12.61 ms |
+| Delta uploads / compaction | 49 snapshots / 0 | 49 / 3 | 50 / 3 | 58 / 0 |
+| Delta / compacted bytes uploaded | — | 3.72 / 6.22 MB | 3.76 / 6.38 MB | 4.25 / 0 MB |
+| Final delta chain | — | 1 delta / 0.09 MB | 10 deltas / 0.85 MB | 58 deltas / 4.25 MB |
+| Peak local pressure (10.5 MiB budget) | — | 0.845 | 0.858 | 0.858 |
+| Backpressure / write errors | — | 0 / 0 | 0 / 0 | 0 / 0 |
+| Cold restore bytes read from NFS | 7.0 MB (single file copy) | 7.05 MB | 7.61 MB | 10.14 MB |
+| Cold restore internal time | 19.41 ms copy + 10.40 ms open/check | **66.94 ms** | 80.14 ms | 144.89 ms |
+| Cold process wall (incl. Node startup) | 162.11 ms | 247.84 ms | 259.72 ms | 321.24 ms |
+| History read p50 (recent / last-50 msgs) | 0.064 / 0.122 ms | 0.062 / 0.106 ms | **0.058 / 0.096 ms** | 0.070 / 0.123 ms |
+
+- **Same-workload group commit comparison (8 rounds, 128 turn transactions)**: per-commit uploads = 128 uploads / 3.272 MB / 15.23 MB durable workload / 285.12 ms round write mean; group commit + 100 ms window = 16 batches/commits, 8 uploads / 0.537 MB / 0.60 MB durable workload / 11.4 ms write mean. Upload count **16×**, delta bytes **6.1×**, durable workload **25.4×**, write-phase latency **25×**; WAL frames→pages coalescing 1.57× (1.0× per commit).
+- **Read-path finding and fix**: `GroupCommitDatabase.read()` previously joined the write group-commit queue (waiting `windowMs` and committing a `BEGIN IMMEDIATE` transaction). With a 5 ms window, history reads measured ~5.3 ms p50 even on local hot disk. It now executes immediately when no write is queued (still ordered after pending writes), dropping history reads to **0.06–0.11 ms p50** (~80×) and removing reads from group-commit stats; regression test added in `drivers/ts-sqlite/test/driver.test.ts`.
+- **Compaction tradeoff**: 48 deltas without compaction cost 5.06 MB durable bytes but cold restore reads 10.14 MB / 144.89 ms; compacting at 16 keeps the chain bounded (7.05 MB / 66.94 ms) for +5.3 MB of compaction writes. Compaction is required for bounded cold start under long accumulation.
+- **Cold start reality check**: at 7 MB, full DeltaStream restore (27 shard files + delta + verification) is ~3.4× slower internally than copying one snapshot file (66.94 vs 19.41 ms), and process wall includes ~120 ms Node startup. Snapshot wins small-DB cold start but writes **29× more** durable bytes (309.5 vs 10.58 MB). For large/long-lived DBs the golden path is on-demand page/shard-index VFS (`shardvfs`) so restart reads only schema/index/hot pages; see `docs/runtime-ops-and-index-layer.md`.
+
+### Raw SQLite operation latencies on the same cross-node NFS PVC (p50 ms)
+
+Stock `node:sqlite` `DatabaseSync` with OpenClaw schema; fresh connection per config; warm SQLite page cache for op rows (OS/NFS client cache not dropped). `quick_check`/`integrity_check` run after reopening.
+
+| Operation | NFS DELETE+FULL | NFS PERSIST+FULL | NFS PERSIST+FULL+EXCLUSIVE | NFS WAL+NORMAL (unsafe reference) | Local WAL+NORMAL reference |
+|---|---:|---:|---:|---:|---:|
+| Single-row insert (autocommit) | 1.584 | 1.720 | 7.936 | 0.509 | 0.018 |
+| Batched 100 rows / txn | 2.856 (34.5k rows/s) | 2.626 (36.9k rows/s) | 2.081 (48.8k rows/s) | 1.077 (77.8k rows/s) | 0.499 (177.6k rows/s) |
+| Update session (autocommit) | 1.456 | 1.640 | 0.809 | 0.481 | 0.013 |
+| OpenClaw turn tx (3 inserts + 1 update) | 1.786 (534 tx/s) | 1.969 (487 tx/s) | 1.047 (748 tx/s) | 0.578 (1,468 tx/s) | 0.038 (23.4k tx/s) |
+| Delete session + messages tx | 1.472 | 1.989 | 0.857 | 0.461 | 0.025 |
+| Recent sessions query (warm) | 0.050 | 0.331 | 0.040 | 0.053 | 0.042 |
+| Session last-50 messages query (warm) | 0.103 | 0.373 | 0.090 | 0.107 | 0.094 |
+| Cold connection: recent sessions | 0.10 | 0.47 | 1.44 | 0.13 | 0.16 |
+| Cold connection: last-50 messages | 0.18 | 0.59 | 0.23 | 0.21 | 0.30 |
+| `quick_check` / `integrity_check` | 3.62 / 2.03 | 3.96 / 8.33 | 3.80 / 2.02 | 3.74 / 2.12 | 5.16 / 3.21 |
+
+- PERSIST+FULL without EXCLUSIVE pays a hot-journal probe on reads: history queries are **3.6–6.6×** slower than DELETE+FULL (0.331/0.373 ms vs 0.050/0.103 ms); EXCLUSIVE recovers read speed (~0.04/0.09 ms).
+- NFS direct OpenClaw turn writes are ~**47×** slower than local WAL (1.786 vs 0.038 ms); the local-hot + group-commit golden path amortizes 8 concurrent turns into one ~0.5 ms batch commit.
+- NFS WAL+NORMAL is listed only as a reference; it is unsafe for shared/multi-writer mounts.
+
+Limitations: synthetic workload (no real OpenClaw binary); OS/NFS page cache was not dropped for raw cold-query rows; single writer pod; NFS server not restarted and network not partitioned; local budget in full-restore mode (10 MiB) triggers checkpoints/adaptive batching but requires the C `shardvfs` path for DBs larger than the local budget; 48 rounds is a bounded proxy for long accumulation.
+
+
+### 15.1 Snapshot-apply path: incremental page deltas applied to a materialized PVC snapshot
+
+The write amp seen in §15 (`compaction` 6.38 MB + shard/manifest rewrites) comes from the fork's durable layout: immutable base shards + delta chain + manifest JSON, which needs `compactDeltaChain` to bound the chain and rebuilds shards on restore. It is not inherent to an incremental commit stream. The intended layout instead materializes a valid SQLite file on the PVC and applies page deltas directly to it:
+
+- Durable files: `snapshot.db` (latest valid SQLite snapshot), `patches/patch-NNNNNNNN.dsp` (page images, `DSDELTA1` + CRC), `state.json` (`seq`, `db_size`, `page_size`). Single writer; applied patches are pruned (keep 1).
+- Write path: capture committed local WAL frames → write patch to PVC (fsync + rename) → `pwrite` changed pages into `snapshot.db` at page offsets + `ftruncate`/`fsync` → atomically advance `state.json`. Crash between patch write and apply is recovered idempotently by replaying patches with `seq > state.seq`.
+- Cold start: replay any pending patches, then copy the single snapshot file to `/hot` and open it; no shard reassembly, no compaction, no manifest chain.
+
+Same 48-round cross-node NFS workload (harness adds `snapshot_apply` and `snapshot_apply_crash` scenarios):
+
+| Metric | Full snapshot | Delta shard golden (compact 16) | **Snapshot-apply** | Snapshot-apply crash variant |
+|---|---:|---:|---:|---:|
+| Workload durable bytes written | 309.51 MB | 10.58 MB | **7.33 MB** | 7.24 MB (last apply deferred) |
+| Breakdown | 49 full files | 3.76 MB delta + 6.38 MB compact + meta | 3.663 MB journal + 3.658 MB apply + 5 KB state | 3.663 MB journal + 3.568 MB apply |
+| Write amp vs workload logical | 248.8× | 8.50× | **5.89×** | 5.82× |
+| Compaction / merge rewrites | 0 | 3 compactions, 6.38 MB | **0** | **0** |
+| Final durable tree | 2 snapshots (~14 MB) | 16.49 MB / 156 files | **7.07 MB / 3 files** | 7.14 MB / 4 files before recovery |
+| Write phase mean (16 turns) | 11.30 ms | 8.14 ms | 11.47 ms | 11.49 ms |
+| Patches / pages / frames | 49 snapshots | 50 patches / 917 pages / 1476 frames | 48 / 893 / 1476 (1.65× coalescing) | 48 / 893 / 1476 |
+| History read p50 (recent / last-50) | 0.064 / 0.122 ms | 0.058 / 0.096 ms | 0.080 / 0.121 ms | 0.076 / 0.130 ms |
+| Cold restore internal | 29.88 ms | 80.14 ms | **28.48 ms** (copy 15.72 + open/check 10.90 + recovery 1.45) | 31.82 ms (recovered 1 patch / 22 pages / 90,112 B in 7.63 ms) |
+| Cold process wall | 162.11 ms | 259.72 ms | **166.61 ms** | 174.10 ms |
+| Cold integrity / row count | ok / 3704 | ok / 3704 | ok / 3704 | **ok / 3704** (after pending-patch replay) |
+
+- This removes merge/compaction write amp entirely while keeping the cold-start cost of a single snapshot copy (166.61 ms process wall vs 259.72 ms for shard restore). Final durable storage stays at 3 files instead of 156.
+- Residual write amp is bounded and explainable: patch-ahead journal + applied pages = ~2× changed page bytes (3.663 + 3.658 MB), plus SQLite's own page/index granularity; there is no periodic full snapshot and no shard rewrite. Cutting the journal copy further requires a storage primitive that makes multi-page apply atomic on NFS, which is not assumed here.
+- Cold start is still O(DB size) because the whole snapshot file is copied; for large DBs the page/shard on-demand index layer remains the next step (`docs/runtime-ops-and-index-layer.md`).
+
+### 15.2 SnapshotApplyDatabase strategy, OpenClaw-shaped e2e and runtime-ops root-cause tracing
+
+`drivers/ts-sqlite/src/deltastream/snapshot-apply.ts` turns the §15.1 protocol into a reusable driver strategy: `SnapshotApplyDatabase` / `openSnapshotApplyDatabase()` combines a local hot WAL DB, a patch-ahead journal, in-place page writes to a materialized `snapshot.db` on the PVC, single-writer lease fencing (`owner.json` + `leases/`), idempotent pending-patch replay, local budget/backpressure, and driver-internal runtime ops statistics. The harness adds `snapshot_apply_driver_openclaw` and `snapshot_apply_driver_openclaw_crash`, which exercise the strategy API against the same OpenClaw-shaped workload (48 rounds, 768 turn transactions, 2,304 messages) and cold-restore in a fresh process by opening the strategy again on the same durable directory. Cold-restore runs 20 recent-session queries and 20 last-50 message queries with `SnapshotApplyOpMeta` labels, then verifies `integrity_check=ok` and exact row counts.
+
+| Metric (48 rounds) | Inline snapshot-apply (§15.1) | **SnapshotApplyDatabase (OpenClaw e2e)** | Driver crash variant |
+|---|---:|---:|---:|
+| Durable workload bytes | 7.33 MB | **7.76 MB** | 7.84 MB |
+| Breakdown | 3.663 MB journal + 3.658 MB apply + 5 KB state | 3.880 MB journal + 3.875 MB apply + 5.4 KB state | 3.922 MB + 3.916 MB + 5.6 KB |
+| Write amp vs logical payload | 5.89× | **6.24×** | 6.30× |
+| Compaction / merge rewrites | 0 | **0** | **0** |
+| Patches / pages / frames (coalescing) | 48 / 893 / 1476 (1.65×) | **52 / 946 / 1476 (1.56×)** | 53 / 956 / 1486 (1.55×) |
+| Checkpoints (local WAL) | — | 4 | 4 |
+| History read p50 in worker (recent / last-50) | 0.073 / 0.113 ms | **0.072 / 0.119 ms** | 0.102 / 0.157 ms |
+| Cold restore internal (strategy `restoreInfo.elapsed_ms`) | 28.48–34.97 ms | **33.00 ms** | 45.79 ms (1 pending patch / 10 pages / 40,960 B) |
+| Cold start op incl. lease + policy (`cold_start`) | n/a | 64.85 ms | 52.74 ms |
+| Cold queries p50 after restore (recent / last-50) | 0.046 / 0.079 ms | **0.076 / 0.115 ms** | 0.067 / 0.105 ms |
+| Cold integrity / rows | ok / 3704 | **ok / 3704** | **ok / 3707** (240 sessions; 3 extra messages replayed) |
+
+The driver `round_write_ms_mean` is 27.48 ms because the strategy's `flush()` includes WAL capture and the NFS patch apply; the inline scenario times only SQLite write commits before capture. Durable byte growth over the inline path (+0.43 MB) comes from extra captures at the 20 ms tick boundary and 4 local checkpoints; compaction remains zero. The driver cold-restore child's `total_ms` (174.96 ms) and process wall (321.95 ms) also include lease release, a full `integrity_check`, 40 measured history queries, and runtime-ops SQLite flush/export; the strategy's own restore path is the 33.00 ms `restoreInfo` value.
+
+#### Runtime-ops root-cause trace (driver tables)
+
+Every strategy operation writes `runtime_ops` plus `runtime_op_spans`; cold-start phases also write `cold_start_phases`, and unique SQL statements are classified through `EXPLAIN QUERY PLAN` into `query_plan_stats`. Worker run (`52` patch applies, `768` turns, `144`+`144` history reads):
+
+| Op | n | avg ms | p95 ms | Dominant bottleneck (share) | Remaining |
+|---|---:|---:|---:|---|---|
+| `turn_write` | 768 | 5.477 | 6.728 | `local_fsync` 100% | group-commit WAL commit |
+| `patch_apply` | 52 | 13.745 | 25.313 | `nfs_write` 69.4% | `metadata_rpc` 24.8%, `local_io` 5.8% |
+| `local_checkpoint` | 4 | 34.062 | 42.291 | `local_fsync` 100% | WAL truncate |
+| `cold_start` (bootstrap import) | 1 | 31.438 | — | `nfs_write` 81.7% | `metadata_rpc` 14.2% |
+| `query_session_last50` | 144 | 0.125 | 0.193 | `sql_table_lookup` 100% | non-covering `(session_id, ts)` index → content lookup |
+| `query_recent_sessions` | 144 | 0.085 | 0.143 | `temp_sort` 100% | covering index scan + `USE TEMP B-TREE FOR ORDER BY` |
+
+Cold-restore phases recorded by the strategy:
+
+| Phase | Normal cold restore ms | Crash-variant cold restore ms | Bytes / notes |
+|---|---:|---:|---|
+| `lease_acquire` | 27.74 | 6.36 | NFS metadata + `owner.json`/lease claim |
+| `policy_load` | 4.03 | 0.52 | `policy.json` read |
+| `recover_patches` | 2.63 | 9.86 | crash variant replays 1 pending patch / 10 pages / 40,960 B |
+| `local_copy` | 21.86 | 27.88 | 6,983,680 / 6,987,776 B `snapshot.db` → `/hot` |
+| `db_open` | 1.30 | 1.19 | local WAL connection |
+| `quick_check` | 6.14 | 6.06 | full snapshot verification |
+
+Root-cause conclusions from the tables:
+
+- **Cold start** is dominated by NFS metadata (`metadata_rpc` 54.0%, mostly lease acquisition) and snapshot copy (`nfs_read` 34.3%), with `verify_cpu` (`quick_check`) at 9.6% and local open at 2.0%. In the crash variant the copy dominates (`nfs_read` 72.8%) because lease acquisition was faster on that run (6.36 vs 27.74 ms); cross-node NFS metadata RPC latency is the high-variance term, so shortening/relaxing the lease and caching metadata is the first cold-start win. The snapshot copy is still O(DB size) and remains the next structural bottleneck for large DBs.
+- **History reads** are now attributed by query plan: `query_recent_sessions` scans the `(agent, updated_at)` covering index and sorts with a temp B-tree (`temp_sort`), confirming the missing `(updated_at DESC)` index; `query_session_last50` searches `(session_id, ts)` but must fetch 2.6 KB `content` rows from the table (`sql_table_lookup`). Both are sub-millisecond on the local hot DB; the table points to index/covering-index changes as the next lever, rather than NFS.
+- **Writes** split into local commit fsync (`turn_write`, `local_fsync`) and durable patch apply (`patch_apply`, `nfs_write` + metadata RPC). There is no compaction bucket; the remaining ~2× changed-page bytes is the journal + in-place apply cost.
+- **Crash recovery** on the real cross-node NFS PVC replayed one pending patch, advanced `state.seq`, restored all rows, and passed `integrity_check` with 3707 messages.
+
+Raw artifacts: `drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-crossnode-nfs.json`; runtime-ops exports `openclaw-snapshot-apply-driver-runtime-ops.json`, `openclaw-snapshot-apply-driver-cold-runtime-ops.json`, `openclaw-snapshot-apply-driver-crash-cold-runtime-ops.json`. Repro: `node bench/deltastream-nfs-e2e.ts all ...` (scenarios `snapshot_apply_driver_openclaw` / `snapshot_apply_driver_openclaw_crash`). Unit tests: `test/snapshot-apply.test.ts`, `test/runtime-ops.test.ts`.
+
+### 15.3 Synchronous SnapshotApply facade for OpenClaw's `node:sqlite` (`DatabaseSync`) and k3s cross-node run
+
+OpenClaw calls `node:sqlite` synchronously (`new DatabaseSync(path)`, `prepare().run/all/get`, `exec("BEGIN IMMEDIATE")`/`exec("COMMIT")`), while `SnapshotApplyDatabase` (§15.2) is async (`write(tx => ...)` / `await`). `drivers/ts-sqlite/src/deltastream/snapshot-apply-sync.ts` adds `SnapshotApplySyncDatabase` / `openSnapshotApplyDatabaseSync()`, and `src/openclaw-adapter.ts` adds `openOpenClawSnapshotApplyDatabaseSync(localPath, durableDir, options)`. The facade wraps `SqliteDriver` directly, performs lease/policy/bootstrap/patch replay/`quick_check` in the constructor (cold restore is synchronous), and exposes the `DatabaseSync` surface (`prepare`, `exec`, `function`, `aggregate`, `location`, `isOpen`, `isTransaction`, ...). Prepared-statement results are proxied so `run/get/all/iterate` are classified into semantic ops and query plans automatically; `exec()` records `COMMIT`/`ROLLBACK`. A background timer (default 20 ms tick, 50 ms delta flush) captures committed WAL frames and applies patches; `flush()` forces capture/apply and `close()` flushes before releasing the lease. Timer ticks and patch apply run on the main thread.
+
+Harness: new scenario `ported_snapshot_apply_sync` in `bench/openclaw-e2e.ts` (sync `DatabaseSync` call sites; 5 DBs; 800 sessions × 20 messages; 120 turns of 4 state + 2 agent statements; 100 history reads; 15 deletes). Local hot DBs live in `/hot`, durable dirs in `/pvc`; after seeding the local hot directory is removed so startup measures a true cold restore from NFS. Raw: `drivers/ts-sqlite/bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`; same k3s cross-node NFSv4.2 environment as §15, Node 24.24.0 / SQLite 3.54.1, one sequential run of the 7 scenarios that do not require `netvfs.so` (single run; §12 medians across 8 runs still apply to the older scenarios).
+
+| Scenario (same run) | Startup ms | History p50 ms | Turns/s | Turn p50/p95 ms | Delete p50 ms |
+|---|---:|---:|---:|---:|---:|
+| Stock OpenClaw NFS baseline: DELETE+FULL, sync `DatabaseSync` | 5.66 | 0.095 | 68.4 | 10.223 / 47.073 | 2.569 |
+| Ported NFS: PERSIST+FULL, sync | 26.63 | 0.737 | 53.8 | 11.334 / 74.903 | 2.301 |
+| Ported NFS: PERSIST+FULL + driver group commit | 9.82 | 0.550 | 681.6 | 11.333 / 15.249 | 4.729 |
+| Ported NFS: PERSIST+FULL + group commit + EXCLUSIVE | 9.71 | 0.065 | 386.2 | 19.076 / 41.644 | 5.693 |
+| Local hot WAL+NORMAL + 250 ms snapshot sidecar (sync) | 5.78 | 0.074 | 2,188.1 | 0.105 / 0.207 | 0.232 |
+| Local WAL reference (RWO shape) | 5.67 | 0.072 | 3,471.7 | 0.100 / 0.212 | 0.227 |
+| **SnapshotApply sync facade: `/hot` WAL+NORMAL + page deltas → `/pvc` snapshot.db** | **253.69** | **0.099** | **948.1** | **0.133 / 0.314** | **0.304** |
+
+- Startup comparability: the non-snapshot scenarios open DB files that already exist (no restore); `ported_snapshot_apply_sync` deletes `/hot` after seeding and restores all 5 DBs from `/pvc`. Its 253.69 ms covers 5 × (`runtimeOps` recorder SQLite schema init + lease + snapshot copy + `quick_check` + counts). The state DB's own restore path (`restoreInfo.elapsed_ms`) is **23.25 ms** for a 2,011,136 B snapshot, and the state `cold_start` op including lease/policy/recovery is **27.21 ms**; each agent restores in ~7–10 ms.
+- Turn writes: sync turn latency p50 0.133 ms / p95 0.314 ms (13.9× the stock 68.4 turns/s). Patch application is off the turn path in the timer: state DB wrote 4 patches (205,144 B journal + 204,800 B applied + 408 B state; 50 pages; 1,089 WAL frames; 480 commits; 0 checkpoints; 1 chain reset; 4 patches pruned), each agent wrote 4 patches (94,444 B journal + 94,208 B applied; 23 pages; 127 frames; 60 commits). Zero compaction.
+- Durable verification after `close()`: all 5 `snapshot.db` files pass `PRAGMA integrity_check` (`ok`); state snapshot matches the final counts exactly (725 sessions / 14,590 messages; `sessionsCountMismatch=0`), final state `snapshot.db` 2,027,520 B, agent snapshots 360,448 B total, `state.seq=6`, agent `seq=5`, agent memory rows 4,120.
+- Cold restore phases (state DB): `lease_acquire` 3.593 ms, `policy_load` 0.327, `recover_patches` 0.994 (no pending patches), `local_copy` 15.715 (2,011,136 B `snapshot.db` → `/hot`), `db_open` 0.487, `quick_check` 4.878.
+
+#### Runtime-ops root-cause trace from the sync facade (table-driven)
+
+Every proxied `prepare().run/get/all/iterate` and `exec()` records an op; unique read SQL is classified through `EXPLAIN QUERY PLAN`. State DB run (`112` warm + `3` cold `query_recent_sessions`, `98` warm + `2` cold `query_session_last50`):
+
+| Op | n | avg ms | p50 / p95 ms | Dominant bottleneck (share) | Notes |
+|---|---:|---:|---:|---|---|
+| `cold_start` | 1 | 27.209 | — | `nfs_read` 60.5% | `metadata_rpc` 18.9% (lease/policy/recover), `verify_cpu` 18.8% (`quick_check` 4.88 ms), `local_io` 1.9% |
+| `patch_apply` | 4 | 6.069 | 5.944 / 6.626 | `nfs_write` 50.7% | `local_io` 34.1% (WAL capture + delta encode), `metadata_rpc` 15.1% |
+| `insert_message` | 240 | 0.030 | 0.021 / 0.058 | `local_io` 100% | local WAL commit statement |
+| `update_session` | 120 | 0.017 | 0.016 / 0.025 | `local_io` 100% | — |
+| `insert_meta` | 120 | 0.014 | 0.011 / 0.020 | `local_io` 100% | — |
+| `commit` | 15 | 0.089 | 0.071 / 0.329 | `local_io` 100% | delete transactions |
+| `query_recent_sessions` (warm) | 112 | 0.025 | 0.024 / 0.033 | `sql_table_lookup` 86.0% | `temp_sort` 14.0%; plan `SCAN sessions USING INDEX idx_sessions_updated` (needs table for `id/title/message_count`) |
+| `query_session_last50` (warm) | 98 | 0.038 | 0.035 / 0.046 | `sql_table_lookup` 100% | plan `SEARCH messages USING INDEX idx_messages_session (session_id=?)`; content requires table fetch |
+| `delete_message` | 15 | 0.094 | 0.093 / 0.135 | `local_io` 100% | — |
+| `delete_session` | 15 | 0.019 | 0.017 / 0.033 | `local_io` 100% | — |
+| `count_sessions` | 3 | 0.311 | 0.015 / 0.908 | `sql_index_lookup` 100% | plan `SCAN sessions USING COVERING INDEX idx_sessions_updated` (one outlier) |
+| `count_messages` | 2 | 0.027 | 0.017 / 0.036 | `sql_index_lookup` 100% | plan `SCAN messages USING COVERING INDEX idx_messages_session` |
+
+The delete-candidate query (`SELECT id FROM sessions ORDER BY updated_at ASC, id ASC LIMIT ?`) has plan `SCAN sessions USING INDEX idx_sessions_updated` + `USE TEMP B-TREE FOR LAST TERM OF ORDER BY`; its SQL also matches the `query_recent_sessions` classifier, which is why that op count is 115 rather than 100. Conclusions mirror §15.2: cold restore is dominated by snapshot copy (`nfs_read`) with lease metadata second and `quick_check` third; history reads are local hot table lookups (sub-0.05 ms) where the next lever is a covering index for the recent-session list, not NFS; durable write cost sits in `patch_apply` (`nfs_write` ~51%, local capture/encode ~34%).
+
+Limitations of the sync facade: `ported_snapshot_apply_sync` is a single run; the timer applies patches synchronously on the main thread (~6 ms per apply here), so a turn loop that never yields to the event loop defers patches until `flush()`/`close()`; OpenClaw's async agent turns provide natural gaps, and a worker thread/sidecar would remove event-loop blocking (not implemented). Startup includes 5 runtime-ops schema initialisations, and `quick_check` runs synchronously inside the constructor. No power-loss injection was performed.
+
+Unit tests: `test/snapshot-apply-sync.test.ts` (sync `prepare/exec`, cold restore, crash replay, lease, runtime-ops attribution, OpenClaw adapter) in addition to `test/snapshot-apply.test.ts` and `test/runtime-ops.test.ts`. Local suite: 32 pass / 0 fail / 4 skipped (netvfs-only on Windows).
+
 ## Limits
 
 - The NFSv4.2 loopback lab (§1–§11) uses same-host Docker containers; it exercises the kernel NFS server/client and real protocol path, but has no physical network RTT, server restart, or network partition.

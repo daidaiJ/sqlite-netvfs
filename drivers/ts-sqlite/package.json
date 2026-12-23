@@ -25,7 +25,8 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json && node scripts/fix-dts.mjs",
     "prepack": "npm run build",
-    "bench:deltastream": "node bench/deltastream-bench.ts"
+    "bench:deltastream": "node bench/deltastream-bench.ts",
+    "bench:nfs-e2e": "node bench/deltastream-nfs-e2e.ts"
   },
   "devDependencies": {
     "typescript": "^5.8.3",
