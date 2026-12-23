@@ -17,7 +17,7 @@
 编译后的包（`dist/*.js` + `*.d.ts`，无运行时依赖）作为 GitHub Release 附件发布：
 
 ```bash
-npm install https://github.com/pandazhangS/sqlite-netvfs/releases/download/v0.1.0/sqlite-netvfs-driver-0.1.0.tgz
+npm install https://github.com/pandazhangS/sqlite-netvfs/releases/download/v0.2.0/sqlite-netvfs-driver-0.2.0.tgz
 ```
 
 同一 Release 还附带原生库 `netvfs.so`（Linux x86_64）与 `SHA256SUMS`。

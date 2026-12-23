@@ -17,7 +17,7 @@ No external runtime dependencies: it uses Node's built-in `node:sqlite` (Node 24
 The compiled package (`dist/*.js` + `*.d.ts`, no runtime dependencies) is distributed as a GitHub Release asset:
 
 ```bash
-npm install https://github.com/pandazhangS/sqlite-netvfs/releases/download/v0.1.0/sqlite-netvfs-driver-0.1.0.tgz
+npm install https://github.com/pandazhangS/sqlite-netvfs/releases/download/v0.2.0/sqlite-netvfs-driver-0.2.0.tgz
 ```
 
 The native `netvfs.so` (Linux x86_64) and `SHA256SUMS` are attached to the same release.
