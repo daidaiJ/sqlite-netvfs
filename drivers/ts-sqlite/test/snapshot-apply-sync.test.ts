@@ -8,6 +8,7 @@ import test from "node:test";
 
 import {
   listPatchFiles,
+  localAlignMarkerPath,
   openOpenClawSnapshotApplyDatabaseSync,
   openSnapshotApplyDatabaseSync,
   type SnapshotApplySyncDatabase,
@@ -779,6 +780,263 @@ setInterval(() => {}, 1000);
       ["flushed-before-kill"],
     );
     assert.equal(quickCheck(recovered.snapshotPath), "ok");
+  } finally {
+    recovered.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync does not write an alignment marker after its lease was stolen", () => {
+  const dir = tempDir("nv-snapsync-stolen-mark-");
+  const localPath = path.join(dir, "stale-local", "hot.db");
+  const durableDir = path.join(dir, "stale-durable");
+  const open = (p: string) =>
+    openSnapshotApplyDatabaseSync({
+      localPath: p,
+      fastLocalPath: true,
+      durableDir,
+      leaseTtlMs: 5000,
+      leaseWaitMs: 0,
+      autoStart: false,
+      runtimeOps: false,
+      metrics: false,
+    });
+  const seed = open(localPath);
+  try {
+    seed.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+    seed.prepare("INSERT INTO t(id, v) VALUES(1, 'one')").run();
+    seed.flush();
+  } finally {
+    seed.close();
+  }
+
+  const stale = open(localPath);
+  assert.equal(stale.restoreInfo.restore_skipped, true);
+  fs.rmSync(path.join(durableDir, "owner.json"), { force: true });
+  fs.rmSync(path.join(durableDir, "leases"), { recursive: true, force: true });
+
+  const other = open(path.join(dir, "other-local", "hot.db"));
+  try {
+    other.prepare("INSERT INTO t(id, v) VALUES(2, 'two')").run();
+    other.flush();
+  } finally {
+    other.close();
+  }
+  try {
+    stale.close();
+  } catch {
+    // a fenced flush during close is acceptable
+  }
+  assert.equal(fs.existsSync(localAlignMarkerPath(localPath)), false, "stale writer must not record alignment");
+
+  const recovered = open(localPath);
+  try {
+    assert.equal(recovered.restoreInfo.restore_skipped, undefined);
+    assert.equal(recovered.restoreInfo.source, "durable");
+    assert.ok(recovered.restoreInfo.bytes > 0);
+    assert.deepEqual(
+      (recovered.prepare("SELECT v FROM t ORDER BY id").all() as any[]).map((r) => r.v),
+      ["one", "two"],
+    );
+  } finally {
+    recovered.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync skips cold restore after a clean close and re-restores when local or durable state changes", () => {
+  const dir = tempDir("nv-snapsync-align-");
+  const localPath = path.join(dir, "align-local", "hot.db");
+  const durableDir = path.join(dir, "align-durable");
+  const open = () =>
+    openSnapshotApplyDatabaseSync({
+      localPath,
+      fastLocalPath: true,
+      durableDir,
+      leaseTtlMs: 5000,
+      autoStart: false,
+      runtimeOps: false,
+      metrics: false,
+    });
+
+  const seed = open();
+  try {
+    seed.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+    seed.prepare("INSERT INTO t(id, v) VALUES(1, 'base')").run();
+    seed.flush();
+  } finally {
+    seed.close();
+  }
+  assert.equal(fs.existsSync(localAlignMarkerPath(localPath)), true, "clean close records alignment marker");
+  const before = fs.statSync(localPath, { bigint: true });
+
+  const fast = open();
+  try {
+    assert.equal(fast.restoreInfo.restore_skipped, true);
+    assert.equal(fast.restoreInfo.source, "durable");
+    assert.equal(fast.restoreInfo.bytes, 0);
+    assert.equal(fast.restoreInfo.local_identity_preserved, true);
+    assert.equal(fs.existsSync(localAlignMarkerPath(localPath)), false, "marker consumed on open");
+    assert.deepEqual(
+      (fast.prepare("SELECT v FROM t WHERE id = 1").all() as any[]).map((r) => r.v),
+      ["base"],
+    );
+    const during = fs.statSync(localPath, { bigint: true });
+    assert.equal(during.ino, before.ino);
+  } finally {
+    fast.close();
+  }
+  assert.equal(fs.existsSync(localAlignMarkerPath(localPath)), true);
+
+  // Local file changed outside the driver: marker is rejected, durable snapshot restores in place.
+  const raw = new DatabaseSync(localPath);
+  try {
+    raw.exec("INSERT INTO t(id, v) VALUES(2, 'external')");
+  } finally {
+    raw.close();
+  }
+  const afterLocalEdit = open();
+  try {
+    assert.equal(afterLocalEdit.restoreInfo.restore_skipped, undefined);
+    assert.equal(afterLocalEdit.restoreInfo.source, "durable");
+    assert.ok(afterLocalEdit.restoreInfo.bytes > 0);
+    assert.equal(afterLocalEdit.restoreInfo.local_identity_preserved, true);
+    assert.deepEqual(
+      (afterLocalEdit.prepare("SELECT v FROM t ORDER BY id").all() as any[]).map((r) => r.v),
+      ["base"],
+    );
+  } finally {
+    afterLocalEdit.close();
+  }
+
+  // Another pod publishes to durable: this pod's marker is stale and restore picks up the new data.
+  const other = openSnapshotApplyDatabaseSync({
+    localPath: path.join(dir, "align-local-other", "hot.db"),
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 5000,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  try {
+    other.prepare("INSERT INTO t(id, v) VALUES(3, 'other')").run();
+    other.flush();
+  } finally {
+    other.close();
+  }
+  const synced = open();
+  try {
+    assert.equal(synced.restoreInfo.restore_skipped, undefined);
+    assert.equal(synced.restoreInfo.source, "durable");
+    assert.ok(synced.restoreInfo.bytes > 0);
+    assert.equal(synced.restoreInfo.local_identity_preserved, true);
+    assert.deepEqual(
+      (synced.prepare("SELECT v FROM t ORDER BY id").all() as any[]).map((r) => r.v),
+      ["base", "other"],
+    );
+  } finally {
+    synced.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync restores from durable when a reopened pod crashes before clean close", async () => {
+  const dir = tempDir("nv-snapsync-crash-align-");
+  const localPath = path.join(dir, "crash-local", "hot.db");
+  const durableDir = path.join(dir, "crash-durable");
+  const readyPath = path.join(dir, "child-ready");
+  const childScript = path.join(dir, "holder.mjs");
+  const moduleUrl = new URL("../src/index.ts", import.meta.url).href;
+
+  const seed = openSnapshotApplyDatabaseSync({
+    localPath,
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 5000,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  try {
+    seed.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+    seed.prepare("INSERT INTO t(id, v) VALUES(1, 'durable')").run();
+    seed.flush();
+  } finally {
+    seed.close();
+  }
+  assert.equal(fs.existsSync(localAlignMarkerPath(localPath)), true);
+
+  fs.writeFileSync(
+    childScript,
+    `import fs from "node:fs";
+import { openSnapshotApplyDatabaseSync } from ${JSON.stringify(moduleUrl)};
+const [localPath, durableDir, readyPath] = process.argv.slice(2);
+const db = openSnapshotApplyDatabaseSync({
+  localPath,
+  durableDir,
+  fastLocalPath: true,
+  autoStart: false,
+  leaseTtlMs: 60000,
+  leaseWaitMs: 0,
+  runtimeOps: false,
+  metrics: false,
+});
+db.prepare("INSERT INTO t(id, v) VALUES(2, 'unflushed-at-kill')").run();
+fs.writeFileSync(readyPath, String(db.restoreInfo.restore_skipped));
+setInterval(() => {}, 1000);
+`,
+  );
+
+  const child = spawn(process.execPath, [childScript, localPath, durableDir, readyPath], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += String(chunk);
+  });
+  const deadline = Date.now() + 15000;
+  while (!fs.existsSync(readyPath)) {
+    if (Date.now() > deadline) {
+      child.kill();
+      throw new Error(`child did not become ready: ${stderr}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(fs.readFileSync(readyPath, "utf8"), "true", "child consumed the clean-close marker");
+  assert.equal(fs.existsSync(localAlignMarkerPath(localPath)), false);
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("child exit timeout")), 5000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    child.kill("SIGKILL");
+  });
+
+  const t0 = Date.now();
+  const recovered = openSnapshotApplyDatabaseSync({
+    localPath,
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 60000,
+    leaseWaitMs: 0,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  const elapsed = Date.now() - t0;
+  try {
+    assert.ok(elapsed < 3000, `same-host dead owner reclaimed quickly, elapsed=${elapsed}ms`);
+    assert.equal(recovered.restoreInfo.restore_skipped, undefined);
+    assert.equal(recovered.restoreInfo.source, "durable");
+    assert.ok(recovered.restoreInfo.bytes > 0);
+    assert.equal(recovered.restoreInfo.local_identity_preserved, true);
+    const rows = recovered.prepare("SELECT v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(
+      rows.map((r) => r.v),
+      ["durable"],
+    );
   } finally {
     recovered.close();
   }

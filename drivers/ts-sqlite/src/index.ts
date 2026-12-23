@@ -26,6 +26,7 @@ export {
   SnapshotApplyDatabase,
   openSnapshotApplyDatabase,
   listPatchFiles,
+  localAlignMarkerPath,
   pruneAppliedPatches,
   resolveSnapshotApplyMode,
   type SnapshotApplyMode,

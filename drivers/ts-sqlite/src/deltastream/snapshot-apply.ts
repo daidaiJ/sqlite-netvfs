@@ -153,6 +153,8 @@ export interface SnapshotApplyRestoreInfo {
   elapsed_ms: number;
   /** True when cold restore rewrote the existing local hot file in place, keeping dev/ino stable. */
   local_identity_preserved?: boolean;
+  /** True when the clean-close marker proved localPath already matched durable state, so the copy was skipped. */
+  restore_skipped?: boolean;
 }
 
 export interface SnapshotApplyUsage {
@@ -286,6 +288,163 @@ export function restoreSnapshotFilePreservingIdentity(
   unlinkQuiet(dest);
   copyFileAtomic(src, dest);
   return { preserved_identity: false };
+}
+
+const LOCAL_ALIGN_SCHEMA = 1;
+
+interface FileStatIdentity {
+  dev: string;
+  ino: string;
+  size: string;
+  mtime_ns: string;
+  ctime_ns: string;
+}
+
+interface LocalAlignMarker {
+  schema: number;
+  durable: {
+    state_updated_at: string;
+    seq: number;
+    db_size: number;
+    page_size: number;
+    snapshot: FileStatIdentity;
+  };
+  local: FileStatIdentity;
+  recorded_at: string;
+}
+
+export interface LocalAlignCheck {
+  aligned: boolean;
+  state?: SnapshotApplyState;
+  reason: string;
+}
+
+/** Sidecar next to the local hot DB recording that the last close was clean and matched durable state. */
+export function localAlignMarkerPath(localPath: string): string {
+  return path.join(path.dirname(localPath), `.${path.basename(localPath)}.netvfs-align.json`);
+}
+
+function statIdentity(p: string): FileStatIdentity | null {
+  try {
+    const st = fs.lstatSync(p, { bigint: true });
+    if (!st.isFile()) return null;
+    return {
+      dev: String(st.dev),
+      ino: String(st.ino),
+      size: String(st.size),
+      mtime_ns: String(st.mtimeNs),
+      ctime_ns: String(st.ctimeNs),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameStatIdentity(a: FileStatIdentity | null, b: FileStatIdentity | null): boolean {
+  return (
+    !!a &&
+    !!b &&
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtime_ns === b.mtime_ns &&
+    a.ctime_ns === b.ctime_ns
+  );
+}
+
+/**
+ * Record the clean-close alignment marker. The marker is consumed by the next
+ * open, so a crash before clean close always falls back to restoring the
+ * durable snapshot. Returns false when the local DB still has a non-empty WAL
+ * or journal, or when durable state is missing/ahead with pending patches.
+ */
+export function writeLocalAlignMarker(
+  localPath: string,
+  snapshotPath: string,
+  statePath: string,
+  patchesDir: string,
+  expectedState?: Pick<SnapshotApplyState, "seq" | "db_size" | "page_size" | "updated_at">,
+): boolean {
+  try {
+    const state = readJsonFile<SnapshotApplyState>(statePath);
+    if (!state || !Number.isFinite(state.seq)) return false;
+    if (
+      expectedState &&
+      (state.seq !== expectedState.seq ||
+        state.db_size !== expectedState.db_size ||
+        state.page_size !== expectedState.page_size ||
+        String(state.updated_at ?? "") !== String(expectedState.updated_at ?? ""))
+    ) {
+      return false;
+    }
+    if (listPatchFiles(patchesDir).some((p) => p.seq > state.seq)) return false;
+    if (fileSize(`${localPath}-wal`) > 0 || fileSize(`${localPath}-journal`) > 0) return false;
+    const local = statIdentity(localPath);
+    const snapshot = statIdentity(snapshotPath);
+    if (!local || !snapshot) return false;
+    const marker: LocalAlignMarker = {
+      schema: LOCAL_ALIGN_SCHEMA,
+      durable: {
+        state_updated_at: String(state.updated_at ?? ""),
+        seq: state.seq,
+        db_size: state.db_size,
+        page_size: state.page_size,
+        snapshot,
+      },
+      local,
+      recorded_at: new Date().toISOString(),
+    };
+    fs.writeFileSync(localAlignMarkerPath(localPath), JSON.stringify(marker, null, 2) + "\n");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Validate that localPath is byte-identical (by stat identity) to its last clean close and durable state is unchanged. */
+export function inspectLocalAlignMarker(
+  localPath: string,
+  snapshotPath: string,
+  statePath: string,
+  patchesDir: string,
+): LocalAlignCheck {
+  let marker: LocalAlignMarker;
+  try {
+    marker = JSON.parse(fs.readFileSync(localAlignMarkerPath(localPath), "utf8"));
+  } catch (e: any) {
+    return { aligned: false, reason: e?.code === "ENOENT" ? "no clean-close marker" : "unreadable marker" };
+  }
+  if (!marker || marker.schema !== LOCAL_ALIGN_SCHEMA || !marker.durable || !marker.local) {
+    return { aligned: false, reason: "marker schema mismatch" };
+  }
+  let state: SnapshotApplyState;
+  try {
+    state = readJsonFile<SnapshotApplyState>(statePath);
+  } catch {
+    return { aligned: false, reason: "durable state unreadable" };
+  }
+  if (
+    !state ||
+    marker.durable.seq !== state.seq ||
+    marker.durable.db_size !== state.db_size ||
+    marker.durable.page_size !== state.page_size ||
+    marker.durable.state_updated_at !== String(state.updated_at ?? "")
+  ) {
+    return { aligned: false, reason: "durable state changed" };
+  }
+  if (listPatchFiles(patchesDir).some((p) => p.seq > state.seq)) {
+    return { aligned: false, reason: "pending durable patches" };
+  }
+  if (!sameStatIdentity(statIdentity(localPath), marker.local)) {
+    return { aligned: false, reason: "local DB changed" };
+  }
+  if (!sameStatIdentity(statIdentity(snapshotPath), marker.durable.snapshot)) {
+    return { aligned: false, reason: "durable snapshot changed" };
+  }
+  if (fileSize(`${localPath}-wal`) > 0 || fileSize(`${localPath}-journal`) > 0) {
+    return { aligned: false, reason: "local wal/journal pending" };
+  }
+  return { aligned: true, state, reason: "local DB aligned with durable state" };
 }
 
 function estimatePatchBytes(pageCount: number, pageSize: number): number {
@@ -453,7 +612,7 @@ export class SnapshotApplyDatabase {
           bottleneck: "local_io",
           note: "open local WAL hot DB",
         });
-        if (this.opts.verifyRestore !== false) {
+        if (this.opts.verifyRestore !== false && !this.restoreInfo.restore_skipped) {
           const tCheck = performance.now();
           const row = this.db.driver.prepare("PRAGMA quick_check").get() as any;
           const value = String(Object.values(row ?? {})[0] ?? "").toLowerCase();
@@ -467,6 +626,7 @@ export class SnapshotApplyDatabase {
         this.restoreInfo.elapsed_ms = performance.now() - t0;
       } else {
         // Bootstrap from an existing local DB or a fresh empty DB.
+        unlinkQuiet(localAlignMarkerPath(this.localPath));
         const hadLocal = fileSize(this.localPath) > 0;
         const tOpen = performance.now();
         this.openLocalDb();
@@ -780,6 +940,32 @@ export class SnapshotApplyDatabase {
   }
 
   private restoreLocalFromDurable(t0: number, phases: ColdPhaseRec[]): void {
+    const tVerify = performance.now();
+    const markerPath = localAlignMarkerPath(this.localPath);
+    const align = inspectLocalAlignMarker(this.localPath, this.snapshotPath, this.statePath, this.patchesDir);
+    unlinkQuiet(markerPath);
+    this.coldPhase(phases, "local_verify", tVerify, {
+      bottleneck: "metadata_rpc",
+      files: 1,
+      note: align.aligned ? "local hot DB aligned with durable state; skipped copy" : `restore required: ${align.reason}`,
+    });
+    if (align.aligned && align.state) {
+      this.state = align.state;
+      this.pageSize = this.state.page_size || 4096;
+      this.restoreInfo = {
+        mode: "snapshot-apply",
+        source: "durable",
+        bytes: 0,
+        patches: 0,
+        recovered_patches: 0,
+        recovered_pages: 0,
+        recovered_bytes: 0,
+        elapsed_ms: performance.now() - t0,
+        local_identity_preserved: true,
+        restore_skipped: true,
+      };
+      return;
+    }
     this.state = readJsonFile<SnapshotApplyState>(this.statePath);
     this.pageSize = this.state.page_size || 4096;
     const tRecover = performance.now();
@@ -1448,11 +1634,16 @@ export class SnapshotApplyDatabase {
       clearInterval(this.timer);
       this.timer = null;
     }
+    let cleanClose = false;
     try {
       if (!this.fenced) await this.flush();
+      cleanClose = !this.fenced;
     } finally {
       try {
         if (this.db) await this.db.close();
+        if (cleanClose && this.mode === "snapshot-apply") {
+          writeLocalAlignMarker(this.localPath, this.snapshotPath, this.statePath, this.patchesDir, this.state);
+        }
       } finally {
         try {
           if (this.lease) releaseLease(this.durableDir, this.lease);

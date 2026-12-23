@@ -39,10 +39,13 @@ import {
   type RuntimePhase,
 } from "./runtime-ops.ts";
 import {
+  inspectLocalAlignMarker,
   listPatchFiles,
+  localAlignMarkerPath,
   pruneAppliedPatches,
   resolveSnapshotApplyMode,
   restoreSnapshotFilePreservingIdentity,
+  writeLocalAlignMarker,
   type SnapshotApplyMode,
   type SnapshotApplyOpMeta,
   type SnapshotApplyOptions,
@@ -396,7 +399,7 @@ export class SnapshotApplySyncDatabase {
           bottleneck: "local_io",
           note: "open local WAL hot DB",
         });
-        if (this.opts.verifyRestore !== false) {
+        if (this.opts.verifyRestore !== false && !this.restoreInfo.restore_skipped) {
           const tCheck = performance.now();
           const row = this.driver.prepare("PRAGMA quick_check").get() as any;
           const value = String(Object.values(row ?? {})[0] ?? "").toLowerCase();
@@ -409,6 +412,7 @@ export class SnapshotApplySyncDatabase {
         coldBytes = this.restoreInfo.bytes;
         this.restoreInfo.elapsed_ms = performance.now() - t0;
       } else {
+        unlinkQuiet(localAlignMarkerPath(this.localPath));
         const hadLocal = fileSize(this.localPath) > 0;
         const tOpen = performance.now();
         this.openDriver();
@@ -747,6 +751,32 @@ export class SnapshotApplySyncDatabase {
   }
 
   private restoreLocalFromDurable(t0: number, phases: ColdPhaseRec[]): void {
+    const tVerify = performance.now();
+    const markerPath = localAlignMarkerPath(this.localPath);
+    const align = inspectLocalAlignMarker(this.localPath, this.snapshotPath, this.statePath, this.patchesDir);
+    unlinkQuiet(markerPath);
+    this.coldPhase(phases, "local_verify", tVerify, {
+      bottleneck: "metadata_rpc",
+      files: 1,
+      note: align.aligned ? "local hot DB aligned with durable state; skipped copy" : `restore required: ${align.reason}`,
+    });
+    if (align.aligned && align.state) {
+      this.state = align.state;
+      this.pageSize = this.state.page_size || 4096;
+      this.restoreInfo = {
+        mode: "snapshot-apply",
+        source: "durable",
+        bytes: 0,
+        patches: 0,
+        recovered_patches: 0,
+        recovered_pages: 0,
+        recovered_bytes: 0,
+        elapsed_ms: performance.now() - t0,
+        local_identity_preserved: true,
+        restore_skipped: true,
+      };
+      return;
+    }
     this.state = readJsonFile<SnapshotApplyState>(this.statePath);
     this.pageSize = this.state.page_size || 4096;
     const tRecover = performance.now();
@@ -1411,11 +1441,16 @@ export class SnapshotApplySyncDatabase {
       clearInterval(this.timer);
       this.timer = null;
     }
+    let cleanClose = false;
     try {
       if (!this.fenced) this.flush();
+      cleanClose = !this.fenced;
     } finally {
       try {
         if (this.driver) this.driver.close();
+        if (cleanClose && this.mode === "snapshot-apply") {
+          writeLocalAlignMarker(this.localPath, this.snapshotPath, this.statePath, this.patchesDir, this.state);
+        }
       } finally {
         try {
           if (this.lease) releaseLease(this.durableDir, this.lease);

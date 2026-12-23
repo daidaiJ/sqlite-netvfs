@@ -8,6 +8,7 @@ import test from "node:test";
 import {
   SnapshotApplyDatabase,
   listPatchFiles,
+  localAlignMarkerPath,
   openSnapshotApplyDatabase,
 } from "../src/index.ts";
 
@@ -315,6 +316,65 @@ test("SnapshotApply cold restore preserves local file identity on the async path
     const during = fs.statSync(localPath, { bigint: true });
     assert.equal(during.dev, before.dev);
     assert.equal(during.ino, before.ino);
+  } finally {
+    await restored.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApply skips cold restore after a clean close and restores after external local changes", async () => {
+  const dir = tempDir("nv-snap-align-");
+  const localPath = path.join(dir, "align-local", "hot.db");
+  const durableDir = path.join(dir, "align-durable");
+  const open = () =>
+    openSnapshotApplyDatabase({
+      localPath,
+      fastLocalPath: true,
+      durableDir,
+      leaseTtlMs: 5000,
+      autoStart: false,
+      runtimeOps: false,
+    });
+
+  const seed = await open();
+  try {
+    await seed.write((tx: any) => {
+      tx.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+      tx.run("INSERT INTO t(id, v) VALUES(1, 'async-base')");
+    });
+    await seed.flush();
+  } finally {
+    await seed.close();
+  }
+  assert.equal(fs.existsSync(localAlignMarkerPath(localPath)), true);
+
+  const fast = await open();
+  try {
+    assert.equal(fast.restoreInfo.restore_skipped, true);
+    assert.equal(fast.restoreInfo.source, "durable");
+    assert.equal(fast.restoreInfo.bytes, 0);
+    assert.equal(fast.restoreInfo.local_identity_preserved, true);
+    assert.equal(fs.existsSync(localAlignMarkerPath(localPath)), false);
+    const value = await fast.read((tx: any) => tx.get("SELECT v FROM t WHERE id = 1"));
+    assert.equal((value as any).v, "async-base");
+  } finally {
+    await fast.close();
+  }
+
+  const raw = new DatabaseSync(localPath);
+  try {
+    raw.exec("INSERT INTO t(id, v) VALUES(2, 'external')");
+  } finally {
+    raw.close();
+  }
+  const restored = await open();
+  try {
+    assert.equal(restored.restoreInfo.restore_skipped, undefined);
+    assert.equal(restored.restoreInfo.source, "durable");
+    assert.ok(restored.restoreInfo.bytes > 0);
+    assert.equal(restored.restoreInfo.local_identity_preserved, true);
+    const rows = await restored.read((tx: any) => tx.all("SELECT v FROM t ORDER BY id"));
+    assert.deepEqual((rows as any[]).map((r) => r.v), ["async-base"]);
   } finally {
     await restored.close();
   }

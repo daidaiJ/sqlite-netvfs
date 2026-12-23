@@ -52,6 +52,7 @@ sqlite-netvfs/
 
 ## Release artifacts
 
+- [`v0.2.4`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.4): `sqlite-netvfs-driver-0.2.4.tgz` (SnapshotApply clean-reopen fast path skips the redundant snapshot copy and full `quick_check` while keeping durable restore on local/durable changes and crashes, plus all v0.2.3 self-heal fixes), `netvfs.so` (same build as v0.2.2), and `SHA256SUMS`.
 - [`v0.2.3`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.3): `sqlite-netvfs-driver-0.2.3.tgz` (SnapshotApply cold restore preserves local hot-file identity; leases reclaim same-host dead processes immediately, wait up to `leaseWaitMs` for cross-pod leases, and fence force-deleted/corrupt owners), `netvfs.so` (same build as v0.2.2), and `SHA256SUMS`.
 - [`v0.2.2`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.2): `netvfs.so` (Linux x86_64, sha256 `5908c528…d7fa3bca`), `sqlite-netvfs-driver-0.2.2.tgz` (compiled JS + `.d.ts`, SnapshotApply defaults to direct writes on local POSIX durable paths with `fastLocalPath` opt-in), and `SHA256SUMS`.
 - [`v0.1.0`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.1.0): initial `netvfs.so` and `sqlite-netvfs-driver-0.1.0.tgz` (group commit / inline netvfs baseline).
