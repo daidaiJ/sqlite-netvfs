@@ -1,12 +1,12 @@
-# SQLite NetVFS 方案接入与验证文档 v2.0
+# SQLite NetVFS 方案接入与验证文档 v2.1
 
-> 版本：v2.0（2026-12-23）
-> 前置版本：`C:\Users\sheng1.zhang\Downloads\SQLite-NetVFS-方案接入与验证文档.md`（v1.1，2026-12-22）
+> 版本：v2.1（2026-12-23）
+> 前置版本：`C:\Users\sheng1.zhang\Downloads\SQLite-NetVFS-方案接入与验证文档.md`（v1.1，2026-12-22）；v2.0（Snapshot-apply + 同步门面 + runtime ops）
 > 迁移交付包参考：`C:\Users\sheng1.zhang\Downloads\openclaw-sqlite-k8s-nfs-pvc-migration-20261222.zip`（v0.1.0 基线）
-> 仓库与验证证据：`docs/zh-CN/validation-report.md` §15（§15.1 Snapshot-apply、§15.2 异步数据库策略与 runtime ops、§15.3 同步 `DatabaseSync` 门面与 k3s 复测）、`docs/runtime-ops-and-index-layer.md`、`docs/zh-CN/deltastream.md`
-> 验证环境：k3s 跨节点 NFSv4.2 PVC（NFS 服务端 Ubuntu `10.254.254.105`，Pod 固定调度到 CentOS worker `k3s-103` `10.254.254.103`，`/pvc` 为 NFSv4.2，`/hot` 为 `emptyDir`；Node v24.24.0 / SQLite 3.54.1 / `node:sqlite`）
+> 仓库与验证证据：`docs/zh-CN/validation-report.md` §15（§15.1 Snapshot-apply、§15.2 异步数据库策略与 runtime ops、§15.3 同步 `DatabaseSync` 门面与 k3s 复测）、§16（NFSv3 PVC、NLM 锁、生产 NAS 检查、收益总结）、§17（轻量 metrics 与开销）、`docs/runtime-ops-and-index-layer.md`、`docs/zh-CN/deltastream.md`
+> 验证环境：k3s 跨节点 NFSv4.2 / NFSv3 PVC（NFS 服务端 Ubuntu `10.254.254.105`，Pod 固定调度到 CentOS worker `k3s-103` `10.254.254.103`，`/pvc` 为 NFS，`/hot` 为 `emptyDir`；Node v24.24.0 / SQLite 3.54.1 / `node:sqlite`）。生产目标存储为 NAS（NFSv3 场景需核对 NLM，见 §9.2）
 
-本版在 v1.1 与 20261222 交付包的基础上，吸收 fork 的增量组提交与“本地存储受限 + 长期积累后冷启动”优化，但将持久层改为 **PVC 物化快照 + 页级增量应用（Snapshot-apply）**，去掉 shard + delta + compaction 的写放大；并补上 OpenClaw 实际使用的同步 `node:sqlite`（`DatabaseSync`）门面与运行时 ops 慢根因统计表。
+本版在 v1.1 与 20261222 交付包的基础上，吸收 fork 的增量组提交与“本地存储受限 + 长期积累后冷启动”优化，但将持久层改为 **PVC 物化快照 + 页级增量应用（Snapshot-apply）**，去掉 shard + delta + compaction 的写放大；并补上 OpenClaw 实际使用的同步 `node:sqlite`（`DatabaseSync`）门面与运行时 ops 慢根因统计表。v2.1 增补 NFSv3 PVC 全链路验证（含 `local_lock=none`/NLM 锁实测与生产 NAS 落地检查）以及可选的轻量 SQLite metrics。
 
 ---
 
@@ -17,6 +17,8 @@
 3. **跨节点 k3s 同步实测（2026-12-23，同一次运行 7 个场景）**：`ported_snapshot_apply_sync` 为 **948.1 turns/s（p50 0.133 ms / p95 0.314 ms，原版同步基线 68.4 的 13.9×）**，历史读取 p50 0.099 ms，删除 p50 0.304 ms；state 库 2.01 MB 快照冷恢复内部 **23.25 ms**（拷贝 15.72 ms + `quick_check` 4.88 ms + 租约 3.59 ms）；5 个 `snapshot.db` 全部 `integrity_check=ok`，725 会话 / 14,590 消息精确匹配，compaction 0（§3、`validation-report.md` §15.3）。
 4. **运行时 ops 表驱动的慢根因追溯**：`runtime_ops`、`runtime_op_spans`、`cold_start_phases`、`query_plan_stats` 四张表写入本地统计库，可导出摘要并按操作输出 dominant bottleneck / breakdown。同步实测：冷启动 `nfs_read` 60.5%（快照拷贝）+ `metadata_rpc` 18.9%（租约）+ `verify_cpu` 18.8%（`quick_check`）；`patch_apply` `nfs_write` 50.7% + `local_io` 34.1%（WAL 捕获/编码）+ `metadata_rpc` 15.1%；warm 历史查询 `sql_table_lookup` 86–100%（本地热库 p50 0.024–0.038 ms，下一步杠杆是最近会话列表覆盖索引，而非 NFS）。
 5. **与 20261222 交付包的关系**：交付包里的 `assets/driver` 仍是 v0.1.0（仅同步门面/组提交/inline netvfs），`assets/snapshot-sidecar` 是 250 ms 全量快照 sidecar。本版的 SnapshotApply 与 runtime-ops 是仓库新增代码（`drivers/ts-sqlite/src/deltastream/{snapshot-apply,snapshot-apply-sync,runtime-ops}.ts` 与 `src/openclaw-adapter.ts` 新工厂），**尚未打进 v0.1.0 tgz/迁移包**；下次打包需更新 `assets/driver`（重新 `npm run build` 并打包）或直接携带源码，并按第 5 节把形态 A 的迁移步骤切到 SnapshotApply。
+6. **NFSv3 PVC 验证（v2.1）**：同一跨节点环境启用 NFSv3 后，`ported_snapshot_apply_sync` 为 **597.7 turns/s**（同次原版 28.8 的 **20.8×**、组提交 113.0 的 5.3×），history p50 0.105 ms；48 轮内联 Snapshot-apply 总写入 12.61 MB（全量快照 315.41 MB 的约 1/25）、0 compaction、冷恢复 40.34 ms（delta golden 509.39 ms 的约 1/12.6）；driver 冷恢复 48.41 ms，崩溃变体 59.97–78.60 ms。挂载行确认 `local_lock=none`，同节点双进程 NLM 竞争实测返回 `database is locked`（§16.3）；跨节点 NLM 与服务端重启回收需在生产 NAS 上补测。收益与成本见 §9.1。
+7. **轻量可选 SQLite metrics（v2.1）**：`src/sqlite-metrics.ts` 提供默认关闭的内存级指标（`cold_start`、`query`、`write`、`commit`、`maintenance`；固定计数器 + 对数桶直方图 + 有界 recent 环形缓冲，无额外 SQLite 文件）；`open*SnapshotApplyDatabase*` 与 OpenClaw 工厂接受 `metrics` 选项，`metricsSnapshot()` / `resetMetrics()` 读取/清零。k3s 实测开关绝对开销约 0.2–1.1 us/语句（`on` 模式下事务内插入 +0.24–0.45 us，相对 13.9–17.3%；`recentLimit: 0` 仅聚合更低）；默认关闭，建议诊断期开启或采样读取（§17、§9.3）。
 
 ---
 
@@ -30,8 +32,8 @@
 | 跨节点挂载 | `10.254.254.105:/ /pvc nfs4 rw,vers=4.2,rsize=1048576,wsize=1048576,hard,proto=tcp,timeo=600,retrans=2,clientaddr=10.254.254.103` |
 | 运行时 | Node v24.24.0 / SQLite 3.54.1 / `node:sqlite` 同步 `DatabaseSync` |
 | 新代码 | `src/deltastream/snapshot-apply.ts`（异步策略）、`snapshot-apply-sync.ts`（同步门面）、`runtime-ops.ts`（统计表/归因）、`openclaw-adapter.ts` 的 `openOpenClawSnapshotApplyDatabaseSync` |
-| 测试 | `test/snapshot-apply.test.ts`、`test/snapshot-apply-sync.test.ts`、`test/runtime-ops.test.ts` 等；本地全量 32 通过 / 0 失败 / 4 跳过（Windows 跳过 netvfs 专属用例） |
-| 新结果 | `drivers/ts-sqlite/bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`（7 场景，含同步 SnapshotApply）；`openclaw-deltastream-k3s-crossnode-nfs.json`（48 轮内联/异步策略/崩溃）；`openclaw-snapshot-apply-driver-*.json`（runtime ops 导出） |
+| 测试 | `test/snapshot-apply.test.ts`、`test/snapshot-apply-sync.test.ts`、`test/runtime-ops.test.ts`、`test/sqlite-metrics.test.ts` 等；本地全量 35 通过 / 0 失败 / 4 跳过（Windows 跳过 netvfs 专属用例） |
+| 新结果 | `drivers/ts-sqlite/bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`（7 场景，含同步 SnapshotApply）；`openclaw-deltastream-k3s-crossnode-nfs.json`（48 轮内联/异步策略/崩溃）；`openclaw-e2e-k3s-nfsv3-pvc.json`、`openclaw-deltastream-k3s-nfsv3-pvc.json`（NFSv3）；`metrics-overhead-k3s-nfsv4.json`、`-nfsv3.json`（metrics 开销）；`openclaw-snapshot-apply-driver-*.json`（runtime ops 导出） |
 
 `netvfs.so` 的角色不变：用于**直连 NFS**（形态 B/C）的 VFS 计数、`journal_cache` 与可选 `group=1`；SnapshotApply 形态下 SQLite 只在本地 `/hot` 运行，持久化走普通文件 `pwrite` + fsync + rename，**不依赖 `netvfs.so`**。
 
@@ -182,6 +184,9 @@ db.close(); // flush patch -> 释放租约 -> 关闭
 | H17 | OpenClaw 同步 `DatabaseSync` 门面（`SnapshotApplySyncDatabase`） | **跨节点 k3s 验证 + 单测** | 948.1 turns/s（13.9× 同次原版 68.4）、state 冷恢复 23.25 ms、5 库 integrity ok / 725 会话 / 14,590 消息、compaction 0；`test/snapshot-apply-sync.test.ts` 5 项通过（§15.3） |
 | H18 | 同步门面 main-thread timer 阻塞 | **已量化，未消除** | `patch_apply` 均值 6.07 ms（主线程）；worker thread/sidecar 方案未实现 |
 | H19 | 掉电/服务端重启/网络分区/真实 OpenClaw 二进制 | **未验证** | 仍需目标环境补测（第 7 节） |
+| H20 | NFSv3 PVC（`vers=3,local_lock=none`） | **跨节点 k3s 验证 + 单测** | 597.7 turns/s（20.8× 原版）、12.61 MB / 0 compaction、冷恢复 40.34 ms（§16、§9.1）；NLM 同节点双进程竞争通过（§16.3） |
+| H21 | 轻量可选 SQLite metrics | **跨节点 k3s 验证 + 单测** | 3 项单测通过；off/on/on_min/on_callback 开销 0.2–1.1 us/语句（§17、§9.3） |
+| H22 | 生产 NAS 跨节点 NFSv3 NLM / 网关 failover 锁回收 | **待目标环境验证** | 按 §9.2 检查表执行；本实验仅同节点双进程 NLM 竞争 |
 
 ---
 
@@ -203,7 +208,7 @@ db.close(); // flush patch -> 释放租约 -> 关闭
 
 ```bash
 npm run typecheck
-npm test                                  # 32 通过 / 0 失败 / 4 跳过（Windows）
+npm test                                  # 35 通过 / 0 失败 / 4 跳过（Windows）
 node bench/openclaw-e2e.ts --only ported_snapshot_apply_sync \
   --agents 2 --sessions 40 --messages-per-session 5 --turns 20 \
   --reads 5 --deletes 1 --delete-batch 3 --json bench/results/smoke.json
@@ -228,3 +233,57 @@ node bench/openclaw-e2e.ts \
 - 测试：`drivers/ts-sqlite/test/snapshot-apply.test.ts`、`test/snapshot-apply-sync.test.ts`、`test/runtime-ops.test.ts`。
 - 文档：`docs/zh-CN/validation-report.md` §15（含 §15.3）、`docs/runtime-ops-and-index-layer.md`、`docs/zh-CN/deltastream.md`、`drivers/ts-sqlite/README.zh-CN.md`、`examples/openclaw-migration/README.md`。
 - 旧版参考：`C:\Users\sheng1.zhang\Downloads\SQLite-NetVFS-方案接入与验证文档.md`（v1.1）；迁移交付包 `C:\Users\sheng1.zhang\Downloads\openclaw-sqlite-k8s-nfs-pvc-migration-20261222.zip`。
+
+---
+
+## 9. v2.1 增补：NFSv3 PVC、生产 NAS 与轻量 metrics
+
+### 9.1 NFSv3 PVC 收益
+
+验证环境与 §3 同一 k3s 跨节点集群；NFS 服务端启用 `+3 +4 +4.1 +4.2`，PV 使用 `examples/k8s/nfsv3-golden-lab.yaml`（`vers=3,hard,timeo=600,retrans=2,local_lock=none`，`/export`），Pod `dsvfs-node-v3` 固定 `k3s-103`。完整数据见 `validation-report.md` §16。
+
+| 指标（同一 NFSv3 PVC） | v3 原版 / 基线 | v3 SnapshotApply | 收益 |
+|---|---:|---:|---|
+| OpenClaw 形态 turns/s | 28.8（原版）、113.0（组提交） | 597.7 | 20.8× / 5.3× |
+| turn p50 / p95 | 29.542 / 58.708 ms | 0.135 / 0.294 ms | p50 约 219× 降低 |
+| 历史读取 p50 | 1.958 ms | 0.105 ms | 18.6× |
+| 删除 p50 | 5.430 ms | 0.488 ms | 11.1× |
+| 48 轮总写入字节（内联 / 驱动） | 全量快照 315.41 MB；delta golden 11.09 MB + 1 次 compaction | 12.61 MB / 13.66 MB，0 compaction | 对全量约 25× 更少；去掉 compaction |
+| 冷恢复（内联 / 驱动 / 崩溃） | delta golden 509.39 ms；全量 90.58 ms | 40.34 / 48.41 / 59.97–78.60 ms | 对 delta golden 10.5–12.6× 更快 |
+| 状态库冷恢复 | — | 28.50 ms（2.01 MB，租约 8.72 + 拷贝 18.37 + `quick_check` 3.56） | 与 v4.2 23.25 ms 同量级 |
+| 持久层 | — | 4 patch/库、0 compaction、5 库 `integrity_check=ok`、725 会话 / 14,590 消息 | 行数精确、无合并写放大 |
+
+- 与 NFSv4.2 对比：v3 吞吐为 v4.2 的 63%（597.7 vs 948.1），冷恢复 28.50 vs 23.25 ms，`patch_apply` 9.20 vs 6.07 ms；本地热库 turn 路径不变（0.135 vs 0.133 ms p50）。存储可选协议时优先 v4.2。
+- 成本/注意：5 库总启动 336.77 ms 包含 5 次 runtime-ops 建表与快照拷贝，在该 800 会话规模下高于原版 79.76 ms；冷恢复随快照大小线性增长，收益在写放大、历史读取、turn 吞吐与可预测恢复，不在小库启动。
+- 崩溃恢复：内联崩溃变体重放 1 个 patch / 22 页（90,112 B，12.01 ms），驱动崩溃变体重放 1 个 patch / 10 页（40,960 B），恢复后 3704/3707 条消息且 `integrity_check=ok`。
+
+### 9.2 生产 NAS 的 NFSv3 / NLM 检查
+
+生产 PVC 位于支持 NFSv3 的 NAS 时，实验内核 NFS 服务端的数字可作机制与量级参考；落地前需在生产 NAS 网关上确认：
+
+1. **协议选择**：若生产 NAS 支持 NFSv4.1/4.2，优先 v4.2（内建锁，不依赖 NLM/rpcbind 动态端口，本实验也更快）。只有 NFSv3 时再走下述检查。
+2. **NLM 可达**：`rpcinfo -p <nas-vip>` 应看到 `nfs` 3（tcp 2049）、`mountd`、`nlockmgr`（3/4）；防火墙/rpcbind 显式固定或放通 mountd、lockd、NSM 端口。挂载显式写 `vers=3,hard,timeo=600,retrans=2,local_lock=none`；`cat /proc/mounts` 确认 `local_lock=none`。
+3. **跨节点锁竞争**：两个不同节点的 Pod 挂同一 PVC，客户端 A `BEGIN IMMEDIATE` 持锁，B 以 `PRAGMA busy_timeout=0; BEGIN IMMEDIATE` 必须得到 `database is locked`；持锁时 `ss -tn` 应看到到 nlockmgr 的连接。若 B 也能写，NLM 未生效，禁止多客户端直连 SQLite。
+4. **不要用 `nolock` / `local_lock=all` 绕过 NLM**：这会使跨客户端互斥失效。SnapshotApply 设计本身要求单写者（租约 + fencing，`replicas: 1` + `Recreate`），NLM 是额外防线。
+5. **故障语义**：网关 failover/重启的 NLM grace/reclaim、`ESTALE`/`EIO`、`hard` 挂载卡住风险需实测；本次实验未覆盖。
+
+### 9.3 轻量可选 SQLite metrics
+
+`drivers/ts-sqlite/src/sqlite-metrics.ts`（导出 `SqliteMetrics`、`createSqliteMetrics` 及类型）是默认关闭的内存级指标收集器：
+
+- 类别：`cold_start`、`query`、`write`、`commit`、`maintenance`；不用额外 SQLite 文件。
+- 结构：固定计数器 + 对数桶直方图（p50/p95/p99 近似）+ `byOp` 聚合 + 有界 `recent` 环形缓冲（默认 64，可 0 关闭）+ 可选同步 `onEvent` 回调（可接 OTel/Prom/stderr）。
+- 接入：`openSnapshotApplyDatabase`、`openSnapshotApplyDatabaseSync`、`openOpenClawSnapshotApplyDatabaseSync` 的 `metrics?: boolean | SqliteMetrics | SqliteMetricsOptions`；`runtimeOps: false` 可只测轻量 metrics。同步门面通过既有 SQL 分类器记录 commit/rollback、读、写/DDL、`patch_apply`/`local_checkpoint` 与构造期 `cold_start` 阶段。
+- 读取：`db.metricsSnapshot()`（未开启返回 `null`）与 `db.resetMetrics()`；应采样读取（每次 6–14 us），不要逐语句调用。
+
+```ts
+const db = openOpenClawSnapshotApplyDatabaseSync("/hot/state.db", "/pvc/state", {
+  storageKind: "shared_network",
+  runtimeOps: false,
+  metrics: { recentLimit: 64, sqlLength: 80, onEvent: (e) => { /* export */ } },
+});
+db.prepare("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)").run(1, Date.now(), "user", "hi");
+const snap = db.metricsSnapshot();   // cold_start / query / write / commit / maintenance + byOp + recent
+```
+
+开销（k3s，`bench/metrics-overhead.ts --ops 20000 --rounds 5`，中位数，关闭 runtimeOps；`bench/results/metrics-overhead-k3s-nfsv4.json`、`-nfsv3.json`）：关闭与开启的绝对差约 **0.2–1.1 us/语句**。事务内插入基线最低（本地热库无 fsync 约 2.6 us），相对增幅最高（`on` +13.9–17.3%，绝对 +0.24–0.45 us）；autocommit 写（12.8–13.0 us，受 WAL fsync 支配）增幅 1.5–7.8%；`recentLimit: 0` 仅聚合把写开销压到约 +0.2–0.4 us；`onEvent` 空回调 + `sqlLength` 与 `on` 同量级。默认关闭时语句路径只有一次布尔判断、无分配。结论：保持可选开关与采样读取；如线上要常开，先用 `recentLimit: 0` 并接受每语句亚微秒成本；暂时不需要为相对百分比增加更复杂的采样机制。

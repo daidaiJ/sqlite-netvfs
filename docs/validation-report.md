@@ -407,7 +407,147 @@ The delete-candidate query (`SELECT id FROM sessions ORDER BY updated_at ASC, id
 
 Limitations of the sync facade: `ported_snapshot_apply_sync` is a single run; the timer applies patches synchronously on the main thread (~6 ms per apply here), so a turn loop that never yields to the event loop defers patches until `flush()`/`close()`; OpenClaw's async agent turns provide natural gaps, and a worker thread/sidecar would remove event-loop blocking (not implemented). Startup includes 5 runtime-ops schema initialisations, and `quick_check` runs synchronously inside the constructor. No power-loss injection was performed.
 
-Unit tests: `test/snapshot-apply-sync.test.ts` (sync `prepare/exec`, cold restore, crash replay, lease, runtime-ops attribution, OpenClaw adapter) in addition to `test/snapshot-apply.test.ts` and `test/runtime-ops.test.ts`. Local suite: 32 pass / 0 fail / 4 skipped (netvfs-only on Windows).
+Unit tests: `test/snapshot-apply-sync.test.ts` (sync `prepare/exec`, cold restore, crash replay, lease, runtime-ops attribution, OpenClaw adapter) in addition to `test/snapshot-apply.test.ts` and `test/runtime-ops.test.ts`. Local suite: 35 pass / 0 fail / 4 skipped (netvfs-only on Windows; 3 new tests in `test/sqlite-metrics.test.ts`).
+
+## 16. NFSv3 PVC validation (2026-12-23)
+
+**Server / mount.** The lab NFS server container (`itsthenetwork/nfs-server-alpine`, host network on `10.254.254.105`) was v4-only by image default: `/proc/fs/nfsd/versions` was `-3 +4 +4.1 +4.2`, and `rpc.nfsd` / `rpc.mountd` were started with `--no-nfs-version 3`. Enabling v3 required removing `--no-nfs-version 3` from both invocations in `/usr/bin/nfsd.sh` (backup kept at `/tmp/nfsd.sh.v4only.orig` on the host) and restarting the container; versions are now `+3 +4 +4.1 +4.2`. Export: `/export *(rw,fsid=0,async,no_subtree_check,no_auth_nlm,insecure,no_root_squash)`; `rpcinfo -p` shows `nfs` 3/4 on tcp 2049, `mountd` on tcp 49699, `nlockmgr` 3/4 on tcp 40029 / udp 53567. NFSv4.2 remains enabled.
+
+Manifest: `examples/k8s/nfsv3-golden-lab.yaml` adds PV `sqlite-dsvfs-v3-pv` (`server: 10.254.254.105`, `path: /export`, mountOptions `vers=3, hard, timeo=600, retrans=2`), PVC `sqlite-dsvfs-v3-pvc`, and pod `dsvfs-node-v3` pinned to `k3s-103` (`node:24-bookworm`, `/pvc` PVC + `/hot` emptyDir). The existing v4.2 PV/PVC/pod were left untouched; the v4.2 pod still ran the metrics benchmark after the server change. Mount line inside the pod:
+
+```
+10.254.254.105:/export /pvc nfs rw,relatime,vers=3,rsize=1048576,wsize=1048576,namlen=255,hard,proto=tcp,timeo=600,retrans=2,sec=sys,mountaddr=10.254.254.105,mountvers=3,mountport=49699,mountproto=tcp,local_lock=none,addr=10.254.254.105
+```
+
+Probe on the v3 PVC: single-client `DatabaseSync` tests of `DELETE`, `PERSIST` and `WAL` journal modes with `BEGIN IMMEDIATE`/`COMMIT` all succeeded with `PRAGMA integrity_check = ok` (WAL on NFSv3 remains single-client only and unsafe for shared writers).
+
+### 16.1 OpenClaw-shaped sync workload, NFSv3 vs NFSv4.2
+
+Raw: `drivers/ts-sqlite/bench/results/openclaw-e2e-k3s-nfsv3-pvc.json` (7 scenarios, one sequential run, same harness and defaults as §15.3). NFSv4.2 column is the same-run table from §15.3.
+
+| Scenario (sync `DatabaseSync`) | v3 Startup ms | v4.2 Startup ms | v3 History p50 ms | v4.2 History p50 ms | v3 Turns/s | v4.2 Turns/s | v3 Turn p50/p95 ms | v4.2 Turn p50/p95 ms | v3 Delete p50 ms | v4.2 Delete p50 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Stock OpenClaw NFS: DELETE+FULL | 79.76 | 5.66 | 1.958 | 0.095 | 28.8 | 68.4 | 29.542 / 58.708 | 10.223 / 47.073 | 5.43 | 2.569 |
+| Ported NFS: PERSIST+FULL | 289.02 | 26.63 | 8.832 | 0.737 | 21.1 | 53.8 | 41.812 / 100.424 | 11.334 / 74.903 | 5.582 | 2.301 |
+| Ported NFS: PERSIST+FULL + group commit | 592.39 | 9.82 | 6.78 | 0.550 | 113.0 | 681.6 | 67.495 / 113.978 | 11.333 / 15.249 | 20.146 | 4.729 |
+| Ported NFS: PERSIST+FULL + group commit + EXCLUSIVE | 348.32 | 9.71 | 0.067 | 0.065 | 668.2 | 386.2 | 9.071 / 33.955 | 19.076 / 41.644 | 4.033 | 5.693 |
+| Local hot WAL + 250 ms snapshot sidecar | 5.84 | 5.78 | 0.073 | 0.074 | 2,296.3 | 2,188.1 | 0.103 / 0.190 | 0.105 / 0.207 | 0.233 | 0.232 |
+| Local WAL reference (RWO shape) | 5.75 | 5.67 | 0.074 | 0.072 | 3,166.5 | 3,471.7 | 0.101 / 0.210 | 0.100 / 0.212 | 0.214 | 0.227 |
+| **SnapshotApply sync facade** | 336.77 | 253.69 | 0.105 | 0.099 | 597.7 | 948.1 | 0.135 / 0.294 | 0.133 / 0.314 | 0.488 | 0.304 |
+
+All 7 NFSv3 scenarios ended with `integrity_check=ok`, exact counts (725 sessions / 14,590 messages for state, 4,120 agent memory rows), and 0 compaction in the SnapshotApply scenario.
+
+SnapshotApply sync details on NFSv3:
+
+- State cold restore `restoreInfo.elapsed_ms` **28.50 ms** for 2,011,136 B (v4.2: 23.25 ms), all 4 agents restored from durable. Phases: `lease_acquire` 8.715 ms (v4.2 3.593), `policy_load` 0.524 (0.327), `recover_patches` 3.651 (0.994), `local_copy` 18.372 / 2,011,136 B (15.715), `db_open` 0.489 (0.487), `quick_check` 3.561 (4.878); state `cold_start` op 37.78 ms (27.21). Total 5-DB startup 336.77 ms includes five runtime-ops recorder schema initialisations (as in §15.3).
+- Durable counters identical to v4.2: 4 patches for state (205,144 B journal + 204,800 B applied + 408 B state; 50 pages; 1,089 WAL frames; 480 commits; 0 checkpoints; 1 chain reset), 4 patches per agent; final state `snapshot.db` 2,027,520 B + agents 360,448 B; `state.seq=6`, agent `seq=5`; all 5 durable snapshots pass `PRAGMA integrity_check`.
+- Runtime-ops root cause on v3: `cold_start` → `nfs_read` 52.0% (`local_copy` 18.37 ms) + `metadata_rpc` 36.5% (lease 8.72 ms + policy/recover) + `verify_cpu` 10.1% (`quick_check` 3.56 ms) + `local_io` 1.4%; `patch_apply` (4× avg 9.20 ms, p95 11.58) → `nfs_write` 52.7% + `local_io` 27.9% + `metadata_rpc` 19.4%; warm `query_recent_sessions` p50 0.026 ms (`sql_table_lookup` 81.6% + `temp_sort` 18.4%), `query_session_last50` p50 0.037 ms (`sql_table_lookup` 100%); `insert_message` avg 0.032 ms, `update_session` 0.018, `insert_meta` 0.012, `commit` 0.115, `delete_message` 0.156, `delete_session` 0.032 (all `local_io` 100%).
+
+### 16.2 48-round DeltaStream / SnapshotApply harness on NFSv3
+
+Raw: `drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-nfsv3-pvc.json` (`node bench/deltastream-nfs-e2e.ts all --root /pvc/v3-dsvfs-lab --local-root /hot/v3-dsvfs-lab ...`, default harness options: rounds 48, waves 2, turns 8, window 5 ms, delta flush 100 ms, local limit 16 MiB, compact 16). Same workload as §15 (240 sessions, seed 5.9 MB, 768 turn transactions, 2,304 messages, 1.244 MB logical).
+
+| Scenario (48 rounds) | Workload durable MB | Total MB | Compaction | Write stage mean ms | Cold restore internal ms | Integrity / messages |
+|---|---:|---:|---:|---:|---:|---|
+| Full snapshot baseline (49 snapshots) | 309.51 | 315.41 | 0 | 11.39 | 90.58 (copy 79.84 + open/check 10.55) | ok / 3704 |
+| Delta golden (adaptive, 16 MiB budget) | 5.18 | 11.09 | 1 × 2.16 MB | 16.08 | 509.39 (25 shards + 15 deltas; process total 573.44) | ok / 3704 |
+| Inline Snapshot-apply | 7.33 | 12.61 | **0** | 11.54 | 40.34 (copy 26.06 + open/check 11.16) | ok / 3704 |
+| Inline Snapshot-apply crash | 7.24 | 12.52 | **0** | 11.56 | 59.97 (replayed 1 patch / 22 pages / 90,112 B, 12.01 ms) | ok / 3704 |
+| `SnapshotApplyDatabase` driver (OpenClaw shape) | 7.76 | 13.66 | **0** | 21.99 | 48.41 (`restoreInfo`; process total 144.00) | ok / 3704 |
+| Driver crash | 7.84 | 13.74 | **0** | 24.18 | 78.60 (replayed 1 patch / 10 pages / 40,960 B) | ok / 3707 |
+
+Raw SQLite `DatabaseSync` op p50 (ms) on the NFSv3 PVC (same probe as §15 walkthrough; `local_wal_normal` on `/hot`):
+
+| Op | NFSv3 DELETE+FULL | NFSv3 PERSIST+FULL | NFSv3 PERSIST+FULL+EXCLUSIVE | NFSv3 WAL+NORMAL (reference) | Local WAL+NORMAL |
+|---|---:|---:|---:|---:|---:|
+| Single-row insert (autocommit) | 2.891 | 9.904 | 2.959 | 6.718 | 0.019 |
+| Batch 100 rows / txn | 4.800 | 30.562 | 3.987 | 14.175 | 0.529 |
+| Update session (autocommit) | 2.560 | 8.051 | 2.506 | 8.727 | 0.014 |
+| OpenClaw turn txn (3 insert + 1 update) | 2.969 | 7.634 | 3.667 | 2.357 | 0.045 |
+| Delete session + messages txn | 7.972 | 7.728 | 2.200 | 2.999 | 0.015 |
+| Recent-sessions query (warm) | 2.030 | 2.470 | 0.039 | 0.641 | 0.041 |
+| Last-50 messages query (warm) | 1.819 | 3.547 | 0.096 | 0.676 | 0.093 |
+
+Interpretation: NFSv3 works end-to-end on the PVC and the SnapshotApply strategy keeps its economics (zero compaction, 4 patches/DB, exact counts, 597.7 turns/s = 20.8× the v3 stock 28.8 and 5.3× v3 group commit 113.0). The v3 run pays substantially more metadata/RPC latency than v4.2 in this lab: every scenario's startup is higher (5.7–79.8 ms vs 5.8–337 ms scale; e.g. stock 79.76 vs 5.66 ms, PERSIST 289.02 vs 26.63 ms), cold restore is 28.50 vs 23.25 ms (lease 8.72 vs 3.59), `patch_apply` 9.20 vs 6.07 ms, and direct NFSv3 reads/fulls are slower (raw warm query 2.03 ms vs 0.05 ms on v4.2; full snapshot copy 79.84 ms vs 16.67–29.88 ms). The local hot turn path is unchanged (0.135 ms p50 vs 0.133 ms). Prefer NFSv4.2 when the storage class allows choosing the protocol; NFSv3 is validated and safe with the local-hot SnapshotApply design, single writer only (NLM locks were reachable through host-network dynamic ports 40029/53567; same-node multi-process NLM contention is covered in §16.3, cross-node contention and server restart/network partition were not tested).
+
+Limitations: single run for each protocol; the NFSv3 `delta golden` row uses the harness's default 16 MiB local budget (the v4.2 §15 golden table used 10 MiB and 3 compactions, so only the deterministic byte rows and same-harness comparisons should be compared directly); enabling v3 changed the shared lab server config (v4.2 remained enabled and usable); NFSv3 dynamic mountd/lockd ports require reachable rpcbind/mountd/nlockmgr in production; do not replace NLM with `nolock` (not tested, and it disables cross-client lock exclusion).
+
+### 16.3 NLM lock and `local_lock=none` probe
+
+`local_lock=none` disables client-local POSIX byte-range locking on NFSv3, so SQLite's `fcntl` lock requests go to the server NLM (`lockd` / `nlockmgr`). The pod mount line shows `local_lock=none`, the server's `rpcinfo -p` lists `nlockmgr` 3/4 (tcp 40029 / udp 53567), and the export has `no_auth_nlm,insecure`. `examples/k8s/nfsv3-golden-lab.yaml` now sets `local_lock=none` explicitly instead of relying on the node kernel default.
+
+Probe (`dsvfs-node-v3`, two independent processes in the same pod):
+
+- Process A opens `/pvc/nlm-lock-test/nlm2.db` and holds `BEGIN IMMEDIATE` for 20 s (acquired in 2 ms).
+- Process B runs `PRAGMA busy_timeout=0; BEGIN IMMEDIATE` and gets `database is locked` in 1 ms.
+- While A holds the lock, host `ss -tn` shows `10.254.254.105:40029` connected to `10.254.254.103:970` in `ESTAB` — the NLM port.
+- After A commits, B acquires in 4 ms, writes and commits; `COUNT(*)=3`, `PRAGMA integrity_check=ok`.
+
+Limitation: both processes run on `k3s-103` (same NFS client host). The control-plane host lacks `mount.nfs`, and self-mounting `local_lock=none` on the same host that runs the NFS server stalls NLM requests, so cross-node NLM contention and server restart/lock reclaim (grace/reclaim) were not exercised here; verify them against a production NAS and a multi-node PVC.
+
+**Production NAS checklist**
+
+- First confirm whether the production NAS offers NFSv4.1/4.2; prefer v4.2 when available (built-in locking, no NLM/rpcbind dynamic ports, and faster in this lab).
+- For NFSv3 only: confirm NFSv3 is enabled and `rpcinfo -p <nas-vip>` shows `nfs` 3 (tcp 2049), `mountd` and `nlockmgr` (3/4); allow rpcbind/mountd/lockd/NSM ports through firewalls; set `vers=3,local_lock=none` explicitly.
+- Cross-node acceptance: two pods on different nodes mount the same PVC; A holds `BEGIN IMMEDIATE`, B with `busy_timeout=0` must get `database is locked`. `cat /proc/mounts` must show `local_lock=none`; during the hold, `ss -tn` should show the nlockmgr connection. If B can write, NLM is not enforced and multi-client direct SQLite must not be used.
+- Do not use `nolock` or `local_lock=all` to work around NLM; both remove cross-client mutual exclusion. SnapshotApply is single-writer (lease + fencing) and NLM is defense in depth; lock reclaim and `ESTALE`/`EIO` handling after a gateway failover/restart still need real-device testing.
+
+### 16.4 NFSv3 PVC benefit summary
+
+| Metric (same NFSv3 PVC) | v3 stock / baseline | v3 SnapshotApply | Gain |
+|---|---:|---:|---|
+| OpenClaw-shaped turns/s | 28.8 (stock), 113.0 (group commit) | 597.7 | 20.8× / 5.3× |
+| Turn p50 / p95 | 29.542 / 58.708 ms | 0.135 / 0.294 ms | ~219× lower p50 |
+| History read p50 | 1.958 ms | 0.105 ms | 18.6× |
+| Delete p50 | 5.430 ms | 0.488 ms | 11.1× |
+| 48-round total bytes (inline / driver) | full snapshot 315.41 MB; delta golden 11.09 MB + 1 compaction | 12.61 MB / 13.66 MB, 0 compaction | ~25× less than full; no compaction |
+| Cold restore (inline / driver / crash) | delta golden 509.39 ms; full snapshot 90.58 ms | 40.34 / 48.41 / 59.97–78.60 ms | 10.5–12.6× faster than delta golden |
+| State DB cold restore | — | 28.50 ms (2.01 MB: lease 8.72 + copy 18.37 + `quick_check` 3.56) | same order as v4.2 23.25 ms |
+| Durable layout | — | 4 patches/DB, 0 compaction, 5 snapshots `integrity_check=ok`, 725 sessions / 14,590 messages | exact counts, no merge write amplification |
+
+Versus NFSv4.2: v3 reaches 63% of v4.2 throughput (597.7 vs 948.1), cold restore 28.50 vs 23.25 ms, `patch_apply` 9.20 vs 6.07 ms; v3 pays more metadata/RPC overhead while the local-hot turn path is unchanged (0.135 vs 0.133 ms p50). Cost and caveat: total 5-DB startup is 336.77 ms including five runtime-ops schema inits and snapshot copies, higher than stock 79.76 ms at this 800-session scale; cold restore grows linearly with snapshot size, so startup is not the win at this size — the wins are write bytes, history reads, turn throughput and predictable recovery. Prefer v4.2 when the storage class can choose; with NFSv3 only (some NAS setups), SnapshotApply still raises 28.8 turns/s to 597.7 with zero compaction.
+
+## 17. Lightweight optional SQLite metrics and switch overhead
+
+`src/sqlite-metrics.ts` adds an in-memory, opt-in metrics collector alongside (not replacing) the runtime-ops tables. It writes no SQLite file and keeps fixed-size counters, a log-bucket histogram and a bounded ring buffer per category: `cold_start`, `query`, `write`, `commit`, `maintenance`. Options are accepted on `openSnapshotApplyDatabase`, `openSnapshotApplyDatabaseSync` and `openOpenClawSnapshotApplyDatabaseSync`:
+
+```ts
+const db = openOpenClawSnapshotApplyDatabaseSync("/hot/state.db", "/pvc/state", {
+  storageKind: "shared_network",
+  runtimeOps: false,                         // isolate the lightweight metrics
+  metrics: {                                    // or true / a shared SqliteMetrics instance
+    recentLimit: 64,                            // 0 = aggregates only (lowest overhead)
+    sqlLength: 80,                              // optional SQL prefix on events
+    onEvent: (e) => { /* push to OTel/Prom/stderr */ },
+  },
+});
+db.prepare("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)").run(1, Date.now(), "user", "hi");
+db.exec("COMMIT");
+const snap = db.metricsSnapshot();   // { cold_start{lastPhases}, query, write, commit, maintenance, byOp, recent, total }
+db.resetMetrics();
+```
+
+The sync facade records through its existing `prepare()` proxy and `exec()` classifier (commit/rollback → `commit`, reads → `query`, writes/DDL → `write`; `patch_apply` / `local_checkpoint` → `maintenance`; cold init → `cold_start` with phase map). The async strategy records `write()`, `read()`, flush/checkpoint and cold init. With the option unset, `metricsSnapshot()` returns `null` and the code takes a single truthiness check per statement.
+
+Overhead measured with `bench/metrics-overhead.ts` (`--ops 20000 --rounds 5`, medians, runtime-ops disabled, local hot DB in `/hot`, durable dir in `/pvc`; raw `bench/results/metrics-overhead-k3s-nfsv4.json` and `metrics-overhead-k3s-nfsv3.json`). Modes: `off` (no metrics), `on` (`metrics: true`: aggregates + 64 recent events), `on_min` (`recentLimit: 0`: aggregates only), `on_callback` (empty `onEvent` + `sqlLength: 80`, no recent ring).
+
+| NFSv4.2 PVC (us/op unless noted) | off | on | Δ on | on_min | Δ on_min | on_callback | Δ on_callback |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Autocommit write | 12.786 | 13.778 | +7.8% (+0.99 us) | 12.988 | +1.6% (+0.20 us) | 13.749 | +7.5% (+0.96 us) |
+| In-transaction insert | 2.628 | 3.082 | +17.3% (+0.45 us) | 2.865 | +9.0% (+0.24 us) | 3.007 | +14.4% (+0.38 us) |
+| Indexed point query | 4.820 | 4.995 | +3.6% (+0.18 us) | 5.014 | +4.0% (+0.19 us) | 5.302 | +10.0% (+0.48 us) |
+| BEGIN IMMEDIATE + UPDATE + COMMIT (us/tx) | 9.18 | 9.62 | +4.8% (+0.44 us) | 9.58 | +4.3% (+0.40 us) | 9.53 | +3.8% (+0.35 us) |
+| `metricsSnapshot()` call (us) | — | 10.85 | — | 6.29 | — | 6.33 | — |
+
+| NFSv3 PVC (us/op unless noted) | off | on | Δ on | on_min | Δ on_min | on_callback | Δ on_callback |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Autocommit write | 12.954 | 13.445 | +3.8% (+0.49 us) | 13.143 | +1.5% (+0.19 us) | 13.087 | +1.0% (+0.13 us) |
+| In-transaction insert | 2.577 | 2.936 | +13.9% (+0.36 us) | 2.964 | +15.0% (+0.39 us) | 2.880 | +11.8% (+0.30 us) |
+| Indexed point query | 4.829 | 5.215 | +8.0% (+0.39 us) | 5.417 | +12.2% (+0.59 us) | 5.144 | +6.5% (+0.32 us) |
+| BEGIN IMMEDIATE + UPDATE + COMMIT (us/tx) | 9.06 | 10.20 | +12.6% (+1.14 us) | 9.94 | +9.7% (+0.88 us) | 9.68 | +6.8% (+0.62 us) |
+| `metricsSnapshot()` call (us) | — | 14.11 | — | 6.94 | — | 7.36 | — |
+
+Summary: the optional switch costs about **0.2–1.1 us per statement** in absolute terms on this k3s worker node (medians of 5 rounds; host CPU noise is visible in the few-µs baseline). In-transaction inserts show the highest relative delta (13.9–17.3% for `on`) because the baseline on local hot storage is only ~2.6 us with no fsync; autocommit writes (12.8–13.0 us, dominated by WAL fsync) show 1.5–7.8%. `recentLimit: 0` (aggregates only) keeps the cost near 0.2–0.4 us for writes; `metricsSnapshot()` costs 6–14 us per call and should be sampled, not called per statement; the optional callback is the caller's cost. Disabled mode has no record call or allocation on the statement path. The overhead is independent of NFS protocol since it runs on the local hot connection; differences between v4.2 and v3 rows are measurement noise, not protocol effects.
 
 ## Limits
 

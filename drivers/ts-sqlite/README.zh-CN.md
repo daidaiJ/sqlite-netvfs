@@ -213,6 +213,7 @@ node bench/bench.ts --rounds 100 --writers 8 --window-ms 2 --max-batch 64 \
 - 新进程仍对每个库执行一次真实热 journal 探测；缓存由该进程内 VFS 观察到的 journal 读写在内存维护。`EXCLUSIVE` 与 `journal_cache` 均为单写者假设；每库多连接、快照 sidecar 或多主机时勿用。
 - 容器回环参考（同主机 Docker NFSv4.2，`bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`，3 次）：原版 13.6–14.8 turns/s、PERSIST 18.5–20.4、直连 NFS 全栈 245.0–261.6（约 17–19×）、本地热库 1,817.8–1,975.5（快照均值 88.9–113.1 ms / 最大 90.7–133.9 ms）。那里 PERSIST 读惩罚大得多，所以 `journal_cache` 帮助更明显；这些倍数属于特定环境。
 - **同一跨节点 PVC 上的同步 SnapshotApply**（`bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`，7 个场景单次顺序运行，Node 24.24.0 / SQLite 3.54.1）：948.1 turns/s（p50 0.133 ms / p95 0.314 ms，为同次运行原版 68.4 的 13.9×），历史读取 p50 0.099 ms，删除 p50 0.304 ms。state 库 2.01 MB 快照冷恢复内部 23.25 ms（`local_copy` 15.72 ms、`quick_check` 4.88 ms、租约 3.59 ms）；5 库总启动 253.69 ms 包含 5 次 runtime-ops 统计库建表。持久写入每库 4 个 patch（state 205 KB journal + 205 KB apply；agent 各 94 KB + 94 KB），compaction 0；5 个 `snapshot.db` 全部 `integrity_check=ok` 且行数精确一致（725 会话 / 14,590 消息）。runtime ops 根因：冷启动 `nfs_read` 60.5% + `metadata_rpc` 18.9% + `verify_cpu` 18.8%；`patch_apply` `nfs_write` 50.7% + `local_io` 34.1%；warm 历史读取 `sql_table_lookup` 86–100%（本地热库 p50 0.024–0.038 ms，下一步是最近会话列表的覆盖索引）。同步定时器在主线程应用 patch（本次每次约 6 ms），需靠 turn 之间的让出驱动。
+- **NFSv3 PVC**（`bench/results/openclaw-e2e-k3s-nfsv3-pvc.json`、`openclaw-deltastream-k3s-nfsv3-pvc.json`，同一跨节点环境，`vers=3,hard,timeo=600,retrans=2,local_lock=none`）：`ported_snapshot_apply_sync` 为 597.7 turns/s（同次 v3 原版 28.8 的 20.8×、v3 组提交 113.0 的 5.3×），历史读取 p50 0.105 ms，state 冷恢复 28.50 ms（2.01 MB），5 个快照 `integrity_check=ok`、compaction 0。48 轮 DeltaStream：内联 Snapshot-apply 总写入 12.61 MB（全量快照 315.41 MB 的约 1/25），冷恢复 40.34 ms（delta golden 509.39 ms 的 1/12.6），driver 冷恢复 48.41 ms，崩溃重放 59.97–78.60 ms（1 patch / 10–22 页）。`local_lock=none` 把 SQLite 锁交给服务端 NLM；同节点双进程 `BEGIN IMMEDIATE` 竞争返回 `database is locked`，`ss -tn` 可见 nlockmgr 连接（跨节点 NLM 需在生产 NAS 上复验）。本实验 v3 吞吐为 v4.2 的 63%；可选协议时优先 v4.2。
 - 这是负载模拟，不是 OpenClaw 二进制实测；真实 `openclaw doctor`/Gateway 全链路仍属 H12。分层采纳与组合选型见 `../../docs/zh-CN/adoption-guide.md`，跨节点运行细节见 `../../docs/zh-CN/validation-report.md` §12 与 §15.3。
 
 ## DeltaStream 增量同步
@@ -245,6 +246,23 @@ const restored = await openDeltaStreamDatabase({
 - 分片按需模式：`mode: "sharded"` + `shardvfsSo` 写 `<local>.dscatalog`（hot/prefetch 分片列表）给规划中的 C `shardvfs` 扩展；TS 参考实现（分片规划、有界页缓存、远程页解析）位于 `src/deltastream/{prefetch,shard-store}.ts`。使原版 SQLite 驱动无需包装层的 C VFS 下推方案见 `../../docs/zh-CN/deltastream.md` §6，尚未构建。
 - 基准：`node bench/deltastream-bench.ts --out bench/results/deltastream-bench.json`（全量快照 vs DeltaStream、逐提交 vs 组提交合并、冷缓存参考、压缩）。结果：`bench/results/deltastream-bench.json`；分析：`../../docs/zh-CN/deltastream.md`。
 
+## 可选轻量 SQLite metrics
+
+`openSnapshotApplyDatabase`、`openSnapshotApplyDatabaseSync`、`openOpenClawSnapshotApplyDatabaseSync` 接受 `metrics?: boolean | SqliteMetrics | SqliteMetricsOptions`。默认关闭且不创建额外 SQLite 文件：按类别（`cold_start`、`query`、`write`、`commit`、`maintenance`）维护固定计数器、对数桶直方图、`byOp` 汇总和可选的有界 `recent` 环形缓冲。`db.metricsSnapshot()` 读取（未开启返回 `null`），`db.resetMetrics()` 清零。
+
+```ts
+const db = openOpenClawSnapshotApplyDatabaseSync("/hot/state.db", "/pvc/state", {
+  storageKind: "shared_network",
+  runtimeOps: false,                          // 隔离轻量 metrics 开销
+  metrics: { recentLimit: 64, sqlLength: 80, onEvent: (e) => { /* OTel/Prom/stderr */ } },
+});
+db.prepare("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)").run(1, Date.now(), "user", "hi");
+const snap = db.metricsSnapshot();             // cold_start / query / write / commit / maintenance + byOp + recent
+db.resetMetrics();
+```
+
+k3s worker 开销（`bench/metrics-overhead.ts --ops 20000 --rounds 5`，中位数，关闭 runtime-ops；`bench/results/metrics-overhead-k3s-nfsv4.json` / `-nfsv3.json`）：`metrics: true`（聚合 + 64 条 recent）约 **0.2–1.1 us/语句**。事务内插入的相对增幅最高（13.9–17.3%，绝对 +0.24–0.45 us），因为本地热库基线只有约 2.6 us；autocommit 写（12.8–13.0 us，受 WAL fsync 支配）增幅 1.5–7.8%。`recentLimit: 0`（仅聚合）把写开销降到约 +0.2–0.4 us。`metricsSnapshot()` 每次 6–14 us，应采样调用而非逐语句调用；`onEvent` 回调开销由调用方承担。关闭模式下语句路径只有一次布尔判断、无分配；开销发生在本地热连接上，与 NFS 协议无关。
+
 ## 测试
 
 ```bash
@@ -253,7 +271,7 @@ NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # 额外运行 netvfs 
 SHARDVFS_SO=/path/to/shardvfs.so node --test test/*.test.ts  # 扩展构建后额外运行分片 VFS 测试
 ```
 
-覆盖：`DatabaseSync` 接口兼容、OpenClaw 策略/PRAGMA 应用与 SSHFS 拒绝、组提交聚合与行完整性、savepoint 错误隔离、异步回调拒绝、关闭/重开完整性、WAL checkpoint、`lockingMode=EXCLUSIVE`、适配器行为、内联 netvfs 计数器、`journal_cache`、内联 `netvfs group=1` syncfs 路径、异步与同步 SnapshotApply（冷恢复、崩溃重放、租约、runtime-ops 归因、查询计划），以及 OpenClaw 同步 SnapshotApply 工厂。
+覆盖：`DatabaseSync` 接口兼容、OpenClaw 策略/PRAGMA 应用与 SSHFS 拒绝、组提交聚合与行完整性、savepoint 错误隔离、异步回调拒绝、关闭/重开完整性、WAL checkpoint、`lockingMode=EXCLUSIVE`、适配器行为、内联 netvfs 计数器、`journal_cache`、内联 `netvfs group=1` syncfs 路径、异步与同步 SnapshotApply（冷恢复、崩溃重放、租约、runtime-ops 归因、查询计划）、OpenClaw 同步 SnapshotApply 工厂，以及可选轻量 metrics（聚合、直方图、回调/recent 环形缓冲、同步/异步汇总）。
 
 ## 目录
 
@@ -262,15 +280,17 @@ drivers/ts-sqlite/
 ├─ src/sqlite-driver.ts      # DatabaseSync 兼容包装 + netvfs VFS/扩展加载
 ├─ src/group-commit.ts       # 单写者组提交队列与逐回调 savepoint
 ├─ src/openclaw-adapter.ts   # 存储检测、OpenClaw 策略、同步/组提交/snapshot-apply 工厂
+├─ src/sqlite-metrics.ts     # 可选轻量内存级 metrics 收集器
 ├─ src/deltastream/          # delta 流 + snapshot-apply 运行时、WAL 解析、durable 租约、runtime-ops 统计、预取、分片存储
 ├─ src/index.ts              # 导出
 ├─ test/driver.test.ts       # node:test 测试
 ├─ test/deltastream.test.ts  # delta 流编解码/恢复/合并/compaction/策略/缓存测试
-├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts
+├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts / sqlite-metrics.test.ts
 ├─ bench/bench.ts            # 可复现微基准脚本
 ├─ bench/openclaw-e2e.ts     # OpenClaw 风格端到端负载（启动/读取/turn/删除/快照/snapshot-apply）
 ├─ bench/deltastream-bench.ts # 全量快照 vs DeltaStream + 冷缓存/压缩基准
-└─ bench/results/            # 原始 JSON（linux-ext4、nfs-v42、openclaw-e2e-nfs*、openclaw-snapshot-apply-*）
+├─ bench/metrics-overhead.ts # off/on/on_min/on_callback 语句与打开/关闭开销基准
+└─ bench/results/            # 原始 JSON（linux-ext4、nfs-v42、openclaw-e2e-nfs*、openclaw-*-k3s-nfsv3-pvc、metrics-overhead-k3s-*）
 ```
 
 ## 限制

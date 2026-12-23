@@ -25,6 +25,13 @@ import { performance } from "node:perf_hooks";
 import { GroupCommitDatabase, type GroupCommitStats, type GroupPragmas } from "../group-commit.ts";
 import type { SqliteDriverOptions } from "../sqlite-driver.ts";
 import {
+  createSqliteMetrics,
+  type SqliteMetricCategory,
+  type SqliteMetrics,
+  type SqliteMetricsOptions,
+  type SqliteMetricsSnapshot,
+} from "../sqlite-metrics.ts";
+import {
   acquireLease,
   atomicWriteFile,
   fsyncDir,
@@ -76,6 +83,12 @@ export interface SnapshotApplyOptions {
    * dbPath/traceId/exportPath.
    */
   runtimeOps?: boolean | SnapshotApplyRuntimeOpsOptions;
+  /**
+   * Optional lightweight in-memory metrics (cold start, queries, writes,
+   * commits, maintenance) with no extra SQLite file. Pass true, a shared
+   * SqliteMetrics instance, or { onEvent, recentLimit, sqlLength }.
+   */
+  metrics?: boolean | SqliteMetrics | SqliteMetricsOptions;
 }
 
 export interface SnapshotApplyRuntimeOpsOptions extends RuntimeOpsOptions {
@@ -243,6 +256,7 @@ export class SnapshotApplyDatabase {
   lastCheckpoint: any = null;
   lastGroupStats: GroupCommitStats | null = null;
   runtimeOps: RuntimeOpsRecorder | null = null;
+  metrics: SqliteMetrics | null = null;
 
   statsCounter = {
     patchesWritten: 0,
@@ -289,6 +303,7 @@ export class SnapshotApplyDatabase {
     this.walPath = `${this.localPath}-wal`;
     this.leaseTtlMs = Math.max(1000, opts.leaseTtlMs ?? 10000);
     this.policy = { ...DEFAULT_POLICY, ...(opts.policy || {}) };
+    this.metrics = createSqliteMetrics(opts.metrics);
   }
 
   static async open(opts: SnapshotApplyOptions): Promise<SnapshotApplyDatabase> {
@@ -436,6 +451,15 @@ export class SnapshotApplyDatabase {
       }
 
       const coldTotal = performance.now() - initT0;
+      if (this.metrics) {
+        const phaseMap: Record<string, number> = {};
+        for (const ph of phases) phaseMap[ph.phase] = ph.duration_ms;
+        this.metrics.record("cold_start", "cold_start", coldTotal, {
+          ok: true,
+          bytes: coldBytes,
+          phases: phaseMap,
+        });
+      }
       if (this.runtimeOps) {
         const opId = this.runtimeOps.recordOp({
           trace_id: this.runtimeOps.bootId,
@@ -478,7 +502,16 @@ export class SnapshotApplyDatabase {
         }, interval);
         (this.timer as any).unref?.();
       }
-    } catch (e) {
+    } catch (e: any) {
+      if (this.metrics) {
+        const phaseMap: Record<string, number> = {};
+        for (const ph of phases) phaseMap[ph.phase] = ph.duration_ms;
+        this.metrics.record("cold_start", "cold_start", performance.now() - initT0, {
+          ok: false,
+          error: `${e?.code || e?.name || "Error"}: ${e?.message || e}`,
+          phases: phaseMap,
+        });
+      }
       try {
         if (this.db && !this.closed) await this.db.close().catch(() => undefined);
       } catch {
@@ -636,12 +669,21 @@ export class SnapshotApplyDatabase {
     try {
       if (this.backpressured) await this.drainLocalPressure();
       const res = await this.db.write(fn);
+      const duration = this.runtimeOps || this.metrics ? performance.now() - t0 : 0;
+      const opName = meta?.op_name ?? "write";
+      if (this.metrics) {
+        const category: SqliteMetricCategory = opName === "commit" ? "commit" : "write";
+        this.metrics.record(category, opName, duration, {
+          ok: true,
+          rows: Number((res as any)?.changes ?? 0),
+          sql: meta?.sql_text,
+        });
+      }
       if (this.runtimeOps) {
-        const duration = performance.now() - t0;
         const opId = this.runtimeOps.recordOp({
           phase: meta?.phase ?? "steady",
           op_group: meta?.op_group ?? "turn_write",
-          op_name: meta?.op_name ?? "write",
+          op_name: opName,
           duration_ms: duration,
           sql_text: meta?.sql_text ?? null,
           rows_returned: Number((res as any)?.changes ?? 0),
@@ -657,15 +699,21 @@ export class SnapshotApplyDatabase {
       }
       return res;
     } catch (e: any) {
+      const error = `${e?.code || e?.name || "Error"}: ${e?.message || e}`;
+      const opName = meta?.op_name ?? "write";
+      if (this.metrics) {
+        const category: SqliteMetricCategory = opName === "commit" ? "commit" : "write";
+        this.metrics.record(category, opName, performance.now() - t0, { ok: false, error, sql: meta?.sql_text });
+      }
       if (this.runtimeOps) {
         this.runtimeOps.recordOp({
           phase: meta?.phase ?? "steady",
           op_group: meta?.op_group ?? "turn_write",
-          op_name: meta?.op_name ?? "write",
+          op_name: opName,
           duration_ms: performance.now() - t0,
           sql_text: meta?.sql_text ?? null,
           status: "error",
-          error: `${e?.code || e?.name || "Error"}: ${e?.message || e}`,
+          error,
         });
       }
       throw e;
@@ -677,10 +725,17 @@ export class SnapshotApplyDatabase {
     const t0 = performance.now();
     try {
       const res = await this.db.read(fn);
+      const duration = this.runtimeOps || this.metrics ? performance.now() - t0 : 0;
+      const rowsReturned = Array.isArray(res) ? res.length : res === null || res === undefined ? 0 : 1;
+      const opName = meta?.op_name ?? "read";
+      if (this.metrics) {
+        this.metrics.record("query", opName, duration, {
+          ok: true,
+          rows: rowsReturned,
+          sql: meta?.sql_text,
+        });
+      }
       if (this.runtimeOps) {
-        const duration = performance.now() - t0;
-        const rowsReturned = Array.isArray(res) ? res.length : res === null || res === undefined ? 0 : 1;
-        const opName = meta?.op_name ?? "read";
         const opId = this.runtimeOps.recordOp({
           phase: meta?.phase ?? "steady",
           op_group: meta?.op_group ?? "history_read",
@@ -714,15 +769,24 @@ export class SnapshotApplyDatabase {
       }
       return res;
     } catch (e: any) {
+      const error = `${e?.code || e?.name || "Error"}: ${e?.message || e}`;
+      const opName = meta?.op_name ?? "read";
+      if (this.metrics) {
+        this.metrics.record("query", opName, performance.now() - t0, {
+          ok: false,
+          error,
+          sql: meta?.sql_text,
+        });
+      }
       if (this.runtimeOps) {
         this.runtimeOps.recordOp({
           phase: meta?.phase ?? "steady",
           op_group: meta?.op_group ?? "history_read",
-          op_name: meta?.op_name ?? "read",
+          op_name: opName,
           duration_ms: performance.now() - t0,
           sql_text: meta?.sql_text ?? null,
           status: "error",
-          error: `${e?.code || e?.name || "Error"}: ${e?.message || e}`,
+          error,
         });
       }
       throw e;
@@ -837,8 +901,15 @@ export class SnapshotApplyDatabase {
     this.statsCounter.prunedPatches += pruneAppliedPatches(this.patchesDir, this.state.seq, 1);
     const pruneMs = performance.now() - tPrune;
     const flushMs = performance.now() - tFlush + captureMs;
+    const written = this.metrics || this.runtimeOps ? buf.length + applyBytes + Buffer.byteLength(stateText) : 0;
+    if (this.metrics) {
+      this.metrics.record("maintenance", "patch_apply", flushMs, {
+        ok: true,
+        bytes: written,
+        rows: pages.size,
+      });
+    }
     if (this.runtimeOps) {
-      const written = buf.length + applyBytes + Buffer.byteLength(stateText);
       const opId = this.runtimeOps.recordOp({
         phase: "steady",
         op_group: "maintenance",
@@ -956,8 +1027,11 @@ export class SnapshotApplyDatabase {
     this.lastCheckpoint = await this.db.checkpoint("TRUNCATE");
     this.statsCounter.checkpoints++;
     this.updateLocalUsage();
+    const duration = performance.now() - t0;
+    if (this.metrics) {
+      this.metrics.record("maintenance", "local_checkpoint", duration, { ok: true });
+    }
     if (this.runtimeOps) {
-      const duration = performance.now() - t0;
       const opId = this.runtimeOps.recordOp({
         phase: "steady",
         op_group: "maintenance",
@@ -1106,6 +1180,16 @@ export class SnapshotApplyDatabase {
   runtimeOpsRootCause(opName: string, phase?: string) {
     if (!this.runtimeOps) throw new Error("runtime ops recording is disabled");
     return this.runtimeOps.rootCause(opName, phase);
+  }
+
+  /** Lightweight in-memory metrics snapshot, or null when the metrics option is off. */
+  metricsSnapshot(): SqliteMetricsSnapshot | null {
+    return this.metrics ? this.metrics.snapshot() : null;
+  }
+
+  /** Clear lightweight metrics counters (safe no-op when disabled). */
+  resetMetrics(): void {
+    this.metrics?.reset();
   }
 
   async close(): Promise<void> {

@@ -1,0 +1,63 @@
+# NFSv3 PVC validation lab (2026-12-23).
+# Same cross-node setup as deltastream-golden-lab.yaml, but the PV mounts the
+# export with NFSv3 (server exports /export with fsid=0; NFSv4 clients mount /).
+# The NFS server must have NFSv3 enabled (+3 in /proc/fs/nfsd/versions).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: sqlite-dsvfs-v3-pv
+spec:
+  capacity:
+    storage: 5Gi
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  nfs:
+    server: 10.254.254.105
+    path: /export
+  mountOptions:
+    - vers=3
+    - hard
+    - timeo=600
+    - retrans=2
+    # Send SQLite POSIX locks to the server NLM (nlockmgr) instead of keeping
+    # them local to the client; required for cross-client exclusion on NFSv3.
+    - local_lock=none
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sqlite-dsvfs-v3-pvc
+  namespace: sqlite-dsvfs-lab
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: ""
+  volumeName: sqlite-dsvfs-v3-pv
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dsvfs-node-v3
+  namespace: sqlite-dsvfs-lab
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: k3s-103
+  containers:
+    - name: node
+      image: node:24-bookworm
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]
+      volumeMounts:
+        - name: pvc
+          mountPath: /pvc
+        - name: hot
+          mountPath: /hot
+  volumes:
+    - name: pvc
+      persistentVolumeClaim:
+        claimName: sqlite-dsvfs-v3-pvc
+    - name: hot
+      emptyDir: {}

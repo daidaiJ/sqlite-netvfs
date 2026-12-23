@@ -189,3 +189,26 @@ FROM query_plan_stats ORDER BY total_ms DESC LIMIT 20;
 - 写路径：`turn_write` p95 6.728 ms（`local_fsync` 100%）；`patch_apply` 52 次，avg 13.745 ms / p95 25.313 ms，`nfs_write` 69.4% + `metadata_rpc` 24.8% + `local_io` 5.8%；无 compaction 行。
 - 同步门面（OpenClaw `DatabaseSync` 调用形态，`SnapshotApplySyncDatabase` / `openOpenClawSnapshotApplyDatabaseSync`，2026-12-23 跨节点 k3s 运行，验证报告 §15.3，原始 JSON `bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`）：`prepare().run/get/all/iterate` 与 `exec()` 自动记录 op 并按 SQL 语义归类，读 SQL 首次执行时采集 `EXPLAIN QUERY PLAN`。state 库结果：`cold_start` 27.21 ms（`nfs_read` 60.5% / `metadata_rpc` 18.9% / `verify_cpu` 18.8%）；`patch_apply` 4 次 avg 6.07 ms（`nfs_write` 50.7% / `local_io` 34.1% / `metadata_rpc` 15.1%）；`insert_message` avg 0.030 ms、`update_session` 0.017 ms、`commit` 0.089 ms（均 `local_io` 100%）；`query_recent_sessions` warm p50 0.024 ms（`sql_table_lookup` 86% + `temp_sort` 14%，`SCAN sessions USING INDEX idx_sessions_updated` 回表）；`query_session_last50` warm p50 0.035 ms（`sql_table_lookup` 100%）；`count_sessions` / `count_messages` 走覆盖索引（`sql_index_lookup`）。删除候选查询同样命中 `query_recent_sessions` 分类，计数为 115 而非 100。
 - 局限：`page_access_samples` 尚未采样；`rows_scanned` 未采集；`quick_check` 与 integrity_check 的读放大只记在阶段耗时，尚未按页归因；`runtime_op_spans` 的瓶颈分类来自 SQL 计划与操作分段，尚未接 C VFS 计数器。同步门面在主线程定时器中执行 `patch_apply`（每次约 6 ms），会阻塞事件循环对应时长；完全零阻塞需 worker thread/sidecar。
+
+## 7. 轻量可选 SQLite metrics（v2.1）
+
+runtime-ops 表适合事后根因追溯，但需要写 SQLite 统计库。若只需要在进程内观测冷启动、查询、写、提交和 patch 维护的计数/延迟，可用默认关闭的 `SqliteMetrics`（`src/sqlite-metrics.ts`）：
+
+- 类别：`cold_start`、`query`、`write`、`commit`、`maintenance`；不创建额外 SQLite 文件。
+- 结构：每类固定计数器 + 对数桶直方图（p50/p95/p99 近似）+ `byOp` 聚合 + 有界 `recent` 环形缓冲（默认 64 条，`recentLimit: 0` 关闭）+ 可选同步 `onEvent` 回调。
+- 接入：`openSnapshotApplyDatabase`、`openSnapshotApplyDatabaseSync`、`openOpenClawSnapshotApplyDatabaseSync` 的 `metrics?: boolean | SqliteMetrics | SqliteMetricsOptions`；同步门面复用已有 SQL 分类器（commit/rollback → `commit`，读 → `query`，写/DDL → `write`，`patch_apply`/`local_checkpoint` → `maintenance`，构造期初始化 → 带阶段表的 `cold_start`），异步策略记录 `write()`、`read()`、flush/checkpoint 与初始化。`runtimeOps: false` + `metrics: true` 可只启用轻量指标。
+- 读取：`db.metricsSnapshot()`（未启用返回 `null`）、`db.resetMetrics()`。
+
+```ts
+const db = openOpenClawSnapshotApplyDatabaseSync("/hot/state.db", "/pvc/state", {
+  storageKind: "shared_network",
+  runtimeOps: false,
+  metrics: { recentLimit: 64, sqlLength: 80, onEvent: (e) => { /* OTel / Prom / stderr */ } },
+});
+db.prepare("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)").run(1, Date.now(), "user", "hi");
+db.exec("COMMIT");
+const snap = db.metricsSnapshot(); // { cold_start, query, write, commit, maintenance, byOp, recent, total }
+db.resetMetrics();
+```
+
+开销（k3s worker，`bench/metrics-overhead.ts --ops 20000 --rounds 5`，5 轮中位数，runtime-ops 关闭；原始数据 `bench/results/metrics-overhead-k3s-nfsv4.json`、`-nfsv3.json`）：绝对开销约 **0.2–1.1 us/语句**，默认关闭时语句路径只有一次布尔判断、无分配。事务内插入基线最低（本地热库约 2.6 us），相对增幅最高：`on`（聚合 + 64 条 recent）为 +0.24–0.45 us（+13.9–17.3%）；`on_min`（`recentLimit: 0`，仅聚合）为 +0.19–0.39 us；空 `onEvent` + `sqlLength` 与 `on` 同量级。autocommit 写（12.8–13.0 us，主要受 WAL fsync 支配）增幅 1.5–7.8%。`metricsSnapshot()` 每次 6–14 us，应采样调用而非逐语句调用。开关开销只发生在本地热连接上，与 NFS 协议无关；v4.2/v3 行间差异为测量噪声。建议：默认保持关闭；诊断期使用默认 `metrics: true`，需要长期开启时用 `recentLimit: 0` 并接受亚微秒/语句成本；当前不需要再增加采样机制。

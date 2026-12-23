@@ -40,6 +40,16 @@ export {
   type SnapshotApplySyncOptions,
 } from "./deltastream/snapshot-apply-sync.ts";
 export {
+  SqliteMetrics,
+  createSqliteMetrics,
+  type SqliteMetricCategory,
+  type SqliteMetricEvent,
+  type SqliteMetricRecordExtra,
+  type SqliteMetricStat,
+  type SqliteMetricsOptions,
+  type SqliteMetricsSnapshot,
+} from "./sqlite-metrics.ts";
+export {
   RuntimeOpsRecorder,
   openRuntimeOpsRecorder,
   classifyQueryPlan,

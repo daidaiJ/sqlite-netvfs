@@ -39,6 +39,12 @@ Unsafe or no-gain items (measured):
 - `page_size=64K`: slower for small transactions and amplifies written bytes; keep 4K.
 - WAL works and is fast with one NFS client (`WAL+NORMAL` 324.9 txn/s, 0 fsync/txn), but relies on the NFS client page cache, fails with multiple clients, and is only for local hot DBs or RWO block devices.
 
+NFSv3 / NAS notes (2026-12-23):
+
+- NFSv3 PVCs (`vers=3,local_lock=none`) are validated with SnapshotApply: 597.7 turns/s for the OpenClaw shape (20.8× the same-run v3 stock 28.8), state cold restore 28.50 ms, 48-round zero compaction, 12.61 MB total writes (~25× less than the 315.41 MB full-snapshot baseline), and 40 ms-class cold restore (delta golden 509 ms). Use it when only v3 is available; throughput is 63% of v4.2 in this lab, so prefer v4.2 when the production NAS supports it.
+- On a production NAS with v3, set `local_lock=none` explicitly and confirm the gateway exposes `nlockmgr`; verify `BEGIN IMMEDIATE` contention between pods on two different nodes returns `database is locked`, otherwise disallow multi-client direct SQLite. Never use `nolock` / `local_lock=all`. Details: `../../docs/validation-report.md` §16.3.
+- The driver's optional `metrics` switch observes cold start/query/write/commit (off by default, ~0.2–1.1 us/statement); pass `metrics: true` or `{ recentLimit: 64 }` to SnapshotApply factories and sample `db.metricsSnapshot()`. See `../../docs/validation-report.md` §17.
+
 ---
 
 ## 2. Three deployment shapes (K8s examples)

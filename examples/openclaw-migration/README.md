@@ -39,6 +39,12 @@
 - `page_size=64K`：小事务更慢，写字节放大；保持 4K。
 - WAL 在 NFS 单客户端下能跑且快（`WAL+NORMAL` 324.9 txn/s、0 fsync/事务），但依赖 NFS 客户端页缓存，多客户端直接失败，**仅可用于本地盘热库或 RWO 块设备**。
 
+NFSv3 / NAS 补充（2026-12-23）：
+
+- NFSv3 PVC（`vers=3,local_lock=none`）已验证 SnapshotApply 可用：OpenClaw 形态 597.7 turns/s（同环境 v3 原版 28.8 的 20.8×），状态库冷恢复 28.50 ms，48 轮零 compaction、总写入 12.61 MB（约为全量快照 315.41 MB 的 1/25），冷恢复 40 ms 级（delta golden 509 ms）。只有 v3 时可用，但吞吐约为同环境 v4.2 的 63%；生产 NAS 支持 v4.2 时优先 v4.2。
+- 在生产 NAS 上用 v3 时，挂载显式写 `local_lock=none` 并确认网关 `nlockmgr` 可达；用两个不同节点的 Pod 检查 `BEGIN IMMEDIATE` 竞争必须得到 `database is locked`，否则禁止多客户端直连 SQLite。不要用 `nolock` / `local_lock=all`。详见 `../../docs/zh-CN/validation-report.md` §16.3。
+- 驱动可选 `metrics` 开关用于观测冷启动/查询/写/提交（默认关闭，约 0.2–1.1 us/语句）；在 SnapshotApply 工厂传 `metrics: true` 或 `{ recentLimit: 64 }`，`db.metricsSnapshot()` 采样读取。见 `../../docs/zh-CN/validation-report.md` §17。
+
 ---
 
 ## 2. 三种部署形态（K8s 示例）

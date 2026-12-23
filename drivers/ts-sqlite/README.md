@@ -217,7 +217,8 @@ Observations:
 - A fresh process still performs one real hot-journal probe per DB; the cache is populated by VFS-observed journal writes/reads in that process. `EXCLUSIVE` and `journal_cache` assume one writer; do not use them with multiple connections per DB, snapshot sidecars, or multiple hosts.
 - Container-loopback reference (same-host Docker NFSv4.2, `bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`, 3 runs): stock 13.6–14.8 turns/s, PERSIST 18.5–20.4, direct-NFS full stack 245.0–261.6 (~17–19×), local-hot 1,817.8–1,975.5 (snapshot 88.9–113.1 ms mean / 90.7–133.9 ms max). The PERSIST read penalty was much larger there, so `journal_cache` helped more; those multipliers are environment-specific.
 - **Sync SnapshotApply on the same cross-node PVC** (`bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`, one sequential run of 7 scenarios, Node 24.24.0 / SQLite 3.54.1): 948.1 turns/s (p50 0.133 ms / p95 0.314 ms; 13.9× the same-run stock 68.4), history read p50 0.099 ms, delete p50 0.304 ms. State DB cold restore is 23.25 ms internal for a 2.01 MB snapshot (`local_copy` 15.72 ms, `quick_check` 4.88 ms, lease 3.59 ms); total 5-DB startup 253.69 ms includes five runtime-ops recorder schema inits. Durable writes: 4 patches per DB (state 205 KB journal + 205 KB apply; agents 94 KB + 94 KB each), zero compaction; all 5 `snapshot.db` files pass `integrity_check` with exact counts (725 sessions / 14,590 messages). Runtime-ops root cause: cold start `nfs_read` 60.5% + `metadata_rpc` 18.9% + `verify_cpu` 18.8%; `patch_apply` `nfs_write` 50.7% + `local_io` 34.1%; warm history reads `sql_table_lookup` 86–100% (0.024–0.038 ms p50 on the local hot DB, next lever is a covering index for the recent-session list). The sync timer applies patches on the main thread (~6 ms per apply here); yields between turns drive it.
-- This is workload emulation, not the OpenClaw binary; the real `openclaw doctor`/Gateway end-to-end path remains H12. See `../../docs/adoption-guide.md` for layer-by-layer adoption and `../../docs/validation-report.md` §12 and §15.3 for the cross-node run details.
+- **NFSv3 PVC** (`bench/results/openclaw-e2e-k3s-nfsv3-pvc.json`, `openclaw-deltastream-k3s-nfsv3-pvc.json`, same cross-node setup with `vers=3,hard,timeo=600,retrans=2,local_lock=none`): `ported_snapshot_apply_sync` reaches 597.7 turns/s (20.8× the same-run v3 stock 28.8, 5.3× v3 group commit 113.0), history p50 0.105 ms, state cold restore 28.50 ms (2.01 MB), all 5 snapshots `integrity_check=ok` with zero compaction. On the 48-round DeltaStream harness, inline Snapshot-apply writes 12.61 MB total vs 315.41 MB for full snapshots (~25× less), restores in 40.34 ms vs 509.39 ms for delta golden (12.6×), driver restore 48.41 ms, crash replay 59.97–78.60 ms (1 patch / 10–22 pages). `local_lock=none` forwards SQLite locks to the server NLM; same-node two-process `BEGIN IMMEDIATE` contention returned `database is locked` while `ss -tn` showed the nlockmgr connection (cross-node NLM still to verify on a production NAS). v3 is 63% of v4.2 throughput here; prefer v4.2 when selectable.
+- This is workload emulation, not the OpenClaw binary; the real `openclaw doctor`/Gateway end-to-end path remains H12. See `../../docs/adoption-guide.md` for layer-by-layer adoption and `../../docs/validation-report.md` §12, §15.3 and §16 for the cross-node run details.
 
 ## DeltaStream incremental sync
 
@@ -249,6 +250,23 @@ const restored = await openDeltaStreamDatabase({
 - Sharded/on-demand mode: `mode: "sharded"` + `shardvfsSo` writes `<local>.dscatalog` with hot/prefetch shard lists for the planned C `shardvfs` extension; the TS reference for planning, bounded page cache and remote page resolution lives in `src/deltastream/{prefetch,shard-store}.ts`. The C VFS pushdown (so stock SQLite drivers need no wrapper) is specified in `../../docs/deltastream.md` §6 and is not built yet.
 - Benchmarks: `node bench/deltastream-bench.ts --out bench/results/deltastream-bench.json` (old full snapshot vs DeltaStream, per-commit vs group-commit deltas, cold-cache reference, compression). Results: `bench/results/deltastream-bench.json`; analysis: `../../docs/deltastream.md`.
 
+## Optional SQLite metrics
+
+`openSnapshotApplyDatabase`, `openSnapshotApplyDatabaseSync` and `openOpenClawSnapshotApplyDatabaseSync` accept `metrics?: boolean | SqliteMetrics | SqliteMetricsOptions`. It is off by default and creates no SQLite file: fixed counters, log-bucket histograms, `byOp` totals and an optional bounded `recent` ring are kept per category (`cold_start`, `query`, `write`, `commit`, `maintenance`). Read with `db.metricsSnapshot()` (returns `null` when off) and reset with `db.resetMetrics()`.
+
+```ts
+const db = openOpenClawSnapshotApplyDatabaseSync("/hot/state.db", "/pvc/state", {
+  storageKind: "shared_network",
+  runtimeOps: false,                          // isolate the lightweight metrics
+  metrics: { recentLimit: 64, sqlLength: 80, onEvent: (e) => { /* OTel/Prom/stderr */ } },
+});
+db.prepare("INSERT INTO messages(session_id, ts, role, content) VALUES(?, ?, ?, ?)").run(1, Date.now(), "user", "hi");
+const snap = db.metricsSnapshot();             // cold_start / query / write / commit / maintenance + byOp + recent
+db.resetMetrics();
+```
+
+Overhead on the k3s worker (`bench/metrics-overhead.ts --ops 20000 --rounds 5`, medians, runtime-ops off; `bench/results/metrics-overhead-k3s-nfsv4.json` / `-nfsv3.json`): about **0.2–1.1 us per statement** with `metrics: true` (aggregates + 64 recent). In-transaction inserts show the largest relative delta (13.9–17.3%, +0.24–0.45 us) because the local hot baseline is only ~2.6 us; autocommit writes (12.8–13.0 us, WAL fsync dominated) grow 1.5–7.8%. `recentLimit: 0` (aggregates only) lowers the cost to roughly +0.2–0.4 us for writes. `metricsSnapshot()` costs 6–14 us per call, so sample it rather than calling per statement; event callbacks are the caller's cost. Disabled mode adds one truthiness check per statement and no allocations. The overhead runs on the local hot connection and is independent of the NFS protocol.
+
 ## Tests
 
 ```bash
@@ -257,7 +275,7 @@ NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # also runs netvfs tes
 SHARDVFS_SO=/path/to/shardvfs.so node --test test/*.test.ts  # also runs sharded VFS test when built
 ```
 
-Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application and SSHFS rejection, group-commit batching and row integrity, savepoint error isolation, async-callback rejection, clean close/reopen integrity, WAL checkpoint, `lockingMode=EXCLUSIVE`, adapter behavior, inline netvfs counters, `journal_cache`, inline `netvfs group=1` syncfs path, async + synchronous SnapshotApply (cold restore, crash replay, lease, runtime-ops attribution, query plans), and the OpenClaw sync SnapshotApply factory.
+Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application and SSHFS rejection, group-commit batching and row integrity, savepoint error isolation, async-callback rejection, clean close/reopen integrity, WAL checkpoint, `lockingMode=EXCLUSIVE`, adapter behavior, inline netvfs counters, `journal_cache`, inline `netvfs group=1` syncfs path, async + synchronous SnapshotApply (cold restore, crash replay, lease, runtime-ops attribution, query plans), the OpenClaw sync SnapshotApply factory, and optional lightweight metrics (aggregation, histograms, callback/recent ring, sync/async rollup).
 
 ## Files
 
@@ -266,15 +284,17 @@ drivers/ts-sqlite/
 ├─ src/sqlite-driver.ts      # DatabaseSync-compatible wrapper + netvfs VFS/extension loading
 ├─ src/group-commit.ts       # single-writer group-commit queue with per-callback savepoints
 ├─ src/openclaw-adapter.ts   # storage detection, OpenClaw policy, sync/group-commit/snapshot-apply factories
+├─ src/sqlite-metrics.ts     # optional lightweight in-memory metrics collector
 ├─ src/deltastream/          # delta-stream + snapshot-apply runtime, WAL parser, durable leases, runtime-ops stats, prefetch, shard store
 ├─ src/index.ts              # exports
 ├─ test/driver.test.ts       # node:test suite
 ├─ test/deltastream.test.ts  # delta-stream codec/restore/coalescing/compaction/policy/cache tests
-├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts
+├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts / sqlite-metrics.test.ts
 ├─ bench/bench.ts            # reproducible microbenchmark script
 ├─ bench/openclaw-e2e.ts     # OpenClaw-like end-to-end workload (startup/read/turns/delete/snapshot/snapshot-apply)
 ├─ bench/deltastream-bench.ts # full-snapshot vs delta-stream + cold-cache/compression benchmark
-└─ bench/results/            # raw JSON (linux-ext4, nfs-v42, openclaw-e2e-nfs*, openclaw-snapshot-apply-*)
+├─ bench/metrics-overhead.ts # off/on/on_min/on_callback statement and open/close overhead benchmark
+└─ bench/results/            # raw JSON (linux-ext4, nfs-v42, openclaw-e2e-nfs*, openclaw-*-k3s-nfsv3-pvc, metrics-overhead-k3s-*)
 ```
 
 ## Limits

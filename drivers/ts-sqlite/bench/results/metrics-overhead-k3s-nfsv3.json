@@ -1,0 +1,94 @@
+{
+  "env": {
+    "node": "v24.24.0",
+    "sqlite": "3.54.1",
+    "platform": "linux",
+    "durableRoot": "/pvc/metrics-v3-work",
+    "localRoot": "/hot/metrics-work",
+    "runtimeOps": false,
+    "opsPerPhase": 20000,
+    "txPerPhase": 1000,
+    "rounds": 5
+  },
+  "modes": {
+    "off": {
+      "openMs": 24.808874999998807,
+      "writeUsPerOp": 12.9542349,
+      "writeOpsPerSec": 77194.83301943212,
+      "txWriteUsPerOp": 2.5768006999999984,
+      "txWriteOpsPerSec": 388078.1311492195,
+      "queryUsPerOp": 4.8286282000000025,
+      "queryOpsPerSec": 207098.15678084292,
+      "commitUsPerOp": 9.058036000000357,
+      "commitOpsPerSec": 110399.20795191813,
+      "closeMs": 266.54128200000014,
+      "snapshotUs": null,
+      "recordedOps": null
+    },
+    "on": {
+      "openMs": 32.58093600000029,
+      "writeUsPerOp": 13.444813800000004,
+      "writeOpsPerSec": 74378.12191939763,
+      "txWriteUsPerOp": 2.93563165000005,
+      "txWriteOpsPerSec": 340642.1919452949,
+      "queryUsPerOp": 5.215262600000005,
+      "queryOpsPerSec": 191744.89890499454,
+      "commitUsPerOp": 10.201503000000002,
+      "commitOpsPerSec": 98024.7714478935,
+      "closeMs": 240.39888799999994,
+      "snapshotUs": 14.11283999999796,
+      "recordedOps": 63005
+    },
+    "on_min": {
+      "openMs": 23.740208000000166,
+      "writeUsPerOp": 13.142594949999967,
+      "writeOpsPerSec": 76088.47444545208,
+      "txWriteUsPerOp": 2.9636779500000556,
+      "txWriteOpsPerSec": 337418.5781555588,
+      "queryUsPerOp": 5.416761749999978,
+      "queryOpsPerSec": 184612.14396221214,
+      "commitUsPerOp": 9.939500999999836,
+      "commitOpsPerSec": 100608.67240719796,
+      "closeMs": 264.13669500000015,
+      "snapshotUs": 6.942744999996648,
+      "recordedOps": 63005
+    },
+    "on_callback": {
+      "openMs": 38.39981799999987,
+      "writeUsPerOp": 13.08657334999998,
+      "writeOpsPerSec": 76414.19745681566,
+      "txWriteUsPerOp": 2.8796684999999345,
+      "txWriteOpsPerSec": 347262.1935476333,
+      "queryUsPerOp": 5.144004749999931,
+      "queryOpsPerSec": 194401.06465687332,
+      "commitUsPerOp": 9.67668599999979,
+      "commitOpsPerSec": 103341.16452678341,
+      "closeMs": 275.8750630000004,
+      "snapshotUs": 7.356149999995978,
+      "recordedOps": 63005
+    }
+  },
+  "delta": {
+    "on": {
+      "writeUsPerOpPct": 3.787015626835704,
+      "txWriteUsPerOpPct": 13.925444447451909,
+      "queryUsPerOpPct": 8.007127158806773,
+      "commitUsPerOpPct": 12.623785111911687,
+      "writeOpsPerSecPct": -3.6488337235284165
+    },
+    "on_min": {
+      "writeUsPerOpPct": 1.4540422607279417,
+      "txWriteUsPerOpPct": 15.01386001641716,
+      "queryUsPerOpPct": 12.180137414596864,
+      "commitUsPerOpPct": 9.73130378372801,
+      "writeOpsPerSecPct": -1.4332028850966374
+    },
+    "on_callback": {
+      "writeUsPerOpPct": 1.021584454979901,
+      "txWriteUsPerOpPct": 11.753636980925078,
+      "queryUsPerOpPct": 6.531390219688661,
+      "commitUsPerOpPct": 6.829846999939165,
+      "writeOpsPerSecPct": -1.0112536449427265
+    }
+  }
+}

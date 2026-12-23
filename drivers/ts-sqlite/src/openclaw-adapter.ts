@@ -8,6 +8,7 @@ import {
   type SnapshotApplySyncOptions,
 } from "./deltastream/snapshot-apply-sync.ts";
 import type { PolicyConfig } from "./deltastream/types.ts";
+import type { SqliteMetrics, SqliteMetricsOptions } from "./sqlite-metrics.ts";
 
 export type StorageKind = "local" | "shared_network" | "unsupported";
 export type OpenClawJournalPolicy = "WAL" | "DELETE" | "PERSIST";
@@ -227,6 +228,7 @@ export type OpenClawSnapshotApplyAdapterOptions = Omit<OpenClawAdapterOptions, "
   tickIntervalMs?: number;
   verifyRestore?: boolean;
   runtimeOps?: SnapshotApplySyncOptions["runtimeOps"];
+  metrics?: boolean | SqliteMetrics | SqliteMetricsOptions;
   driverOptions?: Partial<SqliteDriverOptions>;
 };
 
@@ -259,5 +261,6 @@ export function openOpenClawSnapshotApplyDatabaseSync(
     foreignKeys: options.foreignKeys,
     driverOptions: options.driverOptions,
     runtimeOps: options.runtimeOps,
+    metrics: options.metrics,
   });
 }

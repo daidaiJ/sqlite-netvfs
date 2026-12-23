@@ -52,7 +52,7 @@ Rules:
 - `replicas: 1`, `strategy: Recreate`, never a RollingUpdate; no second pod/node may mount/write.
 - Batch writes into transactions (100 rows/txn: 12,918 rows/s with PERSIST+EXCLUSIVE vs ~315 rows/s single-row).
 - Never `WAL` on shared mounts (`-shm`/mmap is host-local; second NFS client fails at `PRAGMA journal_mode=WAL` with `disk I/O error`).
-- Never `nolock`; avoid `noac` (throughput 0.4–0.7× of default caching). Use NFSv4.1/4.2, `hard,timeo=600,retrans=2`, default caching.
+- Never `nolock`; avoid `noac` (throughput 0.4–0.7× of default caching). Prefer NFSv4.1/4.2 (`hard,timeo=600,retrans=2`, default caching). If only NFSv3 is available, mount with `local_lock=none` so SQLite's POSIX locks go to the server NLM (`nlockmgr` must be reachable), and verify cross-node `BEGIN IMMEDIATE` contention returns `database is locked`; an in-memory local-hot SnapshotApply setup (see `validation-report.md` §16) avoids direct SQLite locking on the share.
 - Under AppArmor/containers, ensure the process can open the DB and create `-journal`.
 - If target storage makes metadata very cheap and fsync very expensive, compare `DELETE` vs `PERSIST`; our NFSv4.2 loopback showed metadata (`create+fsync+unlink` p50 5.61ms) dominating.
 - Manifest: `examples/k8s/rwx-nfs-single-writer.yaml`.
