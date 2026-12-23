@@ -52,7 +52,7 @@ sqlite-netvfs/
 
 ## 发布产物
 
-- [`v0.2.0`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.0)：`netvfs.so`（Linux x86_64，sha256 `5908c528…d7fa3bca`）、`sqlite-netvfs-driver-0.2.0.tgz`（编译后的 JS + `.d.ts`，含 SnapshotApply、runtime-ops 与轻量 metrics）与 `SHA256SUMS`。
+- [`v0.2.1`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.1)：`netvfs.so`（Linux x86_64，sha256 `5908c528…d7fa3bca`）、`sqlite-netvfs-driver-0.2.1.tgz`（编译后的 JS + `.d.ts`，含 SnapshotApply、runtime-ops 与轻量 metrics）与 `SHA256SUMS`。
 - [`v0.1.0`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.1.0)：初始 `netvfs.so` 与 `sqlite-netvfs-driver-0.1.0.tgz`（组提交 / 内联 netvfs 基线）。
 
 ## 快速开始

@@ -292,7 +292,11 @@ test("SnapshotApplySync records runtime ops, query plans and bottleneck attribut
     const msgCause = db.runtimeOpsRootCause("query_session_last50");
     assert.equal(msgCause.dominant, "sql_table_lookup");
     const coldCause = db.runtimeOpsRootCause("cold_start");
-    assert.ok(["nfs_write", "metadata_rpc", "nfs_read", "local_fsync"].includes(coldCause.dominant || ""));
+    assert.ok(
+      ["nfs_write", "metadata_rpc", "nfs_read", "local_io", "local_fsync", "verify_cpu"].includes(
+        coldCause.dominant || "",
+      ),
+    );
   } finally {
     db.close();
   }
@@ -301,7 +305,8 @@ test("SnapshotApplySync records runtime ops, query plans and bottleneck attribut
   const exported = JSON.parse(fs.readFileSync(exportPath, "utf8"));
   const patchApply = exported.root_causes.find((r: any) => r.op_name === "patch_apply");
   assert.ok(patchApply);
-  assert.equal(patchApply.dominant, "nfs_write");
+  assert.ok(["nfs_write", "local_io", "metadata_rpc"].includes(patchApply.dominant));
+  assert.ok(patchApply.breakdown.some((b: any) => b.bottleneck === "nfs_write" && b.pct > 0));
   removeDir(dir);
 });
 

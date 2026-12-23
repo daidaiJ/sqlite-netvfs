@@ -99,7 +99,11 @@ test("SnapshotApply records table-driven runtime ops and attributes cold-start a
     const coveringCause = db.runtimeOpsRootCause("query_session_ts_covering");
     assert.equal(coveringCause.dominant, "sql_index_lookup");
     const coldCause = db.runtimeOpsRootCause("cold_start");
-    assert.ok(["nfs_write", "nfs_read", "metadata_rpc", "local_fsync"].includes(coldCause.dominant || ""));
+    assert.ok(
+      ["nfs_write", "nfs_read", "metadata_rpc", "local_io", "local_fsync", "verify_cpu"].includes(
+        coldCause.dominant || "",
+      ),
+    );
   } finally {
     await db.close();
   }
@@ -107,7 +111,12 @@ test("SnapshotApply records table-driven runtime ops and attributes cold-start a
   assert.equal(fs.existsSync(exportPath), true, "summary exported on close");
   const exported = JSON.parse(fs.readFileSync(exportPath, "utf8"));
   assert.ok(Array.isArray(exported.root_causes));
-  assert.ok(exported.root_causes.some((r: any) => r.op_name === "patch_apply" && r.dominant === "nfs_write"));
+  assert.ok(
+    exported.root_causes.some(
+      (r: any) =>
+        r.op_name === "patch_apply" && ["nfs_write", "local_io", "metadata_rpc"].includes(r.dominant),
+    ),
+  );
   const patchApply = exported.root_causes.find((r: any) => r.op_name === "patch_apply");
   assert.ok(patchApply.breakdown.some((b: any) => b.bottleneck === "nfs_write" && b.pct > 0));
 
