@@ -175,6 +175,7 @@ spec:
 - Rust 测试：Ubuntu 24.04（rustc 1.98.0）45/45 通过；MSRV 1.71.0 工具链（vendored 依赖）同样完成构建与全部测试；Windows（rustc 1.94.0）39/39 通过。
 - Node 24 互通（`sidecar/test/node-interop.ts`）：捕获 5 次提交，发布 `patch-00000005.dsp`，校验 `state.json` 与 `snapshot.db`，租约已释放。
 - k3s 上真实 OpenClaw `2026.10.9` 端到端（2026-12-24）：`seed` 421,224,448 B agent 库耗时 1.6 s；Gateway 通过 WS 返回 `health`/`sessions.list`/`chat.history`；`chat.send` 追加第二条 user 消息；sidecar 发布 8 个 patch（清理 7 个，`seq=8`，`snapshot.db` 421,228,544 B）；`restore` 耗时 1.7 s 且 SHA-256 与快照一致；Gateway 从恢复后的本地库重启，WS 探针仍返回两条消息。见 [`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json) 与 [`../docs/zh-CN/validation-report.md`](../docs/zh-CN/validation-report.md) §22。
+- k3s 上用 `v0.2.5` 发布二进制复跑（2026-12-24）：发布的 `netvfs-sidecar-0.1.0-linux-x86_64` 捕获 12 次提交并写成 9 个 patch（`seq=10`、`db_size=421,240,832`）；Gateway SIGTERM 后 durable 快照与正常关闭的本地库逐字节一致（`SHA-256 9b429fbd…ab4d66f5`，0 页不同）；`restore` 耗时 1.0 s，冷重启后的 WS 探针 5/5 通过且历史完整。同一 Pod 内确定性的 Node 24 `node:sqlite` 测试在下一个 2 s tick 前由 `DatabaseSync.close()` 删除 `-wal`/`-shm`，sidecar 从已 unlink 的 inode 排空提交，发布 `seq=2`，`restore` 返回 `seed`/`row1`/`row2` 且 `integrity_check=ok`。见 [`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json) 与 §22.3。
 - 该 e2e 的范围：同步的是 OpenClaw agent 库（`agents/main/agent/openclaw-agent.sqlite`），较小的 state 库留在本地 `/hot`；未覆盖持续模型 turn 负载与掉电测试。
 
 ## 限制与边界

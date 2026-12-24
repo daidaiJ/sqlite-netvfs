@@ -1,0 +1,271 @@
+{
+  "generatedAt": "2026-12-24T06:17:15.000Z",
+  "purpose": "Re-run the OpenClaw k3s end-to-end with the published v0.2.5 sidecar binary, add a deterministic Node 24 SQLite clean-close WAL-unlink test in the same pod, and compare the durable snapshot with the cleanly closed local database page by page.",
+  "environment": {
+    "hostname": "openclaw-quarantine-lab",
+    "platform": "linux 5.14.0-601.el9.x86_64",
+    "node": "v24.22.2",
+    "pod": "openclaw-quarantine-lab",
+    "namespace": "sqlite-dsvfs-lab",
+    "openclawVersion": "OpenClaw 2026.10.9 (8b18b55)",
+    "sidecar": {
+      "binary": "netvfs-sidecar 0.1.0",
+      "source": "GitHub release v0.2.5 asset netvfs-sidecar-0.1.0-linux-x86_64",
+      "sha256": "c0f629876841562516d3a5b721992acf4d287a007f177ad07e30d83e86379781",
+      "builtWith": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+      "edition": "2021",
+      "rustVersionMsrv": "1.71"
+    },
+    "layout": {
+      "hot": "/hot/sidecar-e2e-v3 (emptyDir)",
+      "durable": "/pvc/sidecar-e2e-v3/agent-durable (NFSv4 RWX PVC)",
+      "localAgentDb": "/hot/sidecar-e2e-v3/state/agents/main/agent/openclaw-agent.sqlite",
+      "control": "unix:/tmp/sidecar-e2e-v3b.sock"
+    },
+    "sidecarOptions": {
+      "ttlMs": 10000,
+      "tickIntervalMs": 20,
+      "flushIntervalMs": 100,
+      "maxPages": 256,
+      "maxBytes": 1048576,
+      "leaseToken": "oc-compare-v3b"
+    }
+  },
+  "seed": {
+    "command": "netvfs-sidecar seed --snapshot <agent db> --durable-dir /pvc/sidecar-e2e-v3/agent-durable --page-size 4096",
+    "snapshotBytes": 421224448,
+    "pageSize": 4096,
+    "stateSeq": 0
+  },
+  "wsProbeBeforeSend": {
+    "generatedAt": "2026-12-24T06:15:21.796Z",
+    "url": "ws://127.0.0.1:18793",
+    "ok": true,
+    "health": {
+      "elapsedMs": 2800.6,
+      "durationMs": 56,
+      "pluginsLoaded": 18,
+      "pluginErrors": 0
+    },
+    "sessions": {
+      "path": "/hot/sidecar-e2e-v3/state/agents/main/agent/openclaw-agent.sqlite",
+      "count": 1,
+      "totalCount": 1,
+      "first": {
+        "key": "agent:main:main",
+        "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+        "displayName": "Hi"
+      }
+    },
+    "history": {
+      "totalMessages": 1,
+      "hasMore": false,
+      "first": {
+        "role": "user",
+        "content": "hi",
+        "timestamp": 1798010074001
+      }
+    },
+    "checks": [
+      "health.ok",
+      "chat.history.sessionKey"
+    ]
+  },
+  "chatSend": {
+    "params": {
+      "sessionKey": "agent:main:main",
+      "message": "sidecar e2e compare v3b",
+      "idempotencyKey": "sidecar-e2e-compare-v3b-1"
+    },
+    "response": {
+      "runId": "sidecar-e2e-compare-v3b-1",
+      "status": "started",
+      "messageSeq": 2
+    },
+    "modelOutcome": "The lab has no model-provider credentials/region support; the async model request returned HTTP 403 Forbidden and OpenClaw persisted a custom message recording the failure. Both user messages remained in the transcript."
+  },
+  "sidecarPublish": {
+    "beforeStop": {
+      "seq": 8,
+      "dbSize": 421228544,
+      "walBytes": 354352,
+      "stateUpdatedAt": "2026-12-24T06:15:28.931Z",
+      "counters": {
+        "captured_commits": 8,
+        "chain_resets": 2,
+        "metadata_bytes": 728,
+        "pages_applied": 96,
+        "patch_journal_bytes": 393852,
+        "patches_written": 7,
+        "pruned_patches": 7,
+        "recovered_bytes": 0,
+        "recovered_pages": 0,
+        "recovered_patches": 0,
+        "snapshot_apply_bytes": 393216,
+        "wal_frames": 96
+      }
+    },
+    "afterStop": {
+      "seq": 10,
+      "dbSize": 421240832,
+      "walBytes": 0,
+      "stateUpdatedAt": "2026-12-24T06:15:43.247Z",
+      "counters": {
+        "captured_commits": 12,
+        "chain_resets": 3,
+        "metadata_bytes": 937,
+        "pages_applied": 128,
+        "patch_journal_bytes": 525124,
+        "patches_written": 9,
+        "pruned_patches": 9,
+        "recovered_bytes": 0,
+        "recovered_pages": 0,
+        "recovered_patches": 0,
+        "snapshot_apply_bytes": 524288,
+        "wal_frames": 142
+      }
+    },
+    "gatewayShutdown": {
+      "signal": "SIGTERM",
+      "shutdownCompletedCleanlyMs": 10515,
+      "walBytesBeforeStop": 354352,
+      "walBytesAfterStop": 0,
+      "fenced": false
+    },
+    "durable": {
+      "state": {
+        "seq": 10,
+        "db_size": 421240832,
+        "page_size": 4096,
+        "updated_at": "2026-12-24T06:15:43.247Z"
+      },
+      "snapshotSha256": "9b429fbd11cd89464afa2fea45d159a4643f53341308749641a04958ab4d66f5",
+      "localDbSha256": "9b429fbd11cd89464afa2fea45d159a4643f53341308749641a04958ab4d66f5",
+      "pageDiffCount": 0,
+      "pageSize": 4096,
+      "bytesCompared": 421240832
+    },
+    "sidecarStop": {
+      "event": "stopped",
+      "seq": 10,
+      "fenced": false
+    }
+  },
+  "restoreAndColdRestart": {
+    "restore": {
+      "command": "netvfs-sidecar restore --durable-dir /pvc/sidecar-e2e-v3/agent-durable --target <local agent db> --lease-token oc-compare-v3c-restore",
+      "elapsedMs": 1024,
+      "bytes": 421240832,
+      "recovered_patches": 0,
+      "removed_sidecars": [],
+      "snapshotSha256": "9b429fbd11cd89464afa2fea45d159a4643f53341308749641a04958ab4d66f5",
+      "targetSha256": "9b429fbd11cd89464afa2fea45d159a4643f53341308749641a04958ab4d66f5",
+      "targetMatchesSnapshot": true
+    },
+    "gateway": {
+      "port": 18794,
+      "listeningAfterMs": 17000,
+      "shutdown": "SIGTERM; clean close completed in 10495 ms"
+    },
+    "wsProbe": {
+      "generatedAt": "2026-12-24T06:17:04.045Z",
+      "ok": true,
+      "health": {
+        "elapsedMs": 1635.5,
+        "durationMs": 97,
+        "pluginsLoaded": 18,
+        "pluginErrors": 0
+      },
+      "sessions": {
+        "count": 1,
+        "first": {
+          "key": "agent:main:main",
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "displayName": "Hi"
+        }
+      },
+      "history": {
+        "totalMessages": 3,
+        "hasMore": false,
+        "messages": [
+          {
+            "role": "user",
+            "content": "hi"
+          },
+          {
+            "role": "user",
+            "content": "sidecar e2e compare v3b"
+          },
+          {
+            "role": "custom",
+            "content": "Your request couldn't be completed: unexpected status 403 Forbidden: Country, region, or territory not supported, url: https://api.openai.com/..."
+          }
+        ]
+      },
+      "checksPassed": 5
+    }
+  },
+  "targetedWalUnlink": {
+    "description": "On the same k3s pod, a Node 24 node:sqlite app in WAL mode wrote row1 to a small DB on /hot while the release sidecar ran with a 2,000 ms tick interval. The app held the connection open long enough for the sidecar to open the WAL and capture row1. A release signal then triggered row2 followed immediately by DatabaseSync.close(); SQLite unlinked -wal and -shm before the next sidecar tick. The sidecar drained the committed frame from the open unlinked inode, published seq=2, and a restore returned seed, row1, and row2 with integrity_check=ok.",
+    "node": "v24.22.2",
+    "sidecarOptions": {
+      "ttlMs": 10000,
+      "tickIntervalMs": 2000,
+      "flushIntervalMs": 100,
+      "leaseToken": "oc-unlink-e2e"
+    },
+    "row1Ready": {
+      "walExists": true,
+      "walSize": 4152
+    },
+    "row2BeforeClose": {
+      "walExists": true,
+      "walSize": 8272,
+      "walIno": 203068654
+    },
+    "afterClose": {
+      "walExists": false,
+      "shmExists": false
+    },
+    "afterUnlinkDrain": {
+      "seq": 2,
+      "dbSize": 8192,
+      "walBytes": 0,
+      "counters": {
+        "captured_commits": 2,
+        "chain_resets": 1,
+        "metadata_bytes": 198,
+        "pages_applied": 2,
+        "patch_journal_bytes": 8272,
+        "patches_written": 2,
+        "pruned_patches": 1,
+        "recovered_bytes": 0,
+        "recovered_pages": 0,
+        "recovered_patches": 0,
+        "snapshot_apply_bytes": 8192,
+        "wal_frames": 2
+      }
+    },
+    "durableState": {
+      "seq": 2,
+      "db_size": 8192,
+      "page_size": 4096,
+      "updated_at": "2026-12-24T06:11:21.035Z"
+    },
+    "restore": {
+      "bytes": 8192,
+      "recovered_patches": 0,
+      "rows": [
+        "seed",
+        "row1",
+        "row2"
+      ],
+      "integrity_check": "ok"
+    }
+  },
+  "notes": [
+    "All probe summaries, chat.history outputs, sidecar logs, and command outputs were captured from the pod; Gateway token is not recorded.",
+    "OpenClaw's own clean shutdown truncated its agent -wal to 0 bytes while keeping the same inode; the deterministic Node test exercised the separate path where SQLite unlinks -wal and -shm on the last connection close.",
+    "Test directories, binaries, probe scripts, watchers, and package downloads were removed from the pod and Ubuntu host after the run; only the pre-existing /hot/ws-lab reference and /pvc/oc-sync-nfs were left untouched."
+  ]
+}

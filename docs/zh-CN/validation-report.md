@@ -685,7 +685,7 @@ Pod 中嵌入属主进程（通常为容器 PID 1）的部署前提、Kubernetes
 
 - **MSRV**：`rustc 1.65.0` 无法构建当前依赖树（`serde_json` → `zmij` 要求 1.71）；`Cargo.toml` 设为 `rust-version = "1.71"`，`Cargo.lock` 改为 v3 格式以被旧 Cargo 解析。用 `cargo vendor` + 目录源覆盖后，`rustc 1.71.0` 完成 release 构建并通过全部 45 项 Ubuntu 测试。
 - **Node 24 互通**（`cargo build` 后运行 `node sidecar/test/node-interop.ts`）：`{"ok":true,"flow":"sidecar-node-interop","seq":5,"db_size":16384,"page_size":4096,"patch_files":["patch-00000005.dsp"],"lease_released":true,"checkpoints_verified":5}`。
-- **正常关闭时 WAL 被删除**：Unix 上 sidecar 在 tick 之间保持 `-wal` 文件描述符打开。SQLite 在最后一个连接关闭时 checkpoint 并 unlink `-wal`，follower 发现路径消失后从已 unlink 的 inode 读完剩余已提交帧再释放描述符；新建 WAL 的 salt 不同会触发 chain reset。路径被换成不同 inode（例如测试里的原子 rename）时直接切换到新文件。`tests/wal_unlink.rs` 同时覆盖 follower 与 publisher 回归：`-wal` 被 unlink 前追加的最后一次提交仍发布为 `seq=2`。
+- **正常关闭时 WAL 被删除**：Unix 上 sidecar 在 tick 之间保持 `-wal` 文件描述符打开。SQLite 在最后一个连接关闭时 checkpoint 并 unlink `-wal`，follower 发现路径消失后从已 unlink 的 inode 读完剩余已提交帧再释放描述符；新建 WAL 的 salt 不同会触发 chain reset。路径被换成不同 inode（例如测试里的原子 rename）时直接切换到新文件。`tests/wal_unlink.rs` 同时覆盖 follower 与 publisher 回归：`-wal` 被 unlink 前追加的最后一次提交仍发布为 `seq=2`。同一条路径已在 §22.3 的 k3s Pod 内做了端到端验证。
 - **Dockerfile**：`sidecar/Dockerfile`（构建阶段 `rust:1.98-slim-bookworm` + `cargo build --release --locked`，运行阶段 `debian:bookworm-slim`，`ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`）在 Ubuntu Docker 29.6.1 构建成功；镜像 115 MB；`docker run --rm netvfs-sidecar:0.1.0-test --version` 输出 `netvfs-sidecar 0.1.0`。
 
 ### 22.2 真实 OpenClaw 2026.10.9 k3s 端到端（形态 B）
@@ -706,11 +706,19 @@ Pod `sqlite-dsvfs-lab/openclaw-quarantine-lab`（node `v24.22.2`，OpenClaw `202
 
 归档：[`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json)（探针摘要、消息、计数、哈希；未记录 Gateway token）。范围与限制：只同步 agent 库，较小的 state 库留在本地 `/hot`；实验环境无模型凭据，`chat.send` 的 run 没有产生 assistant 消息；`flush`/`stop` 与 restore 在 Gateway 停止前完成，正常关闭删除 WAL 的路径由单元/集成测试而非本次运行验证；未覆盖持续模型 turn 负载与掉电；运行后已清理 Pod 内测试目录与二进制。
 
+### 22.3 v0.2.5 发布二进制复跑与正常关闭 WAL unlink 端到端（2026-12-24）
+
+在 Pod 内下载已发布资产 `netvfs-sidecar-0.1.0-linux-x86_64`（SHA-256 `c0f62987…e86379781`），对全新的 `/hot/sidecar-e2e-v3` 与 `/pvc/sidecar-e2e-v3/agent-durable` 复跑（Gateway 端口 18793/18794）。基线 WS 探针 `totalMessages=1`（`"hi"`）；`chat.send` 传入 `message="sidecar e2e compare v3b"`、`idempotencyKey="sidecar-e2e-compare-v3b-1"` 返回 `messageSeq=2`。异步模型请求仍返回 HTTP 403（地区不支持），OpenClaw 追加了一条 `custom` 错误消息；最终历史包含两条 user 消息与该 custom 消息。sidecar 从 `seq=1` 恢复，捕获 12 次提交并写成 9 个 patch（128 页，`snapshot_apply_bytes=524,288`），达到 `seq=10`、`db_size=421,240,832`。SIGTERM 后 Gateway 日志记录 10,515 ms 正常关闭，`-wal` 从 354,352 B 截断为 0 B。`snapshot.db` 与正常关闭后的本地 agent 库逐字节一致（`SHA-256 9b429fbd…ab4d66f5`，102,842 页中 0 页不同）。`restore` 耗时 1,024 ms 且 SHA-256 一致；冷重启后的 Gateway WS 探针 5 项检查全过，`totalMessages=3`。
+
+同一 Pod 内的确定性 Node 24 `node:sqlite` 测试直接覆盖了 unlink 路径：sidecar tick 设为 2,000 ms，应用提交 `row1` 后保持连接打开，让 sidecar 打开 WAL 并捕获 row1；随后提交 `row2` 并调用 `DatabaseSync.close()`，在下一个 tick 前删除了 `-wal`（关闭前 8,272 B）与 `-shm`（`walExists=false`、`shmExists=false`）。sidecar 下一 tick 从已 unlink 的 inode 排空提交（`captured_commits=2`、`patches_written=2`、`seq=2`、2 页）；`restore` 返回 `seed`、`row1`、`row2` 三行且 `integrity_check=ok`。
+
+归档：[`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json)。本次复跑替代了前一次“WAL unlink 未在真实运行中验证”的限制；剩余限制为单个 agent 库、无持续模型负载、无并发会话、无掉电验证、未同步 state 库。
+
 ## 限制
 
 - 真实 NFSv4.2 回环实验（§1–§11）使用同主机 Docker 容器；覆盖内核 NFS 服务端/客户端与真实协议路径，但没有物理网络 RTT、服务端重启或网络分区。
 - 未做断电注入（`dm-flakey`、虚拟机断电）；`synchronous=NORMAL` 的断电持久性与组提交在断电下的顺序仍未验证。
 - 未压测 RWO 块设备（Ceph RBD / Longhorn）；未压测 Litestream sidecar。真实 OpenClaw 二进制验证（§18）覆盖 Gateway WebSocket 的 `health`/`sessions.list`/`chat.history`、`doctor`/`session-sqlite inspect` 与冷重启持久性（本地 XFS 与 NFSv4.2 PVC），未覆盖模型生成写路径的持续并发 turn、断电或故障注入；真实 Gateway 通过 netvfs SnapshotApply shim 的多句柄并发接入仍失败（§18.3）。
 - k3s 验证（§12）是跨节点的：NFSv4.2 服务端运行在 Ubuntu server 节点 `10.254.254.105` 的特权容器中，PV 由 CentOS Stream 9 worker `10.254.254.103` 挂载，Pod 固定调度在该 worker，流量经过物理 `10.254.254.0/24` 网络。覆盖 PV/PVC 与 Pod 挂载路径、内核 NFS 客户端、单容器 NFS 服务端与固定单写者 Pod；服务端重启、网络分区、断电与外部存储仍未验证。
-- 形态 B sidecar e2e（§22）覆盖单个 agent 库（421 MB）、WS health/sessions/chat.history、`chat.send` 追加 user 消息、发布 patch 到 NFS、restore 与 Gateway 冷重启；未覆盖 state 库、持续模型 turn、多用户并发、掉电，以及应用侧 fence/就绪集成。Docker 镜像只做了构建与 `--version` 冒烟，未部署到集群。
+- 形态 B sidecar e2e（§22.2–§22.3）覆盖单个 agent 库（421 MB）、WS health/sessions/chat.history、`chat.send` 追加 user 消息、发布 patch 到 NFS、Gateway 正常关闭后的逐字节一致 durable 快照、restore、Gateway 冷重启，以及确定性的 Node 24 正常关闭 WAL unlink 排空；未覆盖 state 库、持续模型 turn、多用户并发、掉电，以及应用侧 fence/就绪集成。Docker 镜像只做了构建与 `--version` 冒烟，未部署到集群。
 - 所有绝对吞吐数字都依赖本主机/磁盘，不能直接当作生产存储的容量规划数据。

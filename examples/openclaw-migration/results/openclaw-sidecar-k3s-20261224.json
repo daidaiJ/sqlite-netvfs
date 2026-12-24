@@ -11,7 +11,7 @@
       "binary": "netvfs-sidecar 0.1.0",
       "builtWith": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
       "edition": "2021",
-      "rustVersionMsrv": "1.65"
+      "rustVersionMsrv": "1.71"
     },
     "layout": {
       "hot": "/hot/sidecar-e2e (emptyDir)",
