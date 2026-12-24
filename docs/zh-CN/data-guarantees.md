@@ -8,7 +8,8 @@
 
 - 每个数据库只有一个写者进程/连接组（单写者）。RWX/NFS 部署必须强制 `replicas: 1` 和 `strategy: Recreate`，并在平台层做 fencing；绝不要依赖 NFS 锁协调多个写者。
 - 存储遵守 SQLite 使用的 POSIX 文件操作（同目录内原子 rename、fsync、必要的 advisory lock）。SSHFS 以及缺少正确锁语义的 FUSE 文件系统会被拒绝。
-- `netvfs.so` 包装标准 `unix` VFS 并转发所有文件操作；它不改变 SQLite 页格式、journal 格式或锁规则。语义上增加延迟注入（仅预发）、可选的 `syncfs()` 组提交（`group=1`，在确认 `xSync` 前仍会发出真实同步），以及面向单写者 `PERSIST` 负载的进程内冷 `-journal` 头缓存（`journal_cache=1`）。`locking_mode=EXCLUSIVE` 是 SQLite 原生设置，要求每库单连接。
+- `netvfs.so` 包装标准 `unix` VFS 并转发所有文件操作；它不改变 SQLite 页格式、journal 格式或锁规则。增加的能力包括延迟注入（仅预发）、可选 `syncfs()` 组提交（`group=1`，在确认 `xSync` 前仍会发出真实同步）、`journal_cache=1`（面向单写者 `PERSIST` 负载的进程内冷 `-journal` 头缓存）、可选页校验（`page_checksum=1` 配合 `netvfs_reserve_bytes()` 设置的 8 字节页保留区；满页 CRC32C + `NFCK`，满页读不匹配返回 `SQLITE_IOERR_DATA`）、故障注入（`netvfs_fault()`）以及 9 类 op 固定桶延迟直方图（`timing=1`、`netvfs_hist()`）。`locking_mode=EXCLUSIVE` 是 SQLite 原生设置，要求每库单连接。故障注入、配置与直方图是进程级验证工具。
+- **增量发布不属于 SQLite journal 语义**。`SnapshotApply`（TS 驱动/门面）与形态 B Rust sidecar 把本地已确认提交以页 patch 发布到 PVC 的 `durableDir`（`DSDELTA1` + IEEE CRC-32，与页校验的 CRC32C 不同）：临时文件 + fsync + rename，页级原地写 `snapshot.db` + fsync，再原子推进 `state.json`；`seq > state.seq` 的 pending patch 幂等重放。租约（`owner.json` + `leases/`）对单属主做 fencing。下文增量同步相关保证适用于这些发布路径，与直接向 NFS 写 SQLite 分开。
 
 ## 按场景的数据损失窗口（RPO，毫秒级）与坏页/脏页风险
 
@@ -16,7 +17,9 @@
 
 | 场景 | 配置 | 进程崩溃 `kill -9` 数据损失 | 断电 / 节点或存储故障数据损失 | 坏页 / 脏页观测 |
 |---|---|---|---|---|
-| 形态 A：本地热库 + 在线快照到 PVC | 热库 WAL+NORMAL；每轮等待 250 ms 后 backup→fsync→原子 rename→目录 fsync | **0 ms**（本地 WAL+NORMAL 5/5 轮通过） | Pod/节点丢失或 `emptyDir` 清空：丢失最后一份已发布快照之后的写入，单库原型最坏 **RPO ≤ 307 ms**（快照循环为发布后等待 250 ms 再拷贝，拷贝耗时 mean 43.5 ms / max 56.6 ms；最后一份已发布快照滞后 8,049 行 ≈250 ms 的写入量）；5 库 OpenClaw 风格 E2E 快照周期（跨节点 k3s）在 1+1+1 组合下均值 34.6–76.6 ms / 最大 36.7–120.2 ms（同步本地热库为 33.6–119.2 / 36.0–120.4），上界 ≈250 ms + 单轮（中位约 305 ms，最坏观测约 370 ms）；断电未测 | 最后一份快照 `integrity_check=ok`；并发在线备份 4/4 快照 `ok`；**0 页**坏页；发布用 fsync+rename，无半写文件 |
+| 形态 A（仅快照原型）：本地热库 + 250 ms 全量在线快照到 PVC | 热库 WAL+NORMAL；每轮等待 250 ms 后 backup→fsync→原子 rename→目录 fsync | **0 ms**（本地 WAL+NORMAL 5/5 轮通过） | Pod/节点丢失或 `emptyDir` 清空：丢失最后一份已发布快照之后的写入，单库原型最坏 **RPO ≤ 307 ms**（快照循环为发布后等待 250 ms 再拷贝，拷贝耗时 mean 43.5 ms / max 56.6 ms；最后一份已发布快照滞后 8,049 行 ≈250 ms 的写入量）；5 库 OpenClaw 风格 E2E 快照周期（跨节点 k3s）在 1+1+1 组合下均值 34.6–76.6 ms / 最大 36.7–120.2 ms（同步本地热库为 33.6–119.2 / 36.0–120.4），上界 ≈250 ms + 单轮（中位约 305 ms，最坏观测约 370 ms）；断电未测 | 最后一份快照 `integrity_check=ok`；并发在线备份 4/4 快照 `ok`；**0 页**坏页；发布用 fsync+rename，无半写文件 |
+| 形态 A（SnapshotApply，TS 驱动）：本地热库 WAL+NORMAL + 页增量 patch 到 PVC `snapshot.db` | 本地 WAL+NORMAL、单属主门面/租约；发布 worker；默认 flush 100 ms、tick 20 ms | 重开时幂等重放 pending patch（`seq > state.seq`）；已确认但尚未发布成 patch 的提交会在恢复覆盖本地库时丢失。已验证：48 轮崩溃变体重放 1 个 pending patch（22 页）且 `integrity_check=ok`；5 库同步 e2e 全部 5 个 `snapshot.db` `integrity_check=ok`，725 会话 / 14,590 消息精确匹配 | 断电/Pod 丢失：最后 durable patch + pending 重放；设计上界 = 最后已发布 patch + 最多一个 flush 窗口（默认 100 ms）+ tick；未测负载下的最坏 RPO，也未做断电测试 | 观测 **0 页**坏页；48 轮 0 compaction、最终 3 文件（7.07 MB）；持久写入 7.33 MB vs 每轮全量快照 309.51 MB |
+| 形态 B（Rust sidecar）：应用用普通 SQLite 写本地热库，`netvfs-sidecar 0.1.0` 发布到 PVC `snapshot.db` | 本地 WAL+NORMAL；sidecar 独占 `durableDir` 写权限（租约 TTL 10 s、tick 20 ms、flush 100 ms）；应用可使用多句柄/多线程 | 应用进程崩溃/重启：sidecar 继续发布；sidecar 崩溃/重启：重扫当前 WAL，但停机期间已从 WAL 移除的帧（checkpoint/unlink）无法恢复。Unix 正常关闭：sidecar 从已 unlink 的 `-wal` inode 排空剩余已提交帧（v0.2.5 e2e：12 次提交 → 9 patch、128 页、`seq=10`；确定性 unlink 测试：2 次提交 → 2 patch、`seq=2`，restore 返回 `seed/row1/row2`、`integrity_check=ok`） | 断电/Pod 丢失：最后已发布 patch + pending 重放；SQLite checkpoint/截断 WAL 前 sidecar 必须已在运行；断电与持续 turn 负载未测 | 正常关闭后 `snapshot.db` 与本地库逐字节一致（`SHA-256 9b429fbd…ab4d66f5`，102,842 页 0 页不同）；restore 1,024 ms；真实 OpenClaw 2026.10.9 WS 探针 5/5 通过 |
 | 形态 C：RWO 块设备单写者，WAL+FULL | WAL，synchronous=FULL | **0 ms**（WAL+FULL 5/5 轮通过） | 未测（无断电注入；取决于块设备是否真正遵守 flush） | **0 页**（模拟+NFS 崩溃测试） |
 | 形态 C：本地/RWO，WAL+NORMAL | WAL，synchronous=NORMAL | **0 ms**（模拟 WAL+NORMAL 5/5；NFS 回环 4/4，仅单客户端） | 未测；SQLite 语义：断电可能丢失最近已提交事务（WAL 不会因此损坏库），窗口取决于 OS 回写/checkpoint，**无法给出毫秒级上界** | 测试范围内 **0 页** |
 | 形态 B：NFS 单写者 PERSIST+FULL | PERSIST，synchronous=FULL，单连接 | **0 ms**（NFS `kill -9` 4/4 通过；已 ACK 行完整） | 未测（无断电/服务端重启注入）；export `sync` + 客户端 fsync 下期望不丢，需目标环境验证 | **0 页**；NFS 7 种模式 ×4 轮 `integrity_check=ok`，无残留脏 journal |
@@ -30,7 +33,7 @@
 
 补充：所有 `kill -9` 测试的回滚/恢复由 SQLite 自动完成，未出现需要人工清理的坏页或残留脏页导致打开失败；ACK 行号打印在提交之后，因此崩溃时最多可能看到 1 条未打印 ACK 但已提交的行（测试接受 `acked ≤ max_id ≤ acked+1`），这属于多出 1 行，不是已 ACK 数据丢失。
 
-口径对比（异步 WAL 段复制 vs 本项目的快照模式）：配套设计文档 `openclaw-sqlite-hot-nfs-s3-io-optimization-design.md`（`daidaiJ/agent-teams-docs`）采用“本地热库 + 每 100 ms 采集并上传 WAL 段（`walIntervalMs=100`）+ 2 s 快照”。其 SIGKILL 实测丢失窗口为 83.7 ms / 90.5 ms（约 84–91 ms，突发写入、尾部丢失），这是**实测窗口**而非“最多 100 ms”的硬上限：文档同时注明峰值写入超过上传吞吐时窗口会拉大，需背压或同步 ACK。本项目形态 A 是该思路的 **仅快照（snapshot-only）** 原型，因此 RPO = 快照间隔 + 快照拷贝耗时（本原型实测最坏 ≈307 ms）。若要把 RPO 压到 100 ms 以内，需要引入异步 WAL 段复制，或把快照间隔降到 100 ms 并在目标存储上重新测量。
+口径对比（异步 WAL 段复制 vs 本项目的快照模式）：配套设计文档 `openclaw-sqlite-hot-nfs-s3-io-optimization-design.md`（`daidaiJ/agent-teams-docs`）采用“本地热库 + 每 100 ms 采集并上传 WAL 段（`walIntervalMs=100`）+ 2 s 快照”。其 SIGKILL 实测丢失窗口为 83.7 ms / 90.5 ms（约 84–91 ms，突发写入、尾部丢失），这是**实测窗口**而非“最多 100 ms”的硬上限：文档同时注明峰值写入超过上传吞吐时窗口会拉大，需背压或同步 ACK。本原型（250 ms 全量快照）的 RPO = 快照间隔 + 快照拷贝耗时（实测最坏 ≈307 ms）。已实现的增量发布（SnapshotApply TS 驱动与形态 B Rust sidecar）把变更页写成 patch，默认 flush 窗口 100 ms、tick 20 ms，降低持久字节用量，并将未发布提交界定在约一个 flush 窗口内；这是页 patch 发布而非 WAL 段复制，负载下的最坏 RPO 与断电行为均未实测。要低于该上界，需要更短的 flush 窗口或显式同步屏障，并在目标存储上重新测量。
 
 ## 已验证的保证
 
@@ -51,6 +54,11 @@
 | 进程崩溃下已确认事务的持久性 | 上述崩溃测试验证（NFS 服务端 export `sync`、本地 ext4）；已 ACK 行存活 | pass |
 | 双客户端危险检测 | 真实 NFS 测试（`race_*.json`）：并发 DELETE 写者一方出现 `disk I/O error`；WAL 第二客户端在 journal_mode 失败；EXCLUSIVE 持有者以 `database is locked` 拒绝第二客户端 | 证明必须单写者 |
 | 快照 RPO / 一致性 | `scripts/snapshot.py`：WAL 写者 + 每轮等待 250 ms 后 SQLite backup → fsync → 原子 rename → 目录 fsync；快照 `integrity_check=ok`，滞后 ≈250 ms 写入量（8,049 行）；快照耗时 mean 43.5 ms / max 56.6 ms，RPO 最坏观测 ≤307 ms（250 ms 等待 + 最大 56.6 ms 拷贝） | 原型已验证 |
+| 增量发布（`SnapshotApply`）：pending patch 重放、租约 fencing、零 compaction | `test/snapshot-apply.test.ts`、`test/snapshot-apply-sync.test.ts`、`bench/incremental-sync-stability.ts`（本地、k3s `/hot`、k3s `/pvc` 均 14/14）、`bench/deltastream-nfs-e2e.ts` 崩溃变体 | 通过；48 轮持久写入 7.33 MB / 0 compaction / 3 文件；崩溃重放 1 patch/22 页；5 库同步 e2e `integrity_check=ok`，725 会话 / 14,590 消息精确匹配 |
+| 发布 worker 与租约心跳在主线程阻塞时仍工作 | `test/snapshot-publisher-worker.test.ts`（6/6）、`test/lease-heartbeat.test.ts`（6/6）、驱动全量 72 项（68 通过、4 跳过原生 `.so`） | 通过；主线程在 `Atomics.wait` 时 durable `seq` 仍推进；租约被抢后下一次写报 `ERR_FENCED`（`owner_changed`） |
+| 原生 Rust 发布 sidecar 协议、恢复与正常关闭 WAL unlink | `sidecar/` `cargo test`（Ubuntu 24.04 45/45、Windows 39/39）、`sidecar/test/node-interop.ts`、真实 OpenClaw k3s e2e（§22.2–§22.3） | 通过；v0.2.5 发布二进制；正常关闭后快照与本地库逐字节一致；确定性 unlink 测试 restore 返回 `seed/row1/row2` 且 `integrity_check=ok` |
+| 页校验检错 / 故障注入 / 直方图 | `tests/test_vfs_features.py`（9/9，已纳入 `make test`），Ubuntu 24.04 / SQLite 3.45.1 上 `make test-vfs-features` | 通过；`page_checksum=1` 在满页读不匹配时返回 `SQLITE_IOERR_DATA`；5 类故障注入、直方图与配置均验证；CRC32C 支持 SSE4.2 派发与 slice-by-8 回退 |
+| 真实 OpenClaw 2026.10.9 Gateway WS 与持久性 | k3s Pod：`openclaw doctor`、`--session-sqlite inspect`、WS 探针（`health`、`sessions.list`、`chat.history`）、冷重启；形态 B agent 库发布/恢复 e2e（§18、§22.2–§22.3） | 通过；18 插件 / 0 错误；会话 `agent:main:main`；冷重启后探针 5/5 通过；范围限制见下文 |
 
 原始证据：`benchmarks/results/{crash,crash_multi,nfs_crash,snapshot,race_*}.json` 和 `benchmarks/results/test_classic.json`（由 `make test-classic` 生成）。
 
@@ -60,12 +68,15 @@
 2. **NFS 服务端重启、网络分区、跨主机 RTT** 未演练。真实 NFS 端点是同主机 Docker 回环（`hard,timeo=600,retrans=2`）。`soft` 挂载、重连、stale file handle、`nolock` 行为需在目标环境测试。
 3. **多写者 / 多 Pod** 在共享文件系统上明确不支持。NFS 锁可能减少冲突，但不能让多写者安全（已观测 `disk I/O error`）。
 4. **不停止写者的拷贝**不会因本项目而变安全。始终停写，或用 SQLite backup API/一致性快照；绝不要在 `-wal`/`-journal` 未清理时复制 live `.db`。
-5. **OpenClaw 端到端**（`openclaw doctor --fix`、`--full-integrity-check`、`--session-sqlite`、NFS 上的应用行为）未运行；只验证了 SQLite/存储层。请使用 `examples/openclaw-migration/README.md` 中的预发清单。
+5. **OpenClaw 端到端范围**：真实 OpenClaw `2026.10.9` Gateway 已在 k3s 上通过 WS `health`/`sessions.list`/`chat.history`、`doctor`、`--session-sqlite inspect`、本地 XFS 与 NFSv4.2 PVC 冷重启（§18），以及形态 B sidecar 发布/恢复（§22.2–§22.3）。未覆盖：持续模型 provider turn（实验环境无凭据/地区支持，HTTP 403）、多用户并发会话、形态 B 的 state 库同步（state 仍在本地 `/hot`），以及真实 Gateway 内嵌形态 A SnapshotApply（多句柄并发下仍失败，§18.3）。未修改的 Gateway 走形态 B 是已验证路径；进程内 handle broker 仍未实现。
 6. **RWO 块设备（Ceph RBD/Longhorn）** 未测量；其 fsync/syncfs 成本与 `group=1` 收益可能与模拟和回环 NFS 都不同。
 7. **多库快照周期**：OpenClaw 风格 E2E sidecar 对 5 个库（state + 4 个 agent）跨节点 1+1+1 组合一轮快照实测 mean 34.6–76.6 ms / max 36.7–120.2 ms（同步本地热库 33.6–119.2 / 36.0–120.4，8 次运行），因此 Pod 丢失 RPO 上界约为 250 ms + 单轮耗时（中位约 305 ms，最坏观测约 370 ms），高于单库原型的 ~307 ms。
 8. **`syncfs` 副作用**：`group=1` 会对整个文件系统调用 `syncfs`，刷出该挂载上无关的脏文件。默认关闭。
 9. **损坏检测限制**：`integrity_check` 能发现多数但非全部损坏（空闲页或细微位翻转）；它是自检，不是密码学保证。
 10. **`journal_cache` 与 `lockingMode=EXCLUSIVE` 限制**：两者都假设单写者（`EXCLUSIVE` 还要求每库单连接）。新进程在内存缓存生效前对每个库执行一次真实热 journal 探测。`journal_cache` 只缓存本 VFS 观察到的状态；多写者或外部改写 journal 会使该假设失效。子进程持热 journal 被 `kill -9` 的探针可正常回滚（`integrity_check=ok`），但开启缓存后的崩溃恢复尚未纳入可重复测试脚本。
+11. **增量发布丢失窗口**：已验证进程崩溃的 pending patch 重放与正常关闭 WAL unlink；断电持久性、持续负载下 Pod 丢失 RPO、多会话并发未测。形态 B 要求 SQLite checkpoint/截断或 unlink WAL 前 sidecar 已在运行；sidecar 停机期间被 checkpoint 移除的帧无法恢复。非 Unix 平台 sidecar 每 tick 重新打开 WAL，可能漏掉 tick 之间被删除的帧。`restore` 必须在应用停止时执行；`local_storage_limit_bytes` 在 sidecar 中仅记录不强制执行。
+12. **页校验范围**：`page_checksum=1` 只覆盖数据库页头带 8 字节保留区（byte 20 == 8，且经 `netvfs_reserve_bytes()` 设置）的满页写；已有库若没有保留区，需要先设置保留区并重建（例如 `VACUUM INTO`）。CRC32C 是检错校验，不是密码学保护；故障注入/配置/直方图是进程级验证工具。
+13. **形态 A 嵌入多句柄**：`SnapshotApplySyncDatabase`/`SnapshotApplyDatabase` 假设所有访问都经同一属主门面；真实 OpenClaw 会由多个 worker 线程/子进程同时打开 state 库，其嵌入式接入失败（§18.3）。未修改应用请使用形态 B，或等待 handle broker。
 
 ## 运维数据保证清单
 
@@ -77,3 +88,5 @@
 - [ ] 迁移前后 `PRAGMA integrity_check` 通过；定期对快照副本做 `quick_check`。
 - [ ] 切换前在目标存储的预发环境重复崩溃测试（进程 kill）；若存储契约要求则补断电测试。
 - [ ] 存在回滚备份且已演练恢复；记录 RPO 窗口。
+- [ ] 使用增量同步时：每个 `durableDir` 单属主（租约/fencing），`replicas: 1` + `Recreate`，sidecar 先于应用启动并用 `ctl stop`（形态 B）或 `close()`（形态 A）正常停止；确认 `state.json.seq` 推进、pending patch 重放、`snapshot.db` 通过 `PRAGMA integrity_check`，并在应用停止时完成一次恢复演练。RPO 计入 flush 窗口（默认 100 ms）以及 sidecar 停机期间 SQLite 可能 checkpoint/unlink WAL 帧的时间。
+- [ ] 启用 `page_checksum=1` 时：用 8 字节保留区创建/重建数据库，生产环境保持 `timing`/故障注入关闭，并在预发验证 `page_checks` 计数与损坏页行为（`SQLITE_IOERR_DATA`）。

@@ -7,6 +7,8 @@
 - **配置切换**：数据库文件不变；只改 journal/synchronous/locking/扩展/批处理。
 - **存储迁移**：把数据库文件搬到新的 PVC/文件系统（可能用新 `page_size` 重建）。
 
+增量发布（TS `SnapshotApply` 门面或形态 B Rust `netvfs-sidecar`）增加第三种场景：live 库放在 Pod 本地热盘，把 `snapshot.db` + 页 patch 发布到 PVC。其 seed/run/restore/回滚步骤已并入下方阶段 2–4；部署 schema 与 Pod 前提见 [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md) §1.3 与 §4。
+
 两种情况都要保留经过验证的备份和回滚点。
 
 ## 阶段 0 — 预检
@@ -27,7 +29,8 @@ PY
 # 现有数据库：大小、journal 模式、quick/integrity 检查、旁文件
 python3 examples/openclaw-migration/tools/openclaw_preflight.py /data/app.db --full
 
-# 空闲空间：>= 2× 数据库大小 + 快照留存
+# 空闲空间：>= 2× 数据库大小 + 快照留存；形态 B 的 seed 还需要约 2× 临时空间
+# （421 MB 库 → 约 843 MB），因为会在 durableDir 写临时副本
 df -h /data /backup
 ```
 
@@ -36,25 +39,34 @@ df -h /data /backup
 - 存储类型与挂载参数（`vers`、`hard/soft`、`timeo/retrans`、缓存、`noac`、`nolock`）。
 - 单写者证明：K8s `replicas: 1` + `strategy: Recreate`；运行时没有 CronJob/doctor/CLI 写入；新 Pod 启动前先排空旧 Pod。
 - 基线指标：commit p50/p95/p99、TPS、busy/IO 错误、旁文件/journal 峰值、磁盘字节数；若已接入 netvfs，记录 `netvfs_stats()` 的每事务 `syncs`/`opens`/`deletes`/`write_bytes`。
+- 增量同步方案：形态 A 嵌入式门面（单属主门面）或形态 B Rust sidecar + 普通 SQLite 应用；`localPath` 在 `emptyDir`、`durableDir` 在 PVC，租约 TTL / tick / flush 间隔，sidecar `preStop` 调 `ctl stop`，恢复顺序（停应用 → 停发布者 → restore → 启应用），RPO 目标。
 - 回滚方案：备份路径、sha256、恢复命令、允许的维护窗口、验收阈值。
 
-注意：本地热库 + 快照方案的 RPO 要按“快照间隔 + 快照拷贝耗时”估算（实测 250 ms 等待 + 均值 43.5 ms / 最大 56.6 ms，最坏观测 ≤307 ms），不能只算间隔。
+注意：250 ms 全量快照的本地热库方案，RPO 按“快照间隔 + 快照拷贝耗时”估算（实测 250 ms 等待 + 均值 43.5 ms / 最大 56.6 ms，最坏观测 ≤307 ms）。增量发布（SnapshotApply / Rust sidecar）的 RPO = 最后已发布 patch + 最多一个 flush 窗口（默认 100 ms）+ tick，并配合 pending patch 重放；sidecar 停机期间已从 WAL checkpoint/unlink 的帧无法恢复。
 
 ## 阶段 1 — 预发验证
 
 1. 把生产快照复制到目标文件系统/配置（一致性副本的制作见阶段 2）。
 2. 在目标运行时验证扩展：
    ```bash
-   sha256sum netvfs.so   # 期望 6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991（v0.2.5 仓库内构建；Release CI 构建可能仅 build-id 不同）
-   make test
+   sha256sum netvfs.so
+   # 仓库内构建：          6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991
+   # v0.2.5 发布资产：     c0df435acf2c890f93e01e8c2741a3a0cb05632fc5e569c2cc5c2cf6d71bea5e
+   # Release CI 重建会因 build-id 不同；release 安装以随附 SHA256SUMS 为准
+   sha256sum sidecar/netvfs-sidecar
+   # 形态 B v0.2.5 发布资产 netvfs-sidecar-0.1.0-linux-x86_64：
+   # c0f629876841562516d3a5b721992acf4d287a007f177ad07e30d83e86379781
+   make test && make test-vfs-features
    ```
 3. 在目标存储上实测，不要只依赖注入延迟：
    - `scripts/bench.py` — 没有真实端点时的模拟矩阵；
    - `scripts/nfs_bench.py` / `scripts/nfs_quick.py` — 在挂载了 `/mnt/nfs` 的 NFS 客户端容器内运行（见 `nfs-lab.md`）；
    - `scripts/crash.py`、`scripts/crash_multi.py`、`scripts/nfs_crash.py` — 进程崩溃恢复；
-   - `scripts/snapshot.py` — 本地热库 + 在线快照原型。
+   - `scripts/snapshot.py` — 本地热库 + 在线快照原型；
+   - `node bench/incremental-sync-stability.ts --out bench/results/incremental-stability-local.json` — 7 个场景 × 2 种增量实现；
+   - `cd sidecar && cargo test` 与 `node sidecar/test/node-interop.ts` — Rust sidecar 协议、恢复、WAL unlink 与 Node 互通。
 4. 根据数据从 `pvc-guide.md` 选择 PRAGMA/批处理；记录选定配置和预期数值。
-5. 对 OpenClaw，还要运行 `examples/openclaw-migration/README.md` 中对应版本的检查（`openclaw doctor --full-integrity-check`、预检）。
+5. 对 OpenClaw，还要运行 `examples/openclaw-migration/README.md` 中对应版本的检查（`openclaw doctor --full-integrity-check`、`--session-sqlite inspect --session-sqlite-all-agents`，以及 `examples/openclaw-migration/tools/openclaw_gateway_ws_probe.mjs` 覆盖 `health`/`sessions.list`/`chat.history` 与冷重启）。
 
 ## 阶段 2 — 数据迁移（搬迁文件/存储时）
 
@@ -87,7 +99,13 @@ df -h /data /backup
    - `rename` 到最终文件名，
    - `fsync` 所在目录，
    - 确认没有残留的目标 `-wal`/`-shm`/`-journal` 旁文件。
-6. **校验目标**：
+6. **增量发布接入（形态 A / 形态 B）**：
+   - **形态 B（推荐用于真实 OpenClaw 等普通 SQLite 应用）**：停止应用并 checkpoint；在 PVC 上创建 `durableDir`，用一致性快照 seed：
+     `netvfs-sidecar seed --snapshot /hot/.../db --durable-dir /pvc/.../durable --page-size 4096`
+     （`seed` 需要约 2× 库大小的临时空间，且源 `-wal` 非空会告警，所以先 checkpoint。）部署应用（只挂 `/hot`，绝不挂 PVC）与 sidecar 容器（挂 `/pvc`，运行 `netvfs-sidecar run --durable-dir /pvc/.../durable --wal-path /hot/.../db-wal --control unix:/var/run/nv/sidecar.sock --ttl-ms 10000 --tick-interval-ms 20 --flush-interval-ms 100`）。启动应用前等待 `netvfs-sidecar ctl --control unix:/var/run/nv/sidecar.sock --expect-unfenced status` 成功；sidecar 必须在 SQLite checkpoint 或 unlink WAL 前运行。`preStop` 调 `ctl stop`；恢复顺序为停应用 → `ctl stop` → `restore` → 启应用。
+   - **形态 A（嵌入式 TS 门面）**：用 `openOpenClawSnapshotApplyDatabaseSync` / `SnapshotApplyDatabase` 对空 `durableDir` 打开本地热库（bootstrap 写 `snapshot.db` 与 `state.json{seq:0}`），或用驱动 seed durable 后重开。所有数据库访问必须经单一属主门面；真实 OpenClaw 会由多个 worker 线程/子进程打开，应使用形态 B（嵌入式形态 A 失败见验证报告 §18.3）。
+   - 部署 `replicas: 1` + `strategy: Recreate`，每个 `durableDir` 单租约属主。首次发布后校验 `state.json.seq` 推进、`patches/` 只留最新 patch、`snapshot.db` 的 `PRAGMA integrity_check` 返回 `ok`。
+7. **校验目标**：
    ```sql
    PRAGMA integrity_check;  -- ok
    PRAGMA quick_check;      -- ok
@@ -103,11 +121,13 @@ df -h /data /backup
 2. 前 10–30 分钟观察：
    - 应用：commit p50/p95/p99、TPS、重试/错误（`SQLITE_BUSY`、`SQLITE_IOERR`）；
    - netvfs（若启用）：每事务的 `netvfs_stats()` 增量（`syncs`、`sync_fsync`、`sync_syncfs`、`opens`、`deletes`、`write_bytes`），与阶段 0/1 预期对比；
+   - 增量同步（若启用）：发布者状态（`ctl status` / `stats()`）：`fenced` 为 false、`state.seq` 推进、`staged_*` 清零、租约续期、`patches/` 只留最新 patch、`state.json` 年龄、sidecar/worker 日志（`publish_failed`、`renew_failed`）、定期对 `snapshot.db` 做 `PRAGMA quick_check`；对 `ERR_FENCED`、`ERR_SYNC_STALE`、`SQLITE_IOERR_DATA` 告警；
    - 系统：磁盘空间、NFS/RBD 延迟、journal/WAL 峰值、checkpoint 耗时、快照任务成功与滞后；
    - 数据：读写冒烟，可选对快照副本执行 `PRAGMA integrity_check`。
 3. 上线规则：
    - RWX/NFS：绝不让 replicas >1，也不要对同一数据库用 RollingUpdate。
    - RWO：新节点挂载前必须完全 fencing/停止旧节点；确认卷已卸载。
+   - 增量同步：绝不对同一 `durableDir` 运行两个发布者（门面 + sidecar，或两个 Pod）；形态 B 应用不得挂载 PVC；`terminationGracePeriodSeconds` ≥ 租约 TTL + flush 余量，`preStop` 调 `ctl stop`。
    - 任一验收阈值失败（完整性错误、错误率上升、p99 退化、快照失败）→ 回滚。
 
 ## 阶段 4 — 回滚
@@ -116,11 +136,12 @@ df -h /data /backup
 2. 用阶段 0/2 的备份恢复到原位置：临时文件 + `fsync` + 原子 `rename` + 目录 `fsync`；恢复单文件快照时删除残留旁文件。
    - **仅配置切换**：回退 PRAGMA/配置/扩展加载并重启。
    - **存储迁移**：如需保留切换后写入新库的数据，先恢复这部分；否则接受迁移窗口内的数据丢失。
+   - **增量发布回滚**：停止应用，再停止发布者（形态 B 用 `ctl stop`，形态 A 用 `close()`），避免发布仍在进行。重放 pending patch 并恢复/校验 `snapshot.db`（形态 B 用 `netvfs-sidecar restore --durable-dir /pvc/.../durable --target /hot/.../db`，然后 `PRAGMA integrity_check`）。`snapshot.db` 本身就是普通 SQLite 文件：停止写者并重放 pending patch 后可直接作为回滚/旧形态数据库。删除残留 `-wal`/`-shm`；若回退到 NFS 上直连 live SQLite，改为 `journal_mode=DELETE` 并删除陈旧 `-shm`（见验证报告 §18.2）。尚未发布到 durable 的写入会丢失（flush 窗口）。
 3. 启动旧配置，执行 `PRAGMA integrity_check`、行数/聚合对比、业务冒烟测试。
 4. 记录实际观测到的 RPO/RTO 与回滚原因。
 
 ## 阶段 5 — 稳态验证
 
-- 监控：commit 延迟、busy/IO 错误、`netvfs_stats()` 每事务 sync 次数/写放大、journal/WAL 峰值、checkpoint 耗时、快照年龄/大小、空闲空间。
-- 定期检查：低峰时在快照副本上执行 `PRAGMA integrity_check`；定期做恢复演练。
-- 变更纪律：`page_size` 只能通过迁移修改；修改 `journal_mode`/`synchronous`/`locking_mode`/`group`/`window_us` 需要预发压测 + 崩溃测试；任何多写者改动都必须先证明 fencing。
+- 监控：commit 延迟、busy/IO 错误、`netvfs_stats()` 每事务 sync 次数/写放大、journal/WAL 峰值、checkpoint 耗时、快照年龄/大小、空闲空间；增量发布者的 `state.json.seq` 推进速度、`patches/` 留存、租约续期、`snapshot.db` 完整性、sidecar/worker 事件，以及启用 `page_checksum=1` 时的 `page_checks` 计数。
+- 定期检查：低峰时在快照副本上执行 `PRAGMA integrity_check`；定期做恢复演练（形态 B：停应用 → `restore` → 启应用；形态 A：`close()`/重开恢复路径）。
+- 变更纪律：`page_size` 只能通过迁移修改；修改 `journal_mode`/`synchronous`/`locking_mode`/`group`/`window_us` 需要预发压测 + 崩溃测试；修改发布者 flush/tick/租约/`max_delta_bytes` 或启用 `page_checksum` 需要预发压测、崩溃测试（pending patch 重放、正常关闭 WAL unlink）与恢复演练；任何多写者改动都必须先证明 fencing。

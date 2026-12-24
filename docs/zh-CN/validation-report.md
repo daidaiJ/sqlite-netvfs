@@ -581,7 +581,9 @@ db.resetMetrics();
 - 默认 `verifyRestore`：第二个打开的 `quick_check` 失败，`snapshot restore quick_check failed: *** in database main *** tree 46 page 46 / tree 48 page 48 / tree 49 page 49: unable to get the page. error code=522`（SQLITE_IOERR_READ）；stability bundle 为 `/hot/oc-netvfs-local/state/logs/stability/openclaw-stability-2026-12-24T01-17-59-439Z-7433-gateway.startup_failed.json`。
 - 关闭 `verifyRestore`：Gateway 仍失败于 `[state/db] Shared-state WAL maintenance failed error="disk I/O error"` 与 `SqliteIntegrityError: SQLite integrity_check failed for /hot/oc-netvfs-local/state/state/openclaw.sqlite: disk I/O error`；stability bundle 为 `...-01-20-56-251Z-7693-gateway.startup_failed.json`。
 
-日志显示根因：真实 OpenClaw 会在同一时刻从多个 worker 线程/子进程打开同一个 state 库（`sqlite-store.worker.js`、`sqlite-readonly-location.worker.js`、`openclaw-state-ownership.worker.js`、`gateway-state-owner-heartbeat.worker.js` 等），并保持原生只读 `DatabaseSync` 连接；当前 preload 的 `shared` 注册表是 per-thread 的（`globalThis` 在线程间隔离），且只包装读写连接。每次读写打开可能执行全量 restore（覆盖本地库并 unlink `-wal`/`-shm`），与存活的只读/写句柄竞争；clean-close marker 又要求 `-wal` 为空，而只读连接可阻止 WAL 被清空，导致下一次打开反复全量恢复。修复需要进程/Pod 级单写者与句柄复用（所有读写/只读句柄共享一个 owner，restore 在无其他句柄时串行执行，marker 允许 reader 持有非空 WAL），见 [`extension-capabilities.md`](extension-capabilities.md) §3 的 P0 项，Pod 部署前提与接入 schema 见 [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md)；在有该机制前，真实 OpenClaw 的 SnapshotApply 接入不计为已验证。§15–§16 的 OpenClaw 形态 harness 结果仍有效，但与本节的真实二进制基线分属不同验证层。
+日志显示根因：真实 OpenClaw 会在同一时刻从多个 worker 线程/子进程打开同一个 state 库（`sqlite-store.worker.js`、`sqlite-readonly-location.worker.js`、`openclaw-state-ownership.worker.js`、`gateway-state-owner-heartbeat.worker.js` 等），并保持原生只读 `DatabaseSync` 连接；当前 preload 的 `shared` 注册表是 per-thread 的（`globalThis` 在线程间隔离），且只包装读写连接。每次读写打开可能执行全量 restore（覆盖本地库并 unlink `-wal`/`-shm`），与存活的只读/写句柄竞争；clean-close marker 又要求 `-wal` 为空，而只读连接可阻止 WAL 被清空，导致下一次打开反复全量恢复。修复需要进程/Pod 级单写者与句柄复用（所有读写/只读句柄共享一个 owner，restore 在无其他句柄时串行执行，marker 允许 reader 持有非空 WAL），见 [`extension-capabilities.md`](extension-capabilities.md) §3 的 P0 项，Pod 部署前提与接入 schema 见 [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md)；在有该机制前，真实 OpenClaw 的嵌入式 SnapshotApply 接入不计为已验证。§15–§16 的 OpenClaw 形态 harness 结果仍有效，但与本节的真实二进制基线分属不同验证层。
+
+后续（v0.2.5）：嵌入式形态 A 的上述限制仍在；未修改的 Gateway 改由部署形态 B——独立的原生 Rust 发布 sidecar（`sidecar/`）——支持，应用在本地热库上保留标准 SQLite 句柄，并已在 §22.2–§22.3 通过真实 OpenClaw 2026.10.9 k3s 端到端（agent 库、WS 探针、正常关闭 WAL unlink、restore）。面向嵌入式形态 A 的进程/Pod 级 handle broker 仍未实现。
 
 ## 19. 增量同步多业务场景稳定性与主线程饿死下的租约心跳（2026-12-24）
 
@@ -704,7 +706,7 @@ Pod `sqlite-dsvfs-lab/openclaw-quarantine-lab`（node `v24.22.2`，OpenClaw `202
 | 恢复 | 停 Gateway 后执行 `netvfs-sidecar restore --durable-dir /pvc/sidecar-e2e/agent-durable --target <本地 agent 库>` | 1,699 ms；`bytes=421,228,544`，`recovered_patches=0`，删除目标 `-wal`/`-shm`，释放租约；恢复后的本地库 SHA-256 与 durable 快照一致 |
 | 冷重启 + WS 探针 | 从恢复后的本地库重启 Gateway，带 session/content 期望运行探针 | 17 s 后监听；探针 `ok=true`，5 项检查全过；`totalMessages=2`，内容 `["hi", "sidecar e2e follow-up"]` |
 
-归档：[`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json)（探针摘要、消息、计数、哈希；未记录 Gateway token）。范围与限制：只同步 agent 库，较小的 state 库留在本地 `/hot`；实验环境无模型凭据，`chat.send` 的 run 没有产生 assistant 消息；`flush`/`stop` 与 restore 在 Gateway 停止前完成，正常关闭删除 WAL 的路径由单元/集成测试而非本次运行验证；未覆盖持续模型 turn 负载与掉电；运行后已清理 Pod 内测试目录与二进制。
+归档：[`../../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`](../../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json)（探针摘要、消息、计数、哈希；未记录 Gateway token）。范围与限制：只同步 agent 库，较小的 state 库留在本地 `/hot`；实验环境无模型凭据，`chat.send` 的 run 没有产生 assistant 消息；`flush`/`stop` 与 restore 在 Gateway 停止前完成，正常关闭删除 WAL 的路径由单元/集成测试而非本次运行验证；未覆盖持续模型 turn 负载与掉电；运行后已清理 Pod 内测试目录与二进制。
 
 ### 22.3 v0.2.5 发布二进制复跑与正常关闭 WAL unlink 端到端（2026-12-24）
 
@@ -712,7 +714,7 @@ Pod `sqlite-dsvfs-lab/openclaw-quarantine-lab`（node `v24.22.2`，OpenClaw `202
 
 同一 Pod 内的确定性 Node 24 `node:sqlite` 测试直接覆盖了 unlink 路径：sidecar tick 设为 2,000 ms，应用提交 `row1` 后保持连接打开，让 sidecar 打开 WAL 并捕获 row1；随后提交 `row2` 并调用 `DatabaseSync.close()`，在下一个 tick 前删除了 `-wal`（关闭前 8,272 B）与 `-shm`（`walExists=false`、`shmExists=false`）。sidecar 下一 tick 从已 unlink 的 inode 排空提交（`captured_commits=2`、`patches_written=2`、`seq=2`、2 页）；`restore` 返回 `seed`、`row1`、`row2` 三行且 `integrity_check=ok`。
 
-归档：[`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json)。本次复跑替代了前一次“WAL unlink 未在真实运行中验证”的限制；剩余限制为单个 agent 库、无持续模型负载、无并发会话、无掉电验证、未同步 state 库。
+归档：[`../../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json`](../../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json)。本次复跑替代了前一次“WAL unlink 未在真实运行中验证”的限制；剩余限制为单个 agent 库、无持续模型负载、无并发会话、无掉电验证、未同步 state 库。
 
 ## 限制
 
