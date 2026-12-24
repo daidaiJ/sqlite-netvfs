@@ -116,7 +116,7 @@ console.log(sdbSync.runtimeOpsRootCause("query_recent_sessions"));
 sdbSync.close();
 ```
 
-Durable layout for `SnapshotApplyDatabase` / `SnapshotApplySyncDatabase`: `snapshot.db` (single materialized SQLite file), `patches/patch-NNNNNNNN.dsp` (page delta + CRC), `state.json` (`{ seq, db_size, page_size, updated_at }`), `policy.json`, and `owner.json`/`leases/` for the single-writer lease. On a local POSIX `durableDir` the default direct mode creates none of the side files: SQLite writes `durableDir/snapshot.db` (WAL) itself and `localPath` is unused. On cold start the pending patches with `seq > state.seq` are replayed idempotently, then `snapshot.db` is copied to `localPath` and verified with `PRAGMA quick_check`. When `localPath` already exists as a regular file, the restore overwrites it in place to keep `dev/ino` stable (`restoreInfo.local_identity_preserved`); missing or failed in-place restores fall back to atomic replacement. A clean `close()` writes a local alignment marker beside `localPath` (`.<basename>.netvfs-align.json`, see `localAlignMarkerPath`); the next open validates the marker against durable `state.json`, the snapshot stat and the local file stat, consumes it, and skips both the snapshot copy and `PRAGMA quick_check` (`restoreInfo.restore_skipped: true`, `bytes: 0`). Any local change, durable publish, pending patch, non-empty WAL/journal, fence or crash falls back to a full durable restore. Leases record `boot_id`/`pid_ns`: a dead process in the same host/boot/PID namespace is reclaimed immediately, while a lease from another pod is waited out up to `leaseWaitMs` before `ERR_LEASE_HELD`; a malformed `owner.json` is treated as missing and the old writer is fenced on its next flush (`ERR_FENCED`). `write()`/`read()` accept an optional `SnapshotApplyOpMeta` (`phase`, `op_group`, `op_name`, `sql_text`) so runtime ops and query plans are labelled with the caller's semantic operation. The sync facade restores in its constructor, runs `quick_check` there, and applies patches from a background timer on the main thread (`flush()`/`close()` force it); a loop that never yields defers patches until flush, and a worker thread/sidecar would be needed to remove event-loop blocking.
+Durable layout for `SnapshotApplyDatabase` / `SnapshotApplySyncDatabase`: `snapshot.db` (single materialized SQLite file), `patches/patch-NNNNNNNN.dsp` (page delta + CRC), `state.json` (`{ seq, db_size, page_size, updated_at }`), `policy.json`, and `owner.json`/`leases/` for the single-writer lease. On a local POSIX `durableDir` the default direct mode creates none of the side files: SQLite writes `durableDir/snapshot.db` (WAL) itself and `localPath` is unused. On cold start the pending patches with `seq > state.seq` are replayed idempotently, then `snapshot.db` is copied to `localPath` and verified with `PRAGMA quick_check`. When `localPath` already exists as a regular file, the restore overwrites it in place to keep `dev/ino` stable (`restoreInfo.local_identity_preserved`); missing or failed in-place restores fall back to atomic replacement. A clean `close()` writes a local alignment marker beside `localPath` (`.<basename>.netvfs-align.json`, see `localAlignMarkerPath`); the next open validates the marker against durable `state.json`, the snapshot stat and the local file stat, consumes it, and skips both the snapshot copy and `PRAGMA quick_check` (`restoreInfo.restore_skipped: true`, `bytes: 0`). Any local change, durable publish, pending patch, non-empty WAL/journal, fence or crash falls back to a full durable restore. Leases record `boot_id`/`pid_ns`: a dead process in the same host/boot/PID namespace is reclaimed immediately, while a lease from another pod is waited out up to `leaseWaitMs` before `ERR_LEASE_HELD`; a malformed `owner.json` is treated as missing and the old writer is fenced on its next flush (`ERR_FENCED`). `write()`/`read()` accept an optional `SnapshotApplyOpMeta` (`phase`, `op_group`, `op_name`, `sql_text`) so runtime ops and query plans are labelled with the caller's semantic operation. On the snapshot-apply path both facades run WAL capture and patch publication in a dedicated worker thread through the shared `PublisherWorkerHost` (`snapshot-publisher-host.ts` + `snapshot-publisher-worker.ts`): the main thread synchronizes state at write entry, `flush()`, `checkpointLocal()`, `getState()`, `stats()` and related accessors via a `SharedArrayBuffer` + `Atomics` control block; `flush()` sends a `FLUSH` command and waits for its ACK, and `checkpointLocal()` flushes, `PAUSE`s the worker, runs `PRAGMA wal_checkpoint(TRUNCATE)`, then `RESUME`s it. Committed WAL frames keep publishing while the main thread is blocked in synchronous code. `DeltaStreamDatabase` delta uploads still depend on main-thread metrics/manifest.
 
 ## Options and OpenClaw policy
 
@@ -268,7 +268,61 @@ const snap = db.metricsSnapshot();             // cold_start / query / write / c
 db.resetMetrics();
 ```
 
-Overhead on the k3s worker (`bench/metrics-overhead.ts --ops 20000 --rounds 5`, medians, runtime-ops off; `bench/results/metrics-overhead-k3s-nfsv4.json` / `-nfsv3.json`): about **0.2–1.1 us per statement** with `metrics: true` (aggregates + 64 recent). In-transaction inserts show the largest relative delta (13.9–17.3%, +0.24–0.45 us) because the local hot baseline is only ~2.6 us; autocommit writes (12.8–13.0 us, WAL fsync dominated) grow 1.5–7.8%. `recentLimit: 0` (aggregates only) lowers the cost to roughly +0.2–0.4 us for writes. `metricsSnapshot()` costs 6–14 us per call, so sample it rather than calling per statement; event callbacks are the caller's cost. Disabled mode adds one truthiness check per statement and no allocations. The overhead runs on the local hot connection and is independent of the NFS protocol.
+Overhead on the k3s worker (`bench/metrics-overhead.ts --ops 20000 --rounds 5`, medians, runtime-ops off; `bench/results/metrics-overhead-k3s-nfsv4.json` / `-nfsv3.json`): about **0.2–1.1 us per statement** with `metrics: true` (aggregates + 64 recent). In-transaction inserts show the largest relative delta (13.9–17.3%, +0.24–0.45 us) because the local hot baseline is only ~2.6 us; autocommit writes (12.8–13.0 us, WAL fsync dominated) grow 1.5–7.8%. `recentLimit: 0` (aggregates only) lowers the cost to roughly +0.2–0.4 us for writes. `metricsSnapshot()` costs 6–14 us per call, so sample it rather than calling per statement; event callbacks are the caller's cost. With `runtimeOps: false` and metrics off, the statement hot path skips `performance.now()`/`recordStatement` and reuses a bounded SQL-classification cache (see Hot-path performance below). The overhead runs on the local hot connection and is independent of the NFS protocol.
+
+## Incremental sync stall watchdog
+
+`SnapshotApplyDatabase`, `SnapshotApplySyncDatabase` and `DeltaStreamDatabase` (including `openOpenClawSnapshotApplyDatabaseSync`) carry an incremental sync watchdog. A successful local write marks pending data; if no fully successful durable sync (patch/delta publish plus state/manifest advance) happens within `syncStallTimeoutMs` (default `30000`, `0` disables), the watchdog stops the bleeding:
+
+- `onSyncError(error, status)` fires once (callback exceptions are swallowed and never break the sync loop); `error.code === "ERR_SYNC_STALE"` with `stalledMs`, `thresholdMs`, `lastError`, `pendingSinceMs`.
+- Every subsequent write statement/transaction (including `COMMIT`) throws `SyncStaleError` (`ERR_SYNC_STALE`) before touching the local DB; reads stay available. Failed sync attempts (`tick`, publish, lease errors) record `lastError`/failure count and start the pending clock from the failure when nothing was pending.
+- `flush()` (or a later fully successful background `tick`) clears pending and the stall, re-enabling writes. `syncStatus()`/`stats().sync` report `enabled/healthy/stalled/pendingMs/lastSuccessAtMs/lastFailureAtMs/lastError/consecutiveFailures/stalls`; `assertSyncHealthy()` is a manual probe. `direct` mode has no incremental stream, so the watchdog is disabled.
+
+```ts
+const db = openOpenClawSnapshotApplyDatabaseSync("/hot/state.db", "/pvc/state", {
+  storageKind: "shared_network",
+  syncStallTimeoutMs: 30_000,
+  onSyncError: (err, status) => {
+    // Report to OTel/Prom/alerting and stop business writes while the loss window grows
+    console.error(err.code, err.message, status.pendingMs);
+  },
+});
+```
+
+Limitation: threshold checks depend on the main-thread event loop or the synchronous `assertSyncHealthy()` call at write entry. Both SnapshotApply facades already capture WAL and publish patches in a worker thread, but `DeltaStreamDatabase` delta uploads still depend on main-thread metrics/manifest; if an NFS `fsync`/`write` hangs the main thread or worker, pair this with a process-level health check and lease-fenced restart.
+
+## Lease heartbeat worker
+
+The durable single-writer lease is renewed by a dedicated `worker_threads` worker (`src/deltastream/lease-heartbeat.ts` + `lease-heartbeat-worker.ts`), started right after `acquireLease()` for `SnapshotApplyDatabase`, `SnapshotApplySyncDatabase` and `DeltaStreamDatabase` (both async and sync paths). It renews every `max(100, ttl/3)` ms by default, independent of the main-thread timer/event loop.
+
+Why: under a busy synchronous Gateway workload, the old main-thread renewal tick could be starved past the lease TTL, fencing a healthy writer out of its own store. The worker keeps renewing while the main thread is blocked in JavaScript, synchronous SQLite, or a synchronous filesystem call.
+
+- A shared `SharedArrayBuffer` (`STOP`, `DONE`, `LOST`, `LOST_REASON`) carries control and status. Write entry points (`write()`, synchronous SQL/`COMMIT` paths, `ensureCapacityForWrite()`) call `assertLeaseForWrite()` before touching the local DB: it checks `fenced`, reads `LOST` directly with `Atomics.load` (no event-loop dependency), then renews inline if the interval elapsed.
+- When the lease is genuinely lost (`owner_missing`, `owner_changed`, `lease_expired`, reported by the worker), the next write fails with `ERR_FENCED` and the `reason`, without modifying the local DB. The `onLost` callback also sets `fenced`, records `lastError`, and marks the watchdog failed.
+- `close()` stops the timer first, keeps the heartbeat alive through the final flush/publish, then in `finally` asks the worker to stop and waits up to 2 s (`Atomics.wait` on `DONE`). `owner.json` is released only after the worker confirms it stopped; otherwise the lease is left to expire so release cannot be followed by a heartbeat that resurrects `owner.json`.
+- If the worker cannot start synchronously, the classes fall back to the existing main-thread renewal checks in `tick`/`flush`/write paths.
+
+Limitation: if the NFS syscall itself hangs in an uninterruptible state, neither the main thread nor the worker can complete a renewal; the lease expires and fencing rejects writes. Pair this with a process-level health check and pod restart policy. While open, the heartbeat adds one small `owner.json` atomic write + fsync every `ttl/3` (default TTL is 10 s).
+
+## Publisher worker (SnapshotApply WAL capture and patch publication)
+
+On the snapshot-apply path, `SnapshotApplyDatabase` and `SnapshotApplySyncDatabase` share `PublisherWorkerHost` (`src/deltastream/snapshot-publisher-host.ts`). Its `snapshot-publisher-worker.ts` runs on a dedicated `worker_threads` thread and performs WAL frame capture, page coalescing, atomic patch-journal writes, page application to `snapshot.db`, `state.json` advancement, patch pruning and usage accounting. The control block and counters live in a `SharedArrayBuffer`; `Atomics` carries commands/ACKs (`FLUSH`/`PAUSE`/`RESUME`/`STOP`), write generations (`SP_WRITE_GEN`/`SP_SYNCED_GEN`), fenced/error state and backpressure flags without depending on the event loop; telemetry is merged into metrics/runtime-ops over a `MessageChannel`.
+
+- Write entry points sync worker state before lease, watchdog and backpressure checks; after a commit `write()` increments the write generation, and the worker only reports success once its synced generation covers all committed writes.
+- The worker runs `verifyFence()` before publishing; if the lease was stolen it returns `ERR_FENCED` (with `reason`) through the error buffer and ACK status, and the main thread records `lastError`, sets `fenced`, and rejects later writes.
+- `checkpointLocal()` flushes and pauses the worker, runs `PRAGMA wal_checkpoint(TRUNCATE)`, then resumes it; `close()` stops the worker before `db.close()`.
+- If the worker cannot start, the class falls back to the existing main-thread `tick` timer. `DeltaStreamDatabase` delta uploads still run on the main thread.
+
+`test/snapshot-publisher-worker.test.ts` (6/6) covers sync and async facades: durable `seq` advances while the main thread is blocked in `Atomics.wait`, counters merge and rows match after reopen; the watchdog stays healthy during the block; and after `owner.json` is stolen, `flush()` throws `ERR_FENCED`, later writes are rejected, and `state.json` does not advance.
+
+Pod deployment preconditions (one owner process, normally container PID 1, all access through one facade instance), the file/config schema, the A/B/C shape selection and the minimal landing checklist are in [`../../docs/incremental-sync-pod-integration.md`](../../docs/incremental-sync-pod-integration.md). For apps that can keep stock SQLite on a local hot DB (real OpenClaw opens the state DB from multiple threads/child processes), shape B is implemented as a native Rust publisher sidecar in [`../../sidecar/`](../../sidecar/README.md); it owns the lease, WAL tailing, publication and restore without Node.js.
+
+## Hot-path performance (extension and driver)
+
+- `src/netvfs.c`: page-checksum CRC32C dispatches at runtime to x86_64 SSE4.2 with a slice-by-8 fallback; `NetFile.is_journal` is cached at open; `nf->writes` is an atomic release-add (no `g_mu` on the hot path); histogram bucket selection uses `clz`.
+- Driver (`snapshot-apply-sync.ts`, `snapshot-publisher-host.ts`, `sync-watchdog.ts`): cached statement classification (bounded Map), cached Proxy hot-method closures, a metrics/runtime-ops-off fast path that skips `performance.now()`/`recordStatement`, a `workerNeedCheckpoint` gate over the read-only control block, and a zero-BigInt publisher `gate()` reading 4 control atomics plus `nums32`.
+- Measured: `checksum_t0` scan 52.0 → 9.3 ms (checksum overhead vs plain scan +614% → +38%), insert 69.1 → 55.1 ms, update 28.2 → 13.3 ms (`../../benchmarks/results/ext-perf-{before,after}.json`); with metrics and runtime-ops off, in-transaction write 9.057 → 2.408 µs/op, query 10.761 → 6.054 µs/op, autocommit write 72.55 → 57.01 µs/op (`bench/results/metrics-overhead-{before,after}.json`; local Windows 3-round medians, ±30% noise).
+- `runtimeOps` is enabled by default and writes a local `runtime-ops.db`; pass `runtimeOps: false` and `metrics: false` for the lower-overhead production path. Details and limits: [`../../docs/validation-report.md`](../../docs/validation-report.md) §21.
 
 ## Tests
 
@@ -278,7 +332,9 @@ NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # also runs netvfs tes
 SHARDVFS_SO=/path/to/shardvfs.so node --test test/*.test.ts  # also runs sharded VFS test when built
 ```
 
-Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application and SSHFS rejection, group-commit batching and row integrity, savepoint error isolation, async-callback rejection, clean close/reopen integrity, WAL checkpoint, `lockingMode=EXCLUSIVE`, adapter behavior, inline netvfs counters, `journal_cache`, inline `netvfs group=1` syncfs path, async + synchronous SnapshotApply (cold restore, crash replay, lease, runtime-ops attribution, query plans), the OpenClaw sync SnapshotApply factory, and optional lightweight metrics (aggregation, histograms, callback/recent ring, sync/async rollup).
+Covers: `DatabaseSync` surface compatibility, OpenClaw policy/pragma application and SSHFS rejection, group-commit batching and row integrity, savepoint error isolation, async-callback rejection, clean close/reopen integrity, WAL checkpoint, `lockingMode=EXCLUSIVE`, adapter behavior, inline netvfs counters, `journal_cache`, inline `netvfs group=1` syncfs path, async + synchronous SnapshotApply (cold restore, crash replay, lease, runtime-ops attribution, query plans), the OpenClaw sync SnapshotApply factory, optional lightweight metrics (aggregation, histograms, callback/recent ring, sync/async rollup), the incremental sync stall watchdog (threshold callback, `ERR_SYNC_STALE` fail-closed writes, flush recovery), the lease heartbeat worker (main thread blocked with `Atomics.wait` past the TTL for all three DB classes, synchronous `ERR_FENCED` takeover detection without an event-loop turn, no `owner.json` resurrection after close), and the SnapshotApply publisher worker (publication and counter merge during a blocked main thread for both facades, watchdog health, `ERR_FENCED` after lease theft without advancing durable state).
+
+Stability harness: `node bench/incremental-sync-stability.ts --out bench/results/incremental-stability-local.json` runs seven business scenarios (session/chat lifecycle, burst turns, large payloads, long import transaction, burst-idle-resume, read-heavy dashboard, and a durable write fault) against both incremental implementations, closing and reopening from the durable copy to compare counts, content digest and `integrity_check`. All 14 runs pass locally and on k3s `/hot` and `/pvc` (`bench/results/incremental-stability-{local,k3s-hot,k3s-pvc}.json`): non-fault scenarios report 0 stalls, the fault scenario fires one `onSyncError` at the threshold, rejects the blocked write with `ERR_SYNC_STALE`, and recovers via `flush()` with matching digests and `integrity ok`.
 
 ## Files
 
@@ -288,23 +344,24 @@ drivers/ts-sqlite/
 ├─ src/group-commit.ts       # single-writer group-commit queue with per-callback savepoints
 ├─ src/openclaw-adapter.ts   # storage detection, OpenClaw policy, sync/group-commit/snapshot-apply factories
 ├─ src/sqlite-metrics.ts     # optional lightweight in-memory metrics collector
-├─ src/deltastream/          # delta-stream + snapshot-apply runtime, WAL parser, durable leases, runtime-ops stats, prefetch, shard store
+├─ src/deltastream/          # delta-stream + snapshot-apply runtime, WAL parser, durable lease + heartbeat/publisher workers, runtime-ops stats, prefetch, shard store, sync stall watchdog
 ├─ src/index.ts              # exports
 ├─ test/driver.test.ts       # node:test suite
 ├─ test/deltastream.test.ts  # delta-stream codec/restore/coalescing/compaction/policy/cache tests
-├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts / sqlite-metrics.test.ts
+├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts / sqlite-metrics.test.ts / sync-watchdog.test.ts / lease-heartbeat.test.ts
 ├─ bench/bench.ts            # reproducible microbenchmark script
 ├─ bench/openclaw-e2e.ts     # OpenClaw-like end-to-end workload (startup/read/turns/delete/snapshot/snapshot-apply)
 ├─ bench/deltastream-bench.ts # full-snapshot vs delta-stream + cold-cache/compression benchmark
 ├─ bench/metrics-overhead.ts # off/on/on_min/on_callback statement and open/close overhead benchmark
-└─ bench/results/            # raw JSON (linux-ext4, nfs-v42, openclaw-e2e-nfs*, openclaw-*-k3s-nfsv3-pvc, metrics-overhead-k3s-*)
+├─ bench/incremental-sync-stability.ts # 7 business scenarios × 2 incremental classes stability harness
+└─ bench/results/            # raw JSON (linux-ext4, nfs-v42, openclaw-e2e-nfs*, openclaw-*-k3s-nfsv3-pvc, metrics-overhead-k3s-*, incremental-stability-*)
 ```
 
 ## Limits
 
-- OpenClaw's `sqlite-wal.ts` uses a synchronous `DatabaseSync` API; the group-commit driver requires changing write call sites to `await db.write(tx => ...)`. `openOpenClawSnapshotApplyDatabaseSync` is a drop-in synchronous facade without call-site changes, but its background patch apply runs on the main-thread timer (~6 ms per apply on the k3s run); a non-yielding loop defers patches until `flush()`/`close()`, and removing event-loop blocking requires a worker thread/sidecar (not implemented).
+- OpenClaw's `sqlite-wal.ts` uses a synchronous `DatabaseSync` API; the group-commit driver requires changing write call sites to `await db.write(tx => ...)`. `openOpenClawSnapshotApplyDatabaseSync` is a drop-in synchronous facade without call-site changes; both lease renewal and SnapshotApply WAL capture/patch publication run in worker threads, so publication continues while the main thread is blocked. `DeltaStreamDatabase` delta uploads still depend on main-thread metrics/manifest (not migrated); if an NFS syscall hangs inside the worker, the lease still expires and fences, so pair it with a process-level health check and pod restart.
 - `node:sqlite` is still marked experimental by Node; validate against your Node/OpenClaw version.
-- Group commit is single-process and single-writer. It does not make multi-writer network filesystems safe; keep `replicas: 1`, `Recreate`, and the single-writer constraints from `../../docs/pvc-guide.md`.
+- Group commit is single-process and single-writer. It does not make multi-writer network filesystems safe; keep `replicas: 1`, `Recreate`, and the single-writer constraints from `../../docs/pvc-guide.md`. In a pod, incremental-sync owners must follow the single-owner precondition (normally container PID 1) in [`../../docs/incremental-sync-pod-integration.md`](../../docs/incremental-sync-pod-integration.md) until a handle broker exists.
 - `lockingMode: "EXCLUSIVE"` holds the database lock across transactions and prevents other connections/processes (including snapshot sidecars) from opening the DB; use it only when each database has exactly one connection.
 - `netvfs.journalCache` relies on the single-writer invariant and caches journal-header state in process memory; a fresh process performs one real hot-journal probe per DB. It skips only journals observed cold through this VFS and never masks a hot/uncommitted journal.
 - Payloads here are small single-row inserts. Multi-statement callbacks work but each batch is still bounded by `maxBatch` and one commit; measure your workload before choosing `windowMs`.

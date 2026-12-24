@@ -7,7 +7,7 @@
 1. **延迟注入配置**（单主机，`netvfs` 注入每次操作延迟）：`sync_us=5000`、`meta_us=1000`、`write_us=10`、`lock_us=200`、`window_us=500`。
 2. **真实 NFSv4.2 回环**（Ubuntu 主机，共享宿主机内核的 Docker 容器）：`nfs-server` 导出 `/export`（`rw,sync,no_subtree_check,fsid=0,no_root_squash,insecure`），客户端以 `vers=4.2,hard,timeo=600,retrans=2` 挂载，每个客户端独立 netns。同主机回环，不是跨机网络。
 
-主机：Ubuntu 24.04，内核 6.17.0-14-generic，16 vCPU Xeon Gold 5320，62 GiB 内存，`/dev/sda2` ext4；Python 3.12.3 自带 SQLite 3.45.1；gcc 13.3.0。预编译 `netvfs.so` sha256 `5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca`。
+主机：Ubuntu 24.04，内核 6.17.0-14-generic，16 vCPU Xeon Gold 5320，62 GiB 内存，`/dev/sda2` ext4；Python 3.12.3 自带 SQLite 3.45.1；gcc 13.3.0。预编译 `netvfs.so` sha256 `6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991`（§21 更新；§20.1 构建为 `02ea41a190269dca6d8b997dc272bd9ae414c8e918a83cd6ab3dd36c29d521f1`，原构建 `5908c528…d7fa3bca`）。
 
 ## 1. 真实 NFSv4.2 单操作延迟（`nfs_raw.json`）
 
@@ -146,7 +146,7 @@
 | H9 | busy_timeout / 事务模式 / 多写者 | 部分 + 双客户端竞争 | 已测单写者与冲突；未压测完整并发应用负载 |
 | H10 | 本地热库 + 快照 | 原型已验证 | 本地 2.6–3.2 万 txn/s，快照 mean 43.5 ms / max 56.6 ms，完整性 ok，RPO 最坏观测 ≤307 ms（250 ms 间隔 + 拷贝）；未部署 Litestream sidecar |
 | H11 | 页帧日志 / 组提交原型 | **已实现并实测（TS）** | `syncfs` 组提交完成；§14 增加页级 delta 流（`DSDELTA1`）、增量组提交 + 定时同步、增量 compaction、虚拟分片规划与有界页缓存参考实现；C `shardvfs` 扩展尚未构建 |
-| H12 | OpenClaw doctor 路径 | **未验证** | 无 OpenClaw 二进制；需预发测试 |
+| H12 | OpenClaw doctor 路径 | **部分验证（真实二进制）** | OpenClaw 2026.10.9：`doctor --json`（36 项检查，3 个 advisory warning）、`doctor --session-sqlite inspect`（421 MB agent 库 `integrityCheck=ok`）、Gateway WS `health`/`sessions.list`/`chat.history` 与冷重启在本地 XFS 和 NFSv4.2 PVC 均通过（§18）；netvfs shim 接入真实 Gateway 仍受多句柄并发限制 |
 | H13 | 多客户端故障模式 | 真实 NFS 双客户端 | DELETE I/O 错误；WAL 第二客户端失败；EXCLUSIVE 拒绝；OpenClaw 拒绝 SSHFS |
 | H14 | NFS 挂载参数 | 部分真实 NFS | 4.1≈4.2，`noac` 慢；`nolock` 未测/拒绝 |
 
@@ -200,7 +200,7 @@
 ## 13. 后续验证项
 
 - **LSM / 日志结构会话存储**：候选后续项（尚未实现或实测）。假设：会话/消息以追加写为主，memtable + WAL + 后台 compaction 可避免每 turn 的 B-tree 页更新与 rollback journal 抖动，可能提高会话写入吞吐。必须验证：NFS 上 compaction 写放大与 fsync 突发、提交 p50/p99 与 SQLite PERSIST/组提交对比、启动/恢复耗时、最近会话/历史 range 扫描（二级索引）、删除/tombstone 的空间回收、快照/备份一致性、NFS 单写者与锁行为。使用同一个 `openclaw-e2e.ts` 的启动、历史读取、turn、删除阶段，对比 SQLite PERSIST/组提交与本地热库快照。
-- **真实 OpenClaw 二进制端到端**：在目标 NFS/PVC 上运行 `openclaw doctor --fix`、`--full-integrity-check`、`--session-sqlite`、Gateway 并发会话及快照恢复（H12）。
+- **真实 OpenClaw 二进制端到端**：§18 已在本地 XFS 与 NFSv4.2 PVC 上完成 `openclaw doctor`、`--session-sqlite inspect`、Gateway WS `health`/`sessions.list`/`chat.history` 与冷重启持久性（H12）；持续并发 turn 负载、快照恢复演练与 netvfs shim 多句柄接入仍待完成。
 - **把 OpenClaw 写调用点接入 TS 组提交驱动**：修改实际 Kysely/sqlite 封装，验证事务语义后重跑 E2E。
 - **断电 / NFS 服务端重启 / 跨主机网络**（dm-flakey、服务端重启、网络分区），以及 RWO 块设备（Ceph RBD/Longhorn）延迟与 `group=1` 行为。
 - **DeltaStream C 扩展下推 / 大库冷加载**：编译并验证 `shardvfs`（按需取页 VFS + 有界缓存 + 冷热准入 + 启动预取）与扩展内 WAL 捕获路径，使原版 SQLite 驱动无需包装层；在真实 NFS PVC 上验证后台水合、zstd 冷分片压缩、块级分片以及 RPO/崩溃尾部补传（§14，`deltastream.md` §4/§6）。
@@ -405,7 +405,7 @@ Harness：`bench/openclaw-e2e.ts` 新增 `ported_snapshot_apply_sync` 场景（�
 
 删除候选查询（`SELECT id FROM sessions ORDER BY updated_at ASC, id ASC LIMIT ?`）的计划是 `SCAN sessions USING INDEX idx_sessions_updated` + `USE TEMP B-TREE FOR LAST TERM OF ORDER BY`；它的 SQL 也会命中 `query_recent_sessions` 分类，所以该 op 计数为 115 而非 100。结论与 §15.2 一致：冷恢复主要受快照拷贝（`nfs_read`）支配，其次是租约元数据和 `quick_check`；历史读取在本地热库上为亚 0.05 ms 回表，下一步杠杆是最近会话列表的覆盖索引而非 NFS；持久写入成本在 `patch_apply`（`nfs_write` ~51%，本地捕获/编码 ~34%）。
 
-同步门面的限制：`ported_snapshot_apply_sync` 只跑了一次；定时器在主线程同步执行 patch 应用（本次每次约 6 ms），完全不向事件循环让出的同步 turn 循环会把 patch 推迟到 `flush()`/`close()`；OpenClaw 的异步 agent turn 之间天然有间隙，若要彻底消除事件循环阻塞应改到 worker thread/sidecar（未实现）。启动耗时包含 5 次 runtime-ops 建表，`quick_check` 在构造函数内同步执行。未做断电注入。
+同步门面的限制：`ported_snapshot_apply_sync` 只跑了一次；定时器在主线程同步执行 patch 应用（本次每次约 6 ms），完全不向事件循环让出的同步 turn 循环会把 patch 推迟到 `flush()`/`close()`；OpenClaw 的异步 agent turn 之间天然有间隙；patch 发布已在 §20.2 迁入发布 worker。启动耗时包含 5 次 runtime-ops 建表，`quick_check` 在构造函数内同步执行。未做断电注入。
 
 单元测试：新增 `test/snapshot-apply-sync.test.ts`（同步 `prepare/exec`、冷恢复、崩溃重放、租约、runtime-ops 归因、OpenClaw 适配器），与 `test/snapshot-apply.test.ts`、`test/runtime-ops.test.ts` 一并运行。本地全量：35 通过 / 0 失败 / 4 跳过（Windows 上的 netvfs 专属用例；新增 `test/sqlite-metrics.test.ts` 3 项）。
 
@@ -549,10 +549,168 @@ db.resetMetrics();
 
 结论：在该 k3s worker 节点上，可选开关的绝对开销约 **0.2–1.1 us/语句**（5 轮中位数；基线仅数微秒，主机 CPU 噪声可见）。事务内插入的相对增幅最高（`on` 为 13.9–17.3%），因为本地热库无 fsync 时基线只有约 2.6 us；autocommit 写（12.8–13.0 us，主要受 WAL fsync 支配）增幅 1.5–7.8%。`recentLimit: 0`（仅聚合）把写开销压到约 0.2–0.4 us；`metricsSnapshot()` 每次 6–14 us，应采样调用而非逐语句调用；`onEvent` 回调开销由调用方承担。关闭模式下语句路径无记录调用与分配。开销只发生在本地热库连接上，与 NFS 协议无关；v4.2 与 v3 行间差异属于测量噪声。
 
+## 18. 真实 OpenClaw 二进制端到端验证：Gateway WebSocket、会话列表与历史消息
+
+§11、§15–§16 使用 OpenClaw 形态的合成负载；本轮在 k3s 实验 Pod `openclaw-quarantine-lab` 中直接运行真实 OpenClaw `2026.10.9 (8b18b55)`（Node `v24.22.2`、SQLite `3.53.4`），验证 Gateway 的 WebSocket 请求路径、`sessions.list` / `chat.history` 功能以及冷重启持久性。同一份状态分别运行在 Pod 本地 XFS（`/hot/oc-stock-state`）与 NFSv4.2 PVC（`/pvc/oc-stock-nfs-state`；`/proc/mounts`：`10.254.254.105:/ /pvc nfs4 rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,hard,proto=tcp,timeo=600,retrans=2,clientaddr=10.254.254.103,local_lock=none,addr=10.254.254.105`）上；agent 库 `openclaw-agent.sqlite` 为 421,224,448 B，state 库约 3.1–3.4 MB。
+
+采集方式：以 `HOME=/hot/ws-lab/home OPENCLAW_STATE_DIR=<state>` 启动 `openclaw gateway run --allow-unconfigured`（`gateway.auth.mode=token`，本地与 NFS 分别使用端口 18789 / 18790），再用 `openclaw gateway call <method> --url ws://127.0.0.1:<port> --token <token> --json` 调用 Gateway 方法。该子命令的 `--url` 即 Gateway WebSocket URL；Gateway 日志记录 `[ws] ⇄ res ✓ health` / `chat.history` 响应。原始响应在 Pod `/hot/oc-stock-*.json` 与 `/hot/oc-stock-nfs-*.json`，汇总归档到 `examples/openclaw-migration/results/openclaw-real-gateway-k3s-20261224.json`；可复用探针为 `examples/openclaw-migration/tools/openclaw_gateway_ws_probe.mjs`。
+
+| 运行（state 位置 / 是否冷重启） | `health` | 插件加载/错误 | `sessions.list` | `chat.history` |
+|---|---|---|---|---|
+| 本地 XFS，初始启动 | `ok=true`，97 ms | 18 / 0 | `count=1`、`totalCount=1`、`hasMore=false`；`key=agent:main:main`、`displayName=Hi`、`sessionId=130d6316-c3f8-4352-a5e8-4d640e8eec3d` | `totalMessages=1`、`hasMore=false`；`role=user`、`content="hi"`、`timestamp=1798010074001`、`sessionId` 同上 |
+| 本地 XFS，停止后冷重启 | `ok=true`，1,690 ms | 18 / 0 | 与初始完全相同 | 与初始完全相同 |
+| NFSv4.2 PVC，初始启动 | `ok=true`，96 ms | 18 / 0 | 与初始完全相同（`path=/pvc/oc-stock-nfs-state/agents/main/agent/openclaw-agent.sqlite`） | 与初始完全相同 |
+| NFSv4.2 PVC，停止后冷重启 | `ok=true`，110 ms | 18 / 0 | 与初始完全相同 | 与初始完全相同 |
+
+结论：真实 OpenClaw 二进制在本地 XFS 与跨节点 NFSv4.2 PVC 上都能启动 Gateway 并响应 WebSocket `health`、`sessions.list`、`chat.history`；同一条会话 `agent:main:main`、`sessionId` 与消息 "hi" 在停止并重启 Gateway 后保持不变，重启持久化路径已通过真实二进制验证。
+
+2026-12-24T02:19Z 用可复用 WS 探针对 NFS Gateway（`ws://127.0.0.1:18790`、state `/pvc/oc-stock-nfs-state`、Gateway pid 10371）复测：`health.ok=true`，插件 18 个 / 0 错误；`sessions.list` 返回 `key=agent:main:main`、`displayName=Hi`、`sessionId=130d6316-c3f8-4352-a5e8-4d640e8eec3d`；`chat.history` 返回 `role=user`、`content="hi"` 且 `sessionId` 一致。脱敏探针汇总及 doctor、session inspect、stability 证据归档在 `examples/openclaw-migration/results/openclaw-real-gateway-k3s-20261224.json`；`openclaw doctor` 为 3 个 advisory warning（仅 loopback 绑定、配置含明文字段、Control UI 资产过期）与 0 个 error。
+
+### 18.1 OpenClaw doctor 与 session SQLite 检查
+
+`openclaw doctor --json` 在本地与 NFS state 上均为 `checksRun=36`、`checksSkipped=30`、`ok=false`，只有 3 个 advisory warning：`core/doctor/node-hosting-preconditions`（Gateway 仅绑定 loopback）、`core/doctor/security`（`openclaw.json` 含明文字段）、`core/doctor/ui-protocol-freshness`（Control UI 资产与当前 Gateway 构建不一致），没有数据库错误。`openclaw doctor --session-sqlite inspect --session-sqlite-all-agents --json` 在两处均返回 `integrityCheck=ok`、`dbSizeBytes=421224448`、`sqliteEntries=1`、`issues=[]`、`sessionId` 一致（events=2）。这补齐了 H12 的真实二进制路径（advisory warning 属实验配置，不是 SQLite 故障）。
+
+### 18.2 NFS 冷迁移注意：不要把 WAL 模式库原样拷到 NFS
+
+首次把本地 state 目录复制到 NFS 后直接启动 Gateway，启动失败：`Startup failed: required secrets are unavailable. Error: database is locked`（stability bundle `/pvc/oc-stock-nfs-state/logs/stability/openclaw-stability-2026-12-24T01-34-07-408Z-9617-gateway.startup_failed.json`）。检查发现 state 与 agent 库仍是本地运行时留下的 `journal_mode=wal`（且带有/拷贝了 `-shm`/`-wal`）。对两个库执行 `PRAGMA journal_mode=DELETE` 并移除陈旧 `-shm` 后，真实 Gateway 在 NFSv4.2 PVC 上正常启动并完成上述 WS/重启验证（此后库保持 rollback 策略，目录中无 `-shm`/`-wal`）。操作含义：迁移到 NFS 前先停止写者，用 SQLite Online Backup API / `VACUUM INTO` / `sqlite3_rsync` 生成目标库，或在停机下显式切回 `DELETE` 并清理 sidecar；不要只做文件拷贝。
+
+### 18.3 与 netvfs SnapshotApply 驱动接入的差距（未通过）
+
+本轮还尝试用 Node preload 拦截 `node:sqlite`，把 OpenClaw 的 state/agent 库（state `/hot/oc-netvfs-local/state/state/openclaw.sqlite` → durable `/pvc/oc-netvfs-durable-2/state`）路由到 `openOpenClawSnapshotApplyDatabaseSync`，让真实 Gateway 直接使用 SnapshotApply。两次尝试均失败：
+
+- 默认 `verifyRestore`：第二个打开的 `quick_check` 失败，`snapshot restore quick_check failed: *** in database main *** tree 46 page 46 / tree 48 page 48 / tree 49 page 49: unable to get the page. error code=522`（SQLITE_IOERR_READ）；stability bundle 为 `/hot/oc-netvfs-local/state/logs/stability/openclaw-stability-2026-12-24T01-17-59-439Z-7433-gateway.startup_failed.json`。
+- 关闭 `verifyRestore`：Gateway 仍失败于 `[state/db] Shared-state WAL maintenance failed error="disk I/O error"` 与 `SqliteIntegrityError: SQLite integrity_check failed for /hot/oc-netvfs-local/state/state/openclaw.sqlite: disk I/O error`；stability bundle 为 `...-01-20-56-251Z-7693-gateway.startup_failed.json`。
+
+日志显示根因：真实 OpenClaw 会在同一时刻从多个 worker 线程/子进程打开同一个 state 库（`sqlite-store.worker.js`、`sqlite-readonly-location.worker.js`、`openclaw-state-ownership.worker.js`、`gateway-state-owner-heartbeat.worker.js` 等），并保持原生只读 `DatabaseSync` 连接；当前 preload 的 `shared` 注册表是 per-thread 的（`globalThis` 在线程间隔离），且只包装读写连接。每次读写打开可能执行全量 restore（覆盖本地库并 unlink `-wal`/`-shm`），与存活的只读/写句柄竞争；clean-close marker 又要求 `-wal` 为空，而只读连接可阻止 WAL 被清空，导致下一次打开反复全量恢复。修复需要进程/Pod 级单写者与句柄复用（所有读写/只读句柄共享一个 owner，restore 在无其他句柄时串行执行，marker 允许 reader 持有非空 WAL），见 [`extension-capabilities.md`](extension-capabilities.md) §3 的 P0 项，Pod 部署前提与接入 schema 见 [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md)；在有该机制前，真实 OpenClaw 的 SnapshotApply 接入不计为已验证。§15–§16 的 OpenClaw 形态 harness 结果仍有效，但与本节的真实二进制基线分属不同验证层。
+
+## 19. 增量同步多业务场景稳定性与主线程饿死下的租约心跳（2026-12-24）
+
+### 19.1 七场景稳定性 harness
+
+`drivers/ts-sqlite/bench/incremental-sync-stability.ts` 对两种增量实现（`SnapshotApplySyncDatabase` 与 `DeltaStreamDatabase`）运行 7 个业务场景：`session_chat_lifecycle`（会话创建/更新、历史读取、删除）、`burst_turns`（200 个快速 turn 并穿插读）、`large_payload_messages`（24 条 48 KiB 消息）、`long_import_transaction`（单事务导入 150 个会话 / 1,200 条消息，随后 30 个 turn）、`burst_idle_resume`（写入、flush、空闲超过 stall 阈值后恢复）、`read_heavy_dashboard`（300 次历史/聚合混合读并周期写入）与 `durable_fault_stall_recovery`（把 durable 发布目标替换成普通文件，观察 stall 回调与 `ERR_SYNC_STALE` 写拒绝，恢复目标后用 `flush()` 恢复并继续写）。每轮使用全新的本地与 durable 目录，`syncStallTimeoutMs=1000`；结束后关闭并在新本地路径从 durable 重开，对比行数、`sessions`/`messages`/`meta` 的 SHA-256 digest 与 `PRAGMA integrity_check`。
+
+| 环境 | 结果文件 | 通过 | 非故障场景 stall / 回调 | 故障场景 | 重开 digest + 完整性 |
+|---|---|---|---|---|---|
+| 本地 Windows（Node 24.14.0） | `bench/results/incremental-stability-local.json` | 14 / 14 | 0 / 0 | 每类 1 次 stall + 1 次回调；被阻断写抛 `ERR_SYNC_STALE`；`flush()` 后恢复 | 一致 / `ok` |
+| k3s Pod `/hot`（本地 XFS） | `bench/results/incremental-stability-k3s-hot.json` | 14 / 14 | 0 / 0 | 同上 | 一致 / `ok` |
+| k3s Pod `/pvc`（NFSv4.2 PVC） | `bench/results/incremental-stability-k3s-pvc.json` | 14 / 14 | 0 / 0 | 同上 | 一致 / `ok` |
+
+非故障场景全部健康且看门狗零事件；观测到的最大 pending 时间为本地 577 ms、`/hot` 33 ms、`/pvc` 151 ms（均低于 1 s 阈值）。故障场景中看门狗在约 1 s 触发（`maxObservedPendingMs` 990–1,114 ms），被阻断的事务以 `ERR_SYNC_STALE` 失败且未改动本地行；恢复目标后 `flush()` 清除 stall，后续写入与重开对比全部通过。耗时（k3s `/hot` 每场景 214–1,784 ms，`/pvc` 194–1,994 ms）包含策略窗口，不是吞吐对比。harness 曾把 `long_import_transaction` 预期消息数写成 1,230；两种实现实际都产出正确的 1,290，已在正式记录前修正预期值。
+
+### 19.2 租约续期移出主线程（心跳 worker）
+
+内部验证发现：繁忙的同步 Gateway 负载下，主线程租约续期 tick 可能被饿死超过 `leaseTtlMs`，使健康写者的租约过期并被 fence。现在三类增量库在 `acquireLease()` 后都会启动 `LeaseHeartbeat`（`src/deltastream/lease-heartbeat.ts` + `lease-heartbeat-worker.ts`）：worker 线程每 `max(100, ttl/3)` ms 续期 `owner.json`，用 `SharedArrayBuffer` 传递 `STOP`/`DONE`/`LOST`/`LOST_REASON`。写入口同步检查 `fenced` 并用 `Atomics.load(LOST)` 读取丢失标志（不依赖事件循环），必要时内联续期；租约确实丢失时，下一次写在修改本地库前以 `ERR_FENCED`（带原因）拒绝。`close()` 在最终 flush/发布期间保持心跳，在 `finally` 停止 worker，只有确认 worker 退出后才释放 `owner.json`，避免停止后又把租约写回来。
+
+`test/lease-heartbeat.test.ts`（6/6）覆盖三类库：用 `Atomics.wait` 阻塞主线程 2.8 s（TTL 2 s），worker 仍保持租约且竞争者得到 `ERR_LEASE_HELD`；抢占 `owner.json` 后阻塞 1.5 s，不经过任何事件循环回合，紧接的下一次写即以 `ERR_FENCED`（`reason=owner_changed`）拒绝且本地无变化；close 只释放自己的租约且之后不复活 `owner.json`。当轮驱动全量测试 66 项：62 通过、4 跳过（需要 netvfs/shardvfs `.so`）、0 失败；`npm run typecheck` 通过；加入发布 worker 后的最新全量结果见 §20.2。
+
+限制：NFS 系统调用若进入不可中断挂起，主线程与 worker 都无法续期，租约仍会过期并触发 fencing，需要配合进程/Pod 级健康检查与重启。心跳在打开期间每 `ttl/3` 增加一次小文件 `owner.json` 原子写 + fsync（默认 TTL 10 s）；`SnapshotApplySyncDatabase` 的 patch 发布当时仍运行在主线程定时器上，已在 §20.2 迁入 worker。
+
+## 20. C 扩展 P0 能力与增量发布 worker（2026-12-24）
+
+### 20.1 页校验、故障注入与直方图（C 扩展）
+
+`src/netvfs.c` 吸收社区 `cksumvfs` / `vfsstat` / `test_vfs` 的 P0 能力：
+
+- **延迟直方图**：`timing=1` 时对 read/write/sync/truncate/lock/unlock/open/delete/access 9 类 op 记录 32 个固定桶的纳秒直方图（min/p50/p99/max/count/sum，固定存储无动态分配）；`netvfs_hist()` 返回 JSON，`netvfs_reset()` 清零；`netvfs_stats()` 的 `cfg` 增加 `timing`/`page_checksum` 并返回 `fault` 状态。
+- **故障注入**：`netvfs_fault(op, after, kind[, count[, path_suffix]])` 对匹配 op（可再按路径后缀过滤）跳过 `after` 次后注入 `count` 次 `eio`/`enospc`/`short_read`/`short_write`/`torn_write`；`netvfs_fault('status')`/`('off')` 查询与解除，注入计数进入 `netvfs_stats().fault` 与 `cnt`。
+- **页校验**：`netvfs_reserve_bytes([schema])` 通过 `sqlite3_file_control(... SQLITE_FCNTL_RESERVE_BYTES ...)` 将数据库保留字节设为 8（SQLite 3.45.1 无 `PRAGMA reserve_bytes`）；仅当 DB 页头 byte20==8 时，满页写在页尾写入 CRC32C + `NFCK`（x86_64 上运行时派发 SSE4.2 硬件指令，其余情况回退 slice-by-8 表查，见 §21.1），`page_checksum=1` 时满页读校验失败返回 `SQLITE_IOERR_DATA`（`page_checksum=0` 可用于取证读），非校验数据库计入 `page_checks_skipped`。
+
+实测（Ubuntu 24.04，SQLite 3.45.1，`/tmp/nvbuild`）：`make test-vfs-features` 9/9 通过，覆盖直方图、配置、5 类故障注入、直写与 WAL 模式页校验及单字节损坏检测；`make test-smoke` OK，`make test-classic` 11/11 通过；`make test` 已包含 `test-vfs-features`。仓库预编译 `netvfs.so` 更新为同源构建（§21 优化后的 sha256 见文首）。限制：CRC32C 已使用 x86_64 SSE4.2 运行时派发与 slice-by-8 回退（未用 xxh3）；校验仅覆盖 SQLite 显式使用 reserve bytes 的整页写；故障注入与配置为进程级全局状态，仅用于验证环境。
+
+### 20.2 增量发布 worker（同步与异步 SnapshotApply）
+
+此前 `SnapshotApplySyncDatabase` 的 WAL 捕获/patch 发布运行在主线程定时器，`SnapshotApplyDatabase` 虽为异步 API 也在主线程 tick 中捕获并应用 patch；主线程被同步代码阻塞时，发布被推迟到 `flush()`/`close()`，数据未同步窗口与租约/watchdog 风险扩大。现抽出共享 `PublisherWorkerHost`（`src/deltastream/snapshot-publisher-host.ts`），由 `snapshot-publisher-worker.ts` 在独立 worker 线程执行 WAL 帧捕获、页合并、patch journal 原子写、`snapshot.db` 页应用、`state.json` 推进、patch 清理与 usage 统计，并用 `SharedArrayBuffer` 控制块 + `Atomics`（命令/ACK、`FLUSH`/`PAUSE`/`RESUME`/`STOP`、写入代数 `SP_WRITE_GEN`/`SP_SYNCED_GEN`、fenced/错误文本、`NEED_CHECKPOINT`/`BACKPRESSURED`）与主线程同步，不依赖事件循环；telemetry 通过 `MessageChannel` 合并到 metrics/runtime-ops。主线程在写入口、`flush()`、`checkpointLocal()`、`getState()`/`stats()` 等位置同步共享状态；租约 fencing 仍由 worker 内 `verifyFence` 与写入口 `assertLeaseForWrite()` 双重检查。`checkpointLocal()` 先 flush 并 `PAUSE` worker，再执行 `PRAGMA wal_checkpoint(TRUNCATE)`，随后 `RESUME`。`DeltaStreamDatabase` 的 delta 上传依赖主线程 metrics/manifest，本轮未迁移。
+
+`test/snapshot-publisher-worker.test.ts`（6/6）覆盖同步与异步门面：`Atomics.wait` 阻塞主线程期间 durable `seq` 仍推进、patch 页应用到 `snapshot.db`、计数器合并、关闭重开后行一致；阻塞期间 watchdog 保持健康（pending 清零、stall 0）；抢占 `owner.json` 后 `flush()` 抛 `ERR_FENCED`（`owner_changed`）、后续写被拒且 durable `state.json` 不前进。本地七场景稳定性 harness 已在发布 worker 下重跑：14/14 通过（`bench/results/incremental-stability-local.json`）；其故障目标恢复步骤已适配后台 worker 在恢复期间重建 `patches` 目录（Windows 上会短暂出现 EPERM/EISDIR 并发错误）。驱动全量测试 72 项：68 通过、4 跳过（需要 `netvfs.so` 的 3 项与需要 `shardvfs.so` 的 1 项）、0 失败；`npm run typecheck` 通过。限制：发布 worker 不消除 NFS 系统调用在 worker 内挂起的情况（租约仍会过期并 fence）；异步门面的本地写仍由主线程提交，阻塞主线程期间 worker 只能发布已提交的 WAL 帧。
+
+## 21. 驱动与扩展热路径性能优化（2026-12-24）
+
+对扩展（`src/netvfs.c`）与驱动（`drivers/ts-sqlite/src/deltastream/`）热路径做了一轮有测量的优化，原始结果在 `benchmarks/results/ext-perf-{before,after}.json` 与 `drivers/ts-sqlite/bench/results/metrics-overhead-{before,after}.json`。
+
+### 21.1 C 扩展（`src/netvfs.c`）
+
+- **CRC32C**：x86_64 上用 `pthread_once` + `__builtin_cpu_supports("sse4.2")` 运行时派发到 `__attribute__((target("sse4.2")))` 的硬件 `crc32q` 实现；其他平台或不支持时回退到 8×256 表的 slice-by-8（原为单表逐字节）。标准向量 `0xE3069283` 与 0–70,000 字节抽样在两种实现上均一致。
+- **`is_journal` 缓存**：`NetFile.is_journal` 在 `nxOpen` 时按文件名缓存，`nxRead`/`nxWrite`/`nxTruncate` 不再做 `strstr` 判断。
+- **写计数去锁**：`nf->writes` 改为 `__atomic_fetch_add(..., __ATOMIC_RELEASE)`，`run_group_batch`/`net_sync` 用 acquire 读取，移除热路径的 `g_mu` 互斥。
+- **直方图分桶**：`hist_record` 用 `63 - __builtin_clzll(ns)` 直接算桶。
+
+Benchmark（远程 Ubuntu 24.04，SQLite 3.45.1，`scripts/bench_extension_perf.py --rows 6000 --rounds 5`，WAL 模式，单位 ms，`t0` 为 `timing=0`）：
+
+| 模式 | insert 前 → 后 | scan 前 → 后 | update 前 → 后 |
+|---|---:|---:|---:|
+| plain_t0 | 55.3 → 58.7 | 7.29 → 6.72 | 13.37 → 12.12 |
+| checksum_t0 | 69.1 → 55.1 | 52.05 → 9.30 | 28.21 → 13.27 |
+
+`checksum_t0` 相对 `plain_t0` 的 scan 开销从 +614% 降到 +38%，insert 从 +25% 变为 −6%，update 从 +111% 降到 +9%；`page_checks_written=1,210`、`page_checks_verified=3,612`、`mismatch=0` 优化前后一致。plain 基线在远程共享环境有 ±5–15% 噪声，判断以 checksum 相对 plain 的差值为准。`make netvfs.so` 无警告，`make test-vfs-features` 9/9、`make test-smoke` OK、`make test-classic` 11/11。
+
+### 21.2 TS 驱动（`snapshot-apply-sync.ts` / `snapshot-publisher-host.ts` / `sync-watchdog.ts`）
+
+- `snapshot-apply-sync.ts`：SQL 语句分类改用有界 Map（256 项）的 `classifySqlCached`；Proxy 热方法闭包只解析一次；未启用 metrics/runtime-ops 时跳过 `performance.now()` 与 `recordStatement`；用只读控制块与同步进度的 `workerNeedCheckpoint` 缓存替代每次写调用 `syncWorkerState()`；`applyWorkerSync` 用 `PUBLISHER_COUNTER_KEYS` 循环并调用 `watchdog.noteSuccessIfNewer`。
+- `snapshot-publisher-host.ts`：新增 `gate()` / `PublisherGateResult`，用 4 个控制原子加 `nums32` 读取 `SP_SYNCED_GEN`/`SP_LAST_SYNC_OK_AT_MS`，复用单个结果对象，零 BigInt 分配；`sync()` 惰性创建 deltas；`cachedUsage` 未变化时返回 null；导出 `PUBLISHER_COUNTER_KEYS`/`EMPTY_COUNTER_DELTAS`。
+- `snapshot-apply.ts` 接入同一套 gate，`sync-watchdog.ts` 新增 `noteSuccessIfNewer`。
+
+Benchmark（本地 Windows，Node 24.14.0，SQLite 3.51.2，`node bench/metrics-overhead.ts --ops 6000 --rounds 3`，`metrics: false`，µs/op）：
+
+| 操作 | 前 | 后 |
+|---|---:|---:|
+| autocommit write | 72.55 | 57.01 |
+| in-transaction write | 9.057 | 2.408 |
+| query | 10.761 | 6.054 |
+| commit（每事务段） | 18.81 | 11.47 |
+
+临时 probe 在 facade 层测得 `txWrite` 从 10.2 µs/op 降到 5.4 µs/op（原生 driver 约 2.1–2.5 µs/op，`publisher.sync` 单次约 1.0 µs）。本地 Windows 计时噪声较大（同配置波动可达 ±30%），表内为 3 轮中位数，结论以「关闭 metrics 的热路径不再做字符串分类、每写状态同步与重复定时器读取」为准，绝对值只作数量级参考。验证：`npm run typecheck` 通过；`node --test test/*.test.ts` 72 项中 68 通过、4 跳过（原生 `.so`）、0 失败；`bench/incremental-sync-stability.ts` 14/14 通过。
+
+### 21.3 部署前提
+
+Pod 中嵌入属主进程（通常为容器 PID 1）的部署前提、Kubernetes 约束、`state.json`/`owner.json`/`policy.json` 与驱动配置的 schema 形式见 [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md)。形态 B（原生 Rust 发布 sidecar）的 CLI/控制面、资源声明与端到端结果见 [`sidecar/README.zh-CN.md`](../../sidecar/README.zh-CN.md)、[`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md) §1.3 与下文 §22。
+
+## 22. 原生 Rust 发布 sidecar：跨语言互通、Docker 构建与真实 OpenClaw k3s 端到端（2026-12-24）
+
+### 22.1 实现、测试矩阵、MSRV 与容器构建
+
+`sidecar/` 实现形态 B（[`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md) §1.3）：原生 Rust 发布器（`netvfs-sidecar 0.1.0`，edition 2021，`rust-version = "1.71"`，`Cargo.lock` 为 v3 格式，仅依赖 `serde 1` + `serde_json 1`），提供 `seed`、`run`、`restore`、`ctl` 子命令。磁盘协议与 TS 驱动一致：`.dsp`（`DSDELTA1` + IEEE CRC-32 尾校验——与 `netvfs.so` 页校验的 CRC32C 不同）、`state.json`、`owner.json`/`leases/`、`policy.json`、原子写 + fsync + rename，以及复刻 TS `captureWalChanges` 的 WAL 捕获（pending 跨提交保留、提交边界限额、salt 变化重置链、16,000,000 帧上限）。
+
+| 测试集 | Windows（rustc 1.94.0） | Ubuntu 24.04（rustc 1.98.0） | 覆盖内容 |
+|---|---:|---:|---|
+| lib 单元测试 | 3 / 3 | 3 / 3 | CRC-32 标准向量、时间/格式辅助 |
+| `control_tcp` | 2 / 2 | 2 / 2 | TCP 控制面生命周期与错误回复 |
+| `control_unix` | 0（cfg unix） | 2 / 2 | Unix socket 生命周期、不支持的 `tcp:` 前缀拒绝 |
+| `ctl_cli` | 4 / 4 | 5 / 5 | `ctl` status/flush/错误/未知命令 + unix 往返 |
+| `golden` | 7 / 7 | 7 / 7 | TS 实现生成的 17 个 WAL fixture 与 delta/state/owner/policy fixture |
+| `lease` | 7 / 7 | 8 / 8 | 获取/续期/接管、epoch 递增、同进程域死 PID 回收、fence 原因 |
+| `publisher` | 14 / 14 | 14 / 14 | 捕获/flush、恢复、清理、fencing、扩缩、暂停/恢复、损坏 patch 拒绝 |
+| `restore` | 2 / 2 | 2 / 2 | 重放未完成 patch + 替换目标并删除 `-wal`/`-shm`；大小不匹配时目标不被改动 |
+| `wal_unlink` | 0（cfg unix） | 2 / 2 | 排空已 unlink 的 WAL fd；SQLite 正常关闭前最后提交仍被发布 |
+| **合计** | **39** | **45** | 全部通过，0 失败 |
+
+- **MSRV**：`rustc 1.65.0` 无法构建当前依赖树（`serde_json` → `zmij` 要求 1.71）；`Cargo.toml` 设为 `rust-version = "1.71"`，`Cargo.lock` 改为 v3 格式以被旧 Cargo 解析。用 `cargo vendor` + 目录源覆盖后，`rustc 1.71.0` 完成 release 构建并通过全部 45 项 Ubuntu 测试。
+- **Node 24 互通**（`cargo build` 后运行 `node sidecar/test/node-interop.ts`）：`{"ok":true,"flow":"sidecar-node-interop","seq":5,"db_size":16384,"page_size":4096,"patch_files":["patch-00000005.dsp"],"lease_released":true,"checkpoints_verified":5}`。
+- **正常关闭时 WAL 被删除**：Unix 上 sidecar 在 tick 之间保持 `-wal` 文件描述符打开。SQLite 在最后一个连接关闭时 checkpoint 并 unlink `-wal`，follower 发现路径消失后从已 unlink 的 inode 读完剩余已提交帧再释放描述符；新建 WAL 的 salt 不同会触发 chain reset。路径被换成不同 inode（例如测试里的原子 rename）时直接切换到新文件。`tests/wal_unlink.rs` 同时覆盖 follower 与 publisher 回归：`-wal` 被 unlink 前追加的最后一次提交仍发布为 `seq=2`。
+- **Dockerfile**：`sidecar/Dockerfile`（构建阶段 `rust:1.98-slim-bookworm` + `cargo build --release --locked`，运行阶段 `debian:bookworm-slim`，`ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`）在 Ubuntu Docker 29.6.1 构建成功；镜像 115 MB；`docker run --rm netvfs-sidecar:0.1.0-test --version` 输出 `netvfs-sidecar 0.1.0`。
+
+### 22.2 真实 OpenClaw 2026.10.9 k3s 端到端（形态 B）
+
+Pod `sqlite-dsvfs-lab/openclaw-quarantine-lab`（node `v24.22.2`，OpenClaw `2026.10.9 (8b18b55)`），把 `/hot/ws-lab/{state,home}` 复制到 `/hot/sidecar-e2e`，Gateway 端口 18791，agent 库 `openclaw-agent.sqlite` 为 421,224,448 B。Ubuntu 24.04（rustc 1.98.0）构建的 release sidecar 在 Pod 内运行，本地热卷为 `/hot`，`/pvc/sidecar-e2e/agent-durable` 位于 NFSv4.2 PVC（`--ttl-ms 10000 --tick-interval-ms 20 --flush-interval-ms 100`，控制面 `unix:/tmp/sidecar-e2e.sock`）。
+
+| 步骤 | 命令 / 方法 | 结果 |
+|---|---|---|
+| Seed | `netvfs-sidecar seed --snapshot <agent db> --durable-dir /pvc/sidecar-e2e/agent-durable --page-size 4096` | 421,224,448 B 复制为 `snapshot.db`，耗时 1,599 ms；`state.json` `seq=0`；`policy.json` 默认值 |
+| 启动 sidecar | `run`，租约 token `oc-sidecar-e2e` | `ready` 且 `state.seq=0`；`owner.json` epoch 1、TTL 10,000 ms；`control_listening unix:/tmp/sidecar-e2e.sock` |
+| Gateway 启动 + WS 探针 | `openclaw gateway run --allow-unconfigured`；探针 `health`/`sessions.list`/`chat.history` | 启动后约 19 s 监听；探针 `ok=true`（health 1,415.5 ms，18 插件 / 0 错误）；会话 `agent:main:main`、`sessionId=130d6316-c3f8-4352-a5e8-4d640e8eec3d`；`totalMessages=1`、内容 `"hi"`；sidecar 已发布 `seq=1`（1 个 patch、2 页、8,192 B） |
+| 通过 WS 追加消息 | `openclaw gateway call chat.send --params '{"sessionKey":"agent:main:main","message":"sidecar e2e follow-up","idempotencyKey":"sidecar-e2e-followup-1"}'` | `{"runId":"sidecar-e2e-followup-1","status":"started","messageSeq":2}`；实验环境无模型凭据，无 assistant 回复（user 消息已落库） |
+| 追加后 WS 探针 | 同一探针，`limit=10` | `totalMessages=2`：`[user "hi", user "sidecar e2e follow-up"]`（第二条时间戳 1798089194448）；sidecar `seq=8`，写入 8 个 patch / 清理 7 个（保留 `patch-00000008.dsp`，41,036 B），应用 88 页，`snapshot_apply_bytes=360,448`，`db_size=421,228,544` |
+| 停止 sidecar | `ctl flush`（flushed 0，已追平）后 `ctl stop` | `event=stopped`、`seq=8`、`fenced=false`；`owner.json` 已删除；`claim-1` 保留；`state.json` `updated_at=2026-12-24T05:13:20.211Z` |
+| 校验 durable 快照 | Node `node:sqlite` 只读打开 `/pvc/.../snapshot.db` | `PRAGMA integrity_check` → `ok`；SHA-256 `fc8c1c9d347b2937aeb4052b521980736dd39160705f19c7e36b8b09393430ff` |
+| 恢复 | 停 Gateway 后执行 `netvfs-sidecar restore --durable-dir /pvc/sidecar-e2e/agent-durable --target <本地 agent 库>` | 1,699 ms；`bytes=421,228,544`，`recovered_patches=0`，删除目标 `-wal`/`-shm`，释放租约；恢复后的本地库 SHA-256 与 durable 快照一致 |
+| 冷重启 + WS 探针 | 从恢复后的本地库重启 Gateway，带 session/content 期望运行探针 | 17 s 后监听；探针 `ok=true`，5 项检查全过；`totalMessages=2`，内容 `["hi", "sidecar e2e follow-up"]` |
+
+归档：[`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json)（探针摘要、消息、计数、哈希；未记录 Gateway token）。范围与限制：只同步 agent 库，较小的 state 库留在本地 `/hot`；实验环境无模型凭据，`chat.send` 的 run 没有产生 assistant 消息；`flush`/`stop` 与 restore 在 Gateway 停止前完成，正常关闭删除 WAL 的路径由单元/集成测试而非本次运行验证；未覆盖持续模型 turn 负载与掉电；运行后已清理 Pod 内测试目录与二进制。
+
 ## 限制
 
 - 真实 NFSv4.2 回环实验（§1–§11）使用同主机 Docker 容器；覆盖内核 NFS 服务端/客户端与真实协议路径，但没有物理网络 RTT、服务端重启或网络分区。
 - 未做断电注入（`dm-flakey`、虚拟机断电）；`synchronous=NORMAL` 的断电持久性与组提交在断电下的顺序仍未验证。
-- 未压测 RWO 块设备（Ceph RBD / Longhorn）；未运行 OpenClaw 二进制或真实负载 trace；未压测 Litestream sidecar。
+- 未压测 RWO 块设备（Ceph RBD / Longhorn）；未压测 Litestream sidecar。真实 OpenClaw 二进制验证（§18）覆盖 Gateway WebSocket 的 `health`/`sessions.list`/`chat.history`、`doctor`/`session-sqlite inspect` 与冷重启持久性（本地 XFS 与 NFSv4.2 PVC），未覆盖模型生成写路径的持续并发 turn、断电或故障注入；真实 Gateway 通过 netvfs SnapshotApply shim 的多句柄并发接入仍失败（§18.3）。
 - k3s 验证（§12）是跨节点的：NFSv4.2 服务端运行在 Ubuntu server 节点 `10.254.254.105` 的特权容器中，PV 由 CentOS Stream 9 worker `10.254.254.103` 挂载，Pod 固定调度在该 worker，流量经过物理 `10.254.254.0/24` 网络。覆盖 PV/PVC 与 Pod 挂载路径、内核 NFS 客户端、单容器 NFS 服务端与固定单写者 Pod；服务端重启、网络分区、断电与外部存储仍未验证。
+- 形态 B sidecar e2e（§22）覆盖单个 agent 库（421 MB）、WS health/sessions/chat.history、`chat.send` 追加 user 消息、发布 patch 到 NFS、restore 与 Gateway 冷重启；未覆盖 state 库、持续模型 turn、多用户并发、掉电，以及应用侧 fence/就绪集成。Docker 镜像只做了构建与 `--version` 冒烟，未部署到集群。
 - 所有绝对吞吐数字都依赖本主机/磁盘，不能直接当作生产存储的容量规划数据。

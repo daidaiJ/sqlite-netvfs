@@ -1,0 +1,11 @@
+{
+  "token": "8b0e4d2c-7a1f-4d0e-9f4b-2c1a6e8d9f00",
+  "epoch": 17,
+  "hostname": "openclaw-0",
+  "pid": 1,
+  "boot_id": "0f6c9a1e-6e7e-4c55-9a51-2d1f3d4c5b6a",
+  "pid_ns": "pid:[4026539999]",
+  "acquired_at_ms": 1798000000000,
+  "expires_at_ms": 1798000010000,
+  "ttl_ms": 10000
+}

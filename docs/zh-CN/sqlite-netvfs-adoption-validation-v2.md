@@ -145,7 +145,7 @@ db.close(); // flush patch -> 释放租约 -> 关闭
 - RPO：最后一次成功应用的 patch 之后的数据在崩溃时由 pending patch 幂等重放补齐；若 patch 尚未写出，最多丢一个 `delta_flush_interval_ms` 窗口（与 OpenClaw 写入节奏相关，实测 120 turn 只产生 4 个 patch）。
 - 观测：`db.stats()`（counters/usage/state/restoreInfo/backpressured/fenced）与 `db.runtimeOpsSummary()` / `db.runtimeOpsRootCause(op)`；重点看 `cold_start`、`patch_apply`、`history_read` 的 dominant bottleneck。
 - 索引建议（来自实测计划）：`sessions` 目前只有 `idx_sessions_updated(updated_at DESC)`，最近会话列表 `SELECT id, title, updated_at, message_count ... ORDER BY updated_at DESC` 仍需回表；可评估覆盖索引（含 `id, title, message_count`）以去掉 `sql_table_lookup`/`temp_sort`。`messages` 的 `(session_id, id)` 索引命中后回表取 `content` 属预期。
-- 不适用/需改架构：库远大于本地热盘（整份快照拷贝仍是 O(库大小)，见第 7 节）、要求单进程内零事件循环阻塞（需 worker thread/sidecar）、多写者共享同一 durable 目录。
+- 不适用/需改架构：库远大于本地热盘（整份快照拷贝仍是 O(库大小)，见第 7 节）、要求本地提交也完全零事件循环阻塞（SnapshotApply 的 WAL 捕获/patch 发布已迁到 worker，见验证报告 §20.2；本地 SQLite 写仍在主线程）、多写者共享同一 durable 目录。
 
 ### B / C / D / E
 
@@ -182,7 +182,7 @@ db.close(); // flush patch -> 释放租约 -> 关闭
 | H15 | Snapshot-apply 物化快照增量应用（无 shard/compaction） | **跨节点 k3s 验证** | 48 轮：7.33 MB 写 / 0 compaction / 3 文件 / 冷恢复 28.48 ms；崩溃变体重放 1 pending patch 后 3704 行完整（§15.1） |
 | H16 | 异步 `SnapshotApplyDatabase` + runtime ops 归因 | **跨节点 k3s 验证** | 7.76 MB durable / 52 patches / 零 compaction / 冷恢复 33.0 ms；四张统计表与 root cause（§15.2） |
 | H17 | OpenClaw 同步 `DatabaseSync` 门面（`SnapshotApplySyncDatabase`） | **跨节点 k3s 验证 + 单测** | 948.1 turns/s（13.9× 同次原版 68.4）、state 冷恢复 23.25 ms、5 库 integrity ok / 725 会话 / 14,590 消息、compaction 0；`test/snapshot-apply-sync.test.ts` 5 项通过（§15.3） |
-| H18 | 同步门面 main-thread timer 阻塞 | **已量化，未消除** | `patch_apply` 均值 6.07 ms（主线程）；worker thread/sidecar 方案未实现 |
+| H18 | 同步门面 main-thread timer 阻塞 | **已解决（发布 worker）** | 原 `patch_apply` 均值 6.07 ms（主线程）；现同步/异步 SnapshotApply 的 WAL 捕获与 patch 发布均在 worker 线程（验证报告 §20.2） |
 | H19 | 掉电/服务端重启/网络分区/真实 OpenClaw 二进制 | **未验证** | 仍需目标环境补测（第 7 节） |
 | H20 | NFSv3 PVC（`vers=3,local_lock=none`） | **跨节点 k3s 验证 + 单测** | 597.7 turns/s（20.8× 原版）、12.61 MB / 0 compaction、冷恢复 40.34 ms（§16、§9.1）；NLM 同节点双进程竞争通过（§16.3） |
 | H21 | 轻量可选 SQLite metrics | **跨节点 k3s 验证 + 单测** | 3 项单测通过；off/on/on_min/on_callback 开销 0.2–1.1 us/语句（§17、§9.3） |
@@ -194,7 +194,7 @@ db.close(); // flush patch -> 释放租约 -> 关闭
 
 1. **持久性与故障注入**：`kill -9` 崩溃恢复已验证；掉电（`dm-flakey`/虚机断电）、NFS 服务端重启/网络分区未测；需验证 `quick_check` 与 pending patch 重放在真实故障下无数据丢失。
 2. **大库冷启动**：SnapshotApply 冷恢复仍是整文件拷贝（O(库大小)）；若生产库远大于本地热盘或冷启动预算，需要按需页/分片索引 VFS（`shardvfs` 设计见 `docs/runtime-ops-and-index-layer.md`，C 扩展未构建验证）。
-3. **同步门面事件循环阻塞**：主线程 timer 每次 patch apply 约 6 ms；若 OpenClaw 在单线程长时间同步事务中不让出，需把 patch apply 移到 worker thread/sidecar，或提供显式的 `flush()` 调度点。
+3. **同步门面事件循环阻塞**：原主线程 timer 每次 patch apply 约 6 ms；现已由发布 worker 线程执行 WAL 捕获与 patch 发布（验证报告 §20.2），本地 SQLite 提交仍在主线程，长时间同步写循环中仍可用显式 `flush()` 同步点。
 4. **真实 OpenClaw 二进制（H12）**：当前为 OpenClaw 形态合成负载（schema/调用形态一致、未运行 OpenClaw 进程）；需在预发替换真实 `openclaw doctor`/Gateway 路径复测。
 5. **打包发布**：v0.2.1 驱动与 20261223 迁移包已包含 SnapshotApply、runtime-ops、metrics 与 NFSv3 验证材料；旧 20261222 zip 保留为 v0.1.0 历史基线。
 6. **运行方差**：本次同步 SnapshotApply 为单次运行；正式选型前按同环境多跑几次取中位区间，并与旧形态 A 的同负载冷恢复/持久字节对比。

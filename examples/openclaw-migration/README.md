@@ -10,7 +10,7 @@
 > - 运维路径：`openclaw doctor --fix`（离线迁移且先备份）、`openclaw doctor --full-integrity-check`、`openclaw doctor --session-sqlite`；busy_timeout 可用 `OPENCLAW_SQLITE_BUSY_TIMEOUT_MS` 控制。
 > - `OPENCLAW_SQLITE_JOURNAL_MODE` 只是 issue #177287 的提案（截至上述日期 main 未见实现）。
 >
-> 本项目的 SQLite/NFS 数据来自真实 NFSv4.2 回环、k3s NFS PVC 与延迟注入压测（同主机 Docker/NFS，非 OpenClaw 进程实测）；OpenClaw 二进制层面的 H12（`doctor` 全链路在 NFS 上）仍需在你的版本/环境复测。详见 `../../docs/validation-report.md`。
+> 本项目的基础 SQLite/NFS 数据来自真实 NFSv4.2 回环、k3s NFS PVC 与延迟注入压测；OpenClaw 形态的吞吐数字为驱动层负载模拟。真实 OpenClaw 二进制端到端（OpenClaw `2026.10.9 (8b18b55)`，本地 XFS 与 k3s NFSv4.2 PVC）：Gateway WebSocket `health`/`sessions.list`/`chat.history`、冷重启持久化、`openclaw doctor`（3 个 advisory warning / 0 error）与 `--session-sqlite inspect`（421 MB agent 库 `integrityCheck=ok`）均已通过，证据见 `results/openclaw-real-gateway-k3s-20261224.json` 与 `../../docs/zh-CN/validation-report.md` §18。真实 Gateway 通过 netvfs SnapshotApply shim 的多句柄接入仍失败（§18.3）。
 
 ---
 
@@ -156,9 +156,9 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
 - 本地热库（WAL+NORMAL）+ 250 ms 快照中位 2,102.2（约 26×）。`1+1+1` 全优化叠加（本地热库 + 组提交 `windowMs=0` + `netvfs.so` + 快照）中位 2,518.2（约 31×，约为仅本地热库的 1.2×）。5 库快照周期均值 34.6–76.6 ms / 最大 36.7–120.2 ms（中位 50.8 / 54.7 ms），Pod 丢失 RPO ≈ 250 ms + 单轮（中位上界约 305 ms，最坏观测约 370 ms）。无快照本地 WAL 参考中位 3,418.6（约 43×），但没有 PVC 快照。`EXCLUSIVE` 与快照 sidecar 读连接不兼容，`journal_cache` 在 WAL 下无作用。
 - 本地存储下组提交使用 `windowMs=0`；默认面向 NFS 的 2 ms 窗口使同一本地组合在另一组 8 次运行中慢于仅本地热库（中位约 1,585 vs 约 2,105）。
 - 运行间波动大，请使用中位数与范围（原版基线范围 34.3–114.6）。容器回环参考（同主机 Docker NFSv4.2，3 次）：原版 13.6–14.8 turns/s、直连 NFS 全栈 245.0–261.6（约 17–19×）、本地热库 1,817.8–1,975.5；那里 PERSIST 读惩罚更大，倍数不可通用。
-- 这是负载模拟而非 OpenClaw 二进制实测，`openclaw doctor` 全链路仍属 H12。分层采纳与组合选型见 `../../docs/zh-CN/adoption-guide.md`，完整数据见 `../../docs/zh-CN/validation-report.md` §12。
+- 本节吞吐数字是 OpenClaw SQLite 形态的驱动层负载模拟；真实 OpenClaw 二进制验证见 §6（Gateway WS、历史会话、doctor、冷重启）。分层采纳与组合选型见 `../../docs/zh-CN/adoption-guide.md`，完整数据见 `../../docs/zh-CN/validation-report.md` §12。
 
-## 4. 迁移步骤（新版本 OpenClaw → PVC）## 4. 迁移步骤（新版本 OpenClaw → PVC）## 4. 迁移步骤（新版本 OpenClaw → PVC）
+## 4. 迁移步骤（新版本 OpenClaw → PVC）
 
 ### 阶段 0：预检
 
@@ -190,6 +190,7 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
    - 对每个 `*.db`：WAL checkpoint(TRUNCATE) → 完整性检查 → SQLite backup API 写入目标临时文件 → 设定单文件 `journal_mode=DELETE`（不残留 `-wal/-shm`）→ `fsync` + 原子 rename + 目录 `fsync` → 再次检查并逐表比对行数；
    - 输出 `openclaw-migration-manifest.json`（sha256、页数、行数、表行数、目标文件系统建议）。
    - 重要：不要手工 `cp` 含未 checkpoint WAL 的库；不要复制 `-wal/-shm`。
+   - **真实 Gateway 实测陷阱**：把本地运行中的 state/agent 库（`journal_mode=wal`，带 `-wal/-shm`）原样拷到 NFSv4.2 PVC 后，OpenClaw 2026.10.9 启动失败：`Startup failed: required secrets are unavailable. Error: database is locked`。停机后对目标库执行 `PRAGMA journal_mode=DELETE` 并删除陈旧 `-shm`/`-wal`，Gateway 才能正常启动并在 NFS 上重启保持数据。迁移前必须先停写者，用 SQLite Online Backup API、`VACUUM INTO` 或 `sqlite3_rsync` 生成目标单文件，或在停机下切 `DELETE` 并清理 sidecar。
 3. 在目标路径再次预检：
    ```bash
    python3 tools/openclaw_preflight.py /mnt/new-pvc/openclaw-data --full
@@ -229,4 +230,21 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
 | 快照恢复演练（形态 A） | 恢复最新 `full-*.db` 到临时目录并 preflight | 可打开、`integrity_check=ok`、行数合理 |
 | 回滚演练 | 用迁移前备份在预发恢复 | `integrity_check=ok`、业务冒烟通过 |
 
-**边界说明**：本项目验证覆盖进程级 `kill -9` 恢复、真实 NFSv4.2 回环的锁/Crash 测试、备份/快照一致性；**未覆盖掉电（power-loss）、NFS 服务端重启/网络分区、OpenClaw 二进制全链路（H12）**。生产前需在目标环境补测，详见 `../../docs/data-guarantees.md` 与 `../../docs/validation-report.md`。
+**边界说明**：本项目验证覆盖进程级 `kill -9` 恢复、真实 NFSv4.2 回环的锁/Crash 测试、备份/快照一致性；真实 OpenClaw 2026.10.9 二进制已覆盖 Gateway WebSocket `health`/`sessions.list`/`chat.history`、冷重启持久化、`doctor` 与 `--session-sqlite inspect`（本地 XFS 与 NFSv4.2 PVC，§6）。**未覆盖掉电（power-loss）、NFS 服务端重启/网络分区、真实二进制的持续并发 turn 写路径、真实 Gateway 接入 netvfs SnapshotApply shim（多句柄并发打开失败，`disk I/O error`）**。生产前需在目标环境补测，详见 `../../docs/data-guarantees.md` 与 `../../docs/validation-report.md`。
+
+---
+
+## 6. 真实 OpenClaw 二进制端到端验证（2026-12-24）
+
+在 k3s Pod `openclaw-quarantine-lab` 中直接运行 OpenClaw `2026.10.9 (8b18b55)`（Node `v24.22.2`、SQLite `3.53.4`），同一份状态分别运行在 Pod 本地 XFS（`/hot/oc-stock-state`）与 NFSv4.2 PVC（`/pvc/oc-stock-nfs-state`）上，用可复用 WS 探针 `tools/openclaw_gateway_ws_probe.mjs`（或 `openclaw gateway call <method> --url ws://127.0.0.1:<port> --token <token> --json`）验证 Gateway：
+
+| 运行（state / 冷重启） | `health` | 插件 | `sessions.list` | `chat.history` |
+|---|---|---|---|---|
+| 本地 XFS 初始 | `ok=true`，97 ms | 18 / 0 error | `key=agent:main:main`、`displayName=Hi`、`sessionId=130d6316-c3f8-4352-a5e8-4d640e8eec3d` | `role=user`、`content="hi"`、`sessionId` 一致 |
+| 本地 XFS 冷重启 | `ok=true`，1,690 ms | 18 / 0 error | 与初始相同 | 与初始相同 |
+| NFSv4.2 PVC 初始 | `ok=true`，96 ms | 18 / 0 error | 与初始相同 | 与初始相同 |
+| NFSv4.2 PVC 冷重启 | `ok=true`，110 ms | 18 / 0 error | 与初始相同 | 与初始相同 |
+
+- `openclaw doctor --json` 在本地与 NFS 上均为 `checksRun=36`、3 个 advisory warning（仅 loopback 绑定、`openclaw.json` 含明文字段、Control UI 资产过期）、0 error。
+- `openclaw doctor --session-sqlite inspect --session-sqlite-all-agents --json`：`integrityCheck=ok`、`dbSizeBytes=421224448`、`sqliteEntries=1`、`issues=[]`，`sessionId` 一致（events=2）。
+- 脱敏证据归档：`results/openclaw-real-gateway-k3s-20261224.json`；完整实验记录见 `../../docs/zh-CN/validation-report.md` §18。真实 Gateway 接入 netvfs SnapshotApply shim 的多句柄并发打开仍失败（`disk I/O error`），不计入已验证路径。

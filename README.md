@@ -10,8 +10,10 @@ SQLite loadable VFS extension and validation toolkit for **SQLite on network-bac
 - **VFS operation and byte counters** (`opens`, `deletes`, `reads`, `writes`, `write_bytes`, `syncs`, `fsync`, `syncfs`, `locks`…) exposed via SQL, so per-transaction RPC amplification and write amplification are measurable.
 - **Optional `syncfs(2)` group commit** across multiple databases in one process (disabled by default; evaluate on the target storage first).
 - **Optional cold-journal cache for `PERSIST`** (`journal_cache=1`, disabled by default): under the single-writer assumption, skips repeated NFS hot-journal probes once the VFS has observed the retained `-journal` header is zeroed.
+- **Page checksums, fault injection and per-op latency histograms** (implemented P0): with `page_checksum=1` and an 8-byte database reserve set by `netvfs_reserve_bytes()`, full-page writes store a CRC32C + `NFCK` tail and full-page reads return `SQLITE_IOERR_DATA` on mismatch; `netvfs_fault(op, after, kind[, count[, path_suffix]])` injects `eio`/`enospc`/`short_read`/`short_write`/`torn_write`; `timing=1` records 32-bucket histograms for nine op classes via `netvfs_hist()`. Verified by `tests/test_vfs_features.py` (9/9) and part of `make test`.
 - **DeltaStream incremental replication layer** (`drivers/ts-sqlite/src/deltastream/`): page-level WAL deltas, incremental group commit + timed manifest sync to replace periodic full snapshots, plus statistics-table-driven hot/cold virtual sharding, bounded page-cache reference and incremental compaction. On the 2026-12-22 benchmark workload it writes **63.96× fewer durable bytes** than periodic full snapshots (write amplification 154.26× → 2.41×); see [`docs/deltastream.md`](docs/deltastream.md).
-- **Snapshot-apply strategy + runtime-ops root-cause tables** (`SnapshotApplyDatabase` async and `SnapshotApplySyncDatabase` for OpenClaw's synchronous `DatabaseSync` call sites): local hot WAL DB + patch-ahead journal + in-place page writes to a materialized `snapshot.db` on the PVC, idempotent crash replay, single-writer lease fencing, zero compaction; an OpenClaw-shaped k3s cross-node NFS run measured 948.1 turns/s (13.9× the same-run stock 68.4), 23.25 ms state cold restore for a 2.01 MB snapshot, exact 725 sessions / 14,590 messages with `integrity_check=ok`. `runtime_ops` / `runtime_op_spans` / `cold_start_phases` / `query_plan_stats` attribute cold start, history reads and patch apply to concrete bottlenecks; see [`docs/validation-report.md`](docs/validation-report.md) §15 and [`docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md`](docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md).
+- **Snapshot-apply strategy + runtime-ops root-cause tables** (`SnapshotApplyDatabase` async and `SnapshotApplySyncDatabase` for OpenClaw's synchronous `DatabaseSync` call sites): local hot WAL DB + patch-ahead journal + in-place page writes to a materialized `snapshot.db` on the PVC, idempotent crash replay, single-writer lease fencing, zero compaction; an OpenClaw-shaped k3s cross-node NFS run measured 948.1 turns/s (13.9× the same-run stock 68.4), 23.25 ms state cold restore for a 2.01 MB snapshot, exact 725 sessions / 14,590 messages with `integrity_check=ok`. `runtime_ops` / `runtime_op_spans` / `cold_start_phases` / `query_plan_stats` attribute cold start, history reads and patch apply to concrete bottlenecks; see [`docs/validation-report.md`](docs/validation-report.md) §15 and [`docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md`](docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md). On the snapshot-apply path both facades capture WAL and publish patches in a dedicated worker thread (`snapshot-publisher-host.ts` / `snapshot-publisher-worker.ts`), so committed frames keep publishing while the main thread is blocked; `DeltaStreamDatabase` delta uploads remain main-thread.
+- **Native Rust publisher sidecar** (`sidecar/`, `netvfs-sidecar 0.1.0`): deployment shape B for apps that keep stock SQLite on a local hot DB; the sidecar exclusively owns the PVC lease, tails `<db>-wal`, applies patch-ahead page deltas to `snapshot.db` and advances `state.json`, with `seed`/`run`/`restore`/`ctl`, a TCP or Unix control plane, a [`sidecar/Dockerfile`](sidecar/Dockerfile), and no Node.js runtime. Verified on real OpenClaw 2026.10.9 on k3s (421 MB agent DB, WS health/history/`chat.send`, 8 patches published, restore with matching SHA-256, cold restart). See [`sidecar/README.md`](sidecar/README.md) and [`docs/incremental-sync-pod-integration.md`](docs/incremental-sync-pod-integration.md) §1.3.
 
 The repository also ships **measured validation results**, crash/integrity tests, a Kubernetes PVC usage guide, a migration runbook, and an **OpenClaw 2.x SQLite migration example**.
 
@@ -22,14 +24,16 @@ The repository also ships **measured validation results**, crash/integrity tests
 ```
 sqlite-netvfs/
 ├─ README.zh-CN.md                 # Chinese README
-├─ netvfs.so                       # prebuilt x86_64 Linux .so (sha256 5908c528…d7fa3bca)
+├─ netvfs.so                       # prebuilt x86_64 Linux .so (sha256 6dda4664…d30ac991)
 ├─ src/netvfs.c                    # extension source (C)
 ├─ Makefile                        # build / test / bench targets
 ├─ python/sqlite_netvfs.py         # Python loader + pragma presets
 ├─ tests/
 │  ├─ test_smoke.py                # extension load, counters, latency, group commit
-│  └─ test_classic.py              # classic SQLite ACID/locking/backup/recovery suite
+│  ├─ test_classic.py              # classic SQLite ACID/locking/backup/recovery suite
+│  └─ test_vfs_features.py         # page checksums, fault injection, timing histograms
 ├─ drivers/ts-sqlite/              # optional TS driver: OpenClaw adapter, group commit, inline netvfs
+├─ sidecar/                        # native Rust publisher sidecar (shape B; MSRV 1.71) + Dockerfile
 ├─ scripts/                        # benchmark + crash + snapshot + real-NFS harness
 ├─ benchmarks/results/             # raw JSON results (simulated + real NFSv4.2)
 ├─ docs/
@@ -39,6 +43,8 @@ sqlite-netvfs/
 │  ├─ validation-report.md         # measured results and H1-H14 coverage
 │  ├─ deltastream.md               # incremental delta stream, cold-load research, extension pushdown plan
 │  ├─ runtime-ops-and-index-layer.md # runtime-ops tables, slow root-cause tracing, index-layer plan
+│  ├─ extension-capabilities.md    # community extension capability survey; C-layer vs driver-layer split
+│  ├─ incremental-sync-pod-integration.md # Pod preconditions (PID 1 single owner), state/lease/config schema, landing plan
 │  ├─ data-guarantees.md           # what is verified, what is not
 │  ├─ nfs-lab.md                   # reproduce the NFSv4.2 test endpoint with Docker
 │  └─ zh-CN/                       # Chinese translations (plus sqlite-netvfs-adoption-validation-v2.md)
@@ -52,6 +58,7 @@ sqlite-netvfs/
 
 ## Release artifacts
 
+- [`v0.2.5`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.5): `netvfs.so` (rebuilt with page checksums, fault injection, per-op histograms and CRC32C/SSE4.2 hot-path optimizations), `sqlite-netvfs-driver-0.2.5.tgz` (SnapshotApply publisher worker, lease heartbeat worker, sync watchdog, hot-path optimizations, stability harness), `netvfs-sidecar-0.1.0-linux-x86_64` (native Rust publisher sidecar binary; source and `sidecar/Dockerfile` in the repo), and `SHA256SUMS`.
 - [`v0.2.4`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.4): `sqlite-netvfs-driver-0.2.4.tgz` (SnapshotApply clean-reopen fast path skips the redundant snapshot copy and full `quick_check` while keeping durable restore on local/durable changes and crashes, plus all v0.2.3 self-heal fixes), `netvfs.so` (same build as v0.2.2), and `SHA256SUMS`.
 - [`v0.2.3`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.3): `sqlite-netvfs-driver-0.2.3.tgz` (SnapshotApply cold restore preserves local hot-file identity; leases reclaim same-host dead processes immediately, wait up to `leaseWaitMs` for cross-pod leases, and fence force-deleted/corrupt owners), `netvfs.so` (same build as v0.2.2), and `SHA256SUMS`.
 - [`v0.2.2`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.2): `netvfs.so` (Linux x86_64, sha256 `5908c528…d7fa3bca`), `sqlite-netvfs-driver-0.2.2.tgz` (compiled JS + `.d.ts`, SnapshotApply defaults to direct writes on local POSIX durable paths with `fastLocalPath` opt-in), and `SHA256SUMS`.
@@ -62,7 +69,7 @@ sqlite-netvfs/
 ```bash
 # 1) Use the prebuilt library (Ubuntu 24.04 / glibc; verify checksum)
 sha256sum netvfs.so
-# 5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca  netvfs.so
+# 6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991  netvfs.so
 
 # 2) Or rebuild from source (downloads SQLite 3.45.1 amalgamation headers)
 make
@@ -135,6 +142,7 @@ OpenClaw uses Node's `node:sqlite` `DatabaseSync`. [`drivers/ts-sqlite/`](driver
 - `openOpenClawDatabaseSync(path, opts)` — `DatabaseSync`-shaped facade with OpenClaw filesystem policy, optional inline `netvfs.so` (`file:...?vfs=netvfs`, counters, extension `group=1`, `journalCache`), `lockingMode: "EXCLUSIVE"` option, no env vars.
 - `openOpenClawGroupCommitDatabase(path, opts)` — `write(tx => ...)` batches concurrent callbacks into one transaction / one COMMIT, with per-callback `SAVEPOINT` error isolation.
 - `openOpenClawSnapshotApplyDatabaseSync(localPath, durableDir, opts)` / `openSnapshotApplyDatabase(opts)` — local hot WAL + page deltas applied to a materialized `snapshot.db` on the PVC (zero compaction), optional runtime-ops attribution and lightweight in-memory `metrics`.
+- `LeaseHeartbeat` + `SyncWatchdog` + `PublisherWorkerHost` — lease renewal and SnapshotApply WAL capture/patch publication run in `worker_threads` workers (`SharedArrayBuffer`/`Atomics` check synchronously before writes; fenced writes fail with `ERR_FENCED`), and a stall watchdog rejects writes with `ERR_SYNC_STALE` after `syncStallTimeoutMs`. Validated across seven stability scenarios on local, k3s XFS, and k3s NFSv4.2 PVC (14/14 each) and by worker tests for both SnapshotApply facades (6/6, publishing while the main thread is blocked); full TS suite 72 tests, 68 pass, 4 skipped (native `.so`), 0 fail. See [`docs/validation-report.md`](docs/validation-report.md) §19–§20. Pod deployment preconditions (one owner process, normally container PID 1), the file/config schema, the A/B/C shape selection and the minimal landing checklist are in [`docs/incremental-sync-pod-integration.md`](docs/incremental-sync-pod-integration.md); hot-path optimizations (SSE4.2/slice-by-8 CRC32C, lock-free write counter, publisher gate and cached SQL classification) are measured in §21.
 
 Measured on real NFSv4.2 loopback (Node 24.14.0, SQLite 3.51.2, 8 async writers, `windowMs=2`, `bench/results/nfs-v42.json`):
 
@@ -202,6 +210,7 @@ Migration/switch/rollback checklist: [`docs/migration-runbook.md`](docs/migratio
 ## Data guarantees & classic SQLite tests
 
 - `tests/test_classic.py` (`make test-classic`) verifies through `netvfs`: ACID commit/rollback, savepoints, constraint atomicity, foreign keys, DELETE/TRUNCATE/PERSIST/WAL modes, WAL checkpoint, `integrity_check`/`quick_check`, corrupted-page detection, online backup/restore, concurrent backup snapshots, `VACUUM`/`VACUUM INTO`/8K pages, lock contention + `busy_timeout`, EXCLUSIVE guard, multi-thread group commit, and `kill -9` recovery for DELETE/PERSIST/WAL/group modes.
+- `tests/test_vfs_features.py` (`make test-vfs-features`) verifies the P0 extension features: 32-bucket timing histograms, config keys, all fault-injection kinds (including `after`/`count`/path-suffix filtering), and page checksums in rollback and WAL modes including mismatch detection (`SQLITE_IOERR_DATA`).
 - Crash harnesses: `scripts/crash.py`, `scripts/crash_multi.py`, `scripts/nfs_crash.py`; snapshot consistency prototype: `scripts/snapshot.py`.
 - What is and isn't guaranteed (process crash vs power loss, single writer, RPO in milliseconds): [`docs/data-guarantees.md`](docs/data-guarantees.md).
 
@@ -227,6 +236,7 @@ The example project includes a migration guide, preflight and offline migration 
 - `examples/openclaw-migration/tools/openclaw_migrate.py` — offline backup-API migration with fsync/atomic rename/manifest/row-count verification
 - `examples/openclaw-migration/k8s/` — RWO block, RWX NFS single-writer, local-hot + snapshot manifests
 - [`examples/openclaw-migration/results/openclaw-pvc-validation.md`](examples/openclaw-migration/results/openclaw-pvc-validation.md) — includes the OpenClaw-style end-to-end workload comparison (startup, history reads, turns, deletes, snapshot sidecar)
+- [`examples/openclaw-migration/results/openclaw-real-gateway-k3s-20261224.json`](examples/openclaw-migration/results/openclaw-real-gateway-k3s-20261224.json) — real OpenClaw 2026.10.9 binary evidence: Gateway WS `health`/`sessions.list`/`chat.history`, `doctor`, session SQLite inspect, and cold-restart persistence on local XFS and NFSv4.2 PVC (the reusable probe is `examples/openclaw-migration/tools/openclaw_gateway_ws_probe.mjs`)
 
 ---
 
@@ -234,8 +244,8 @@ The example project includes a migration guide, preflight and offline migration 
 
 - Prebuilt `netvfs.so` was compiled against SQLite 3.45.1 headers on Ubuntu 24.04 x86_64; validate ABI with `make test` against your SQLite version/runtime before rollout.
 - Validation used a **same-host Docker loopback NFSv4.2** endpoint, not a cross-machine network; latency/throughput and failure modes will differ with real network RTT, server restarts and network partitions.
-- Not verified: power-loss durability, RWO block devices (Ceph RBD/Longhorn), cross-host failover/fencing, OpenClaw binary/doctor end-to-end on NFS, `nolock`.
-- `group=1` is experimental and depends on backend sync cost; default `group=0`. `journal_cache` and `lockingMode=EXCLUSIVE` assume a single writer (`EXCLUSIVE` also one connection per DB); a fresh process performs one real hot-journal probe per DB before the cache takes effect. `netvfs_config` is process-global; avoid enabling latency injection in production.
+- Real OpenClaw 2026.10.9 binary validation covers Gateway WebSocket `health`/`sessions.list`/`chat.history`, cold-restart persistence, `openclaw doctor`, and `--session-sqlite inspect` on local XFS and an NFSv4.2 PVC (`docs/validation-report.md` §18). Not verified: power-loss durability, RWO block devices (Ceph RBD/Longhorn), cross-host failover/fencing, sustained concurrent turn load on the real binary, real-Gateway netvfs SnapshotApply shim integration (multi-handle opens fail; pod deployment requires one owner process, normally container PID 1, see [`docs/incremental-sync-pod-integration.md`](docs/incremental-sync-pod-integration.md)), `nolock`.
+- `group=1` is experimental and depends on backend sync cost; default `group=0`. `journal_cache` and `lockingMode=EXCLUSIVE` assume a single writer (`EXCLUSIVE` also one connection per DB); a fresh process performs one real hot-journal probe per DB before the cache takes effect. `netvfs_config` is process-global; avoid enabling latency injection in production. `page_checksum` only applies to databases that explicitly set an 8-byte reserve via `netvfs_reserve_bytes()` (via `sqlite3_file_control`; SQLite 3.45.1 has no `PRAGMA reserve_bytes`), and fault injection/config are process-global and meant for validation.
 
 ## License
 

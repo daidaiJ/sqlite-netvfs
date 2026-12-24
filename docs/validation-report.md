@@ -7,7 +7,7 @@ All numbers come from the scripts in `scripts/` and raw JSON in `benchmarks/resu
 1. **Latency-injection profile** (single host, `netvfs` injects per-op latency): `sync_us=5000`, `meta_us=1000`, `write_us=10`, `lock_us=200`, `window_us=500`.
 2. **Real NFSv4.2 loopback** (Ubuntu host, Docker containers sharing host kernel): `nfs-server` exporting `/export` (`rw,sync,no_subtree_check,fsid=0,no_root_squash,insecure`) + clients mounted with `vers=4.2,hard,timeo=600,retrans=2`, separate netns per client. Same-host loopback, not cross-machine network.
 
-Host: Ubuntu 24.04, kernel 6.17.0-14-generic, 16 vCPU Xeon Gold 5320, 62 GiB RAM, `/dev/sda2` ext4; Python 3.12.3 bundled SQLite 3.45.1; gcc 13.3.0. Prebuilt `netvfs.so` sha256 `5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca`.
+Host: Ubuntu 24.04, kernel 6.17.0-14-generic, 16 vCPU Xeon Gold 5320, 62 GiB RAM, `/dev/sda2` ext4; Python 3.12.3 bundled SQLite 3.45.1; gcc 13.3.0. Prebuilt `netvfs.so` sha256 `6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991` (updated in §21; §20.1 build was `02ea41a190269dca6d8b997dc272bd9ae414c8e918a83cd6ab3dd36c29d521f1`, original build `5908c528…d7fa3bca`).
 
 ## 1. Real NFSv4.2 operation latency (`nfs_raw.json`)
 
@@ -146,7 +146,7 @@ The throughput difference is run-to-run noise (disk/scheduling); the point is wr
 | H9 | busy_timeout / tx modes / multi-writer | partial + two-client race | single-writer and conflicts tested; full concurrent app workload not benchmarked |
 | H10 | local hot + snapshot | prototype verified | 26k–32k txn/s local, snapshot 43.5 ms mean / 56.6 ms max, integrity ok, RPO ≤307 ms worst observed (250 ms interval + copy); Litestream sidecar not deployed |
 | H11 | page-frame log / group commit prototype | **implemented + measured (TS)** | `syncfs` group commit done; §14 adds page-level delta streaming (`DSDELTA1`), incremental group commit + timed sync, incremental compaction, virtual shard planning and bounded page-cache reference; C `shardvfs` extension not built |
-| H12 | OpenClaw doctor paths | **not verified** | no OpenClaw binary; needs staging test |
+| H12 | OpenClaw doctor paths | **partially verified (real binary)** | OpenClaw 2026.10.9: `doctor --json` (36 checks, 3 advisory warnings), `doctor --session-sqlite inspect` (421 MB agent DB `integrityCheck=ok`), Gateway WS `health`/`sessions.list`/`chat.history` and cold restart all passed on local XFS and NFSv4.2 PVC (§18); netvfs shim integration with the real Gateway remains blocked by concurrent multi-handle opens |
 | H13 | multi-client failure modes | real NFS two-client | DELETE I/O errors; WAL second client fails; EXCLUSIVE blocks; SSHFS refusal from OpenClaw |
 | H14 | NFS mount options | partial real NFS | 4.1≈4.2, `noac` slow; `nolock` untested/rejected |
 
@@ -200,7 +200,7 @@ A second validation ran the same `openclaw-e2e.ts` workload across two k3s nodes
 ## 13. Future validation items
 
 - **LSM / log-structured session storage**: candidate follow-up (not implemented or measured). Hypothesis: append-heavy session/message writes avoid per-turn B-tree page updates and rollback journal churn via memtable + WAL + background compaction; this may raise raw session-write throughput. Must validate: compaction write amplification and fsync bursts on NFS, p50/p99 commit vs SQLite PERSIST/group commit, startup/recovery time, recent-session/history range scans (secondary index), delete/tombstone space reclamation, snapshot/backup consistency, and NFS single-writer/locking behavior. Benchmark with the same `openclaw-e2e.ts` phases (startup, history read, turns, deletes) against SQLite PERSIST/group commit and local-hot snapshot.
-- **Real OpenClaw binary end-to-end**: run `openclaw doctor --fix`, `--full-integrity-check`, `--session-sqlite`, Gateway concurrent sessions, and snapshot restore on the target NFS/PVC (H12).
+- **Real OpenClaw binary end-to-end**: §18 now covers `openclaw doctor`, `--session-sqlite inspect`, Gateway WS `health`/`sessions.list`/`chat.history` and cold-restart persistence on both local XFS and NFSv4.2 PVC (H12); sustained concurrent turn load, a snapshot restore drill, and real-gateway netvfs shim multi-handle integration remain open.
 - **Route OpenClaw write call sites through the TS group-commit driver**: patch the actual Kysely/sqlite wrapper, verify transaction semantics, and re-run the E2E harness.
 - **Power-loss / NFS server restart / cross-host network** (dm-flakey, server reboot, network partition), RWO block devices (Ceph RBD/Longhorn) latency and `group=1` behavior.
 - **DeltaStream C extension pushdown / large-DB cold load**: compile and test `shardvfs` (on-demand page VFS with bounded cache, hot/cold admission, startup prefetch) and the extension-side WAL capture path so stock SQLite drivers need no custom wrapper; validate background hydration, zstd cold-shard compression, block-level sharding, and RPO/crash-tail replay on a real NFS PVC (§14, `deltastream.md` §4/§6).
@@ -405,7 +405,7 @@ Every proxied `prepare().run/get/all/iterate` and `exec()` records an op; unique
 
 The delete-candidate query (`SELECT id FROM sessions ORDER BY updated_at ASC, id ASC LIMIT ?`) has plan `SCAN sessions USING INDEX idx_sessions_updated` + `USE TEMP B-TREE FOR LAST TERM OF ORDER BY`; its SQL also matches the `query_recent_sessions` classifier, which is why that op count is 115 rather than 100. Conclusions mirror §15.2: cold restore is dominated by snapshot copy (`nfs_read`) with lease metadata second and `quick_check` third; history reads are local hot table lookups (sub-0.05 ms) where the next lever is a covering index for the recent-session list, not NFS; durable write cost sits in `patch_apply` (`nfs_write` ~51%, local capture/encode ~34%).
 
-Limitations of the sync facade: `ported_snapshot_apply_sync` is a single run; the timer applies patches synchronously on the main thread (~6 ms per apply here), so a turn loop that never yields to the event loop defers patches until `flush()`/`close()`; OpenClaw's async agent turns provide natural gaps, and a worker thread/sidecar would remove event-loop blocking (not implemented). Startup includes 5 runtime-ops schema initialisations, and `quick_check` runs synchronously inside the constructor. No power-loss injection was performed.
+Limitations of the sync facade: `ported_snapshot_apply_sync` is a single run; the timer applies patches synchronously on the main thread (~6 ms per apply here), so a turn loop that never yields to the event loop defers patches until `flush()`/`close()`; OpenClaw's async agent turns provide natural gaps; patch publication was later moved to the publisher worker (§20.2). Startup includes 5 runtime-ops schema initialisations, and `quick_check` runs synchronously inside the constructor. No power-loss injection was performed.
 
 Unit tests: `test/snapshot-apply-sync.test.ts` (sync `prepare/exec`, cold restore, crash replay, lease, runtime-ops attribution, OpenClaw adapter) in addition to `test/snapshot-apply.test.ts` and `test/runtime-ops.test.ts`. Local suite: 35 pass / 0 fail / 4 skipped (netvfs-only on Windows; 3 new tests in `test/sqlite-metrics.test.ts`).
 
@@ -549,10 +549,168 @@ Overhead measured with `bench/metrics-overhead.ts` (`--ops 20000 --rounds 5`, me
 
 Summary: the optional switch costs about **0.2–1.1 us per statement** in absolute terms on this k3s worker node (medians of 5 rounds; host CPU noise is visible in the few-µs baseline). In-transaction inserts show the highest relative delta (13.9–17.3% for `on`) because the baseline on local hot storage is only ~2.6 us with no fsync; autocommit writes (12.8–13.0 us, dominated by WAL fsync) show 1.5–7.8%. `recentLimit: 0` (aggregates only) keeps the cost near 0.2–0.4 us for writes; `metricsSnapshot()` costs 6–14 us per call and should be sampled, not called per statement; the optional callback is the caller's cost. Disabled mode has no record call or allocation on the statement path. The overhead is independent of NFS protocol since it runs on the local hot connection; differences between v4.2 and v3 rows are measurement noise, not protocol effects.
 
+## 18. Real OpenClaw binary end-to-end validation: Gateway WebSocket, session list, and chat history
+
+§11 and §15–§16 use OpenClaw-shaped synthetic workloads. This round ran the real OpenClaw `2026.10.9 (8b18b55)` binary (Node `v24.22.2`, SQLite `3.53.4`) directly in the k3s lab pod `openclaw-quarantine-lab` to validate the Gateway WebSocket request path, `sessions.list` / `chat.history`, and cold-restart persistence. The same state ran on pod-local XFS (`/hot/oc-stock-state`) and on an NFSv4.2 PVC (`/pvc/oc-stock-nfs-state`; `/proc/mounts`: `10.254.254.105:/ /pvc nfs4 rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,hard,proto=tcp,timeo=600,retrans=2,clientaddr=10.254.254.103,local_lock=none,addr=10.254.254.105`). The agent DB `openclaw-agent.sqlite` is 421,224,448 B; the state DB is about 3.1–3.4 MB.
+
+Method: start `openclaw gateway run --allow-unconfigured` with `HOME=/hot/ws-lab/home OPENCLAW_STATE_DIR=<state>` (`gateway.auth.mode=token`; ports 18789 for local and 18790 for NFS), then call Gateway methods with `openclaw gateway call <method> --url ws://127.0.0.1:<port> --token <token> --json`. The subcommand's `--url` is the Gateway WebSocket URL; Gateway logs record `[ws] ⇄ res ✓ health` / `chat.history` responses. Raw responses are on the pod under `/hot/oc-stock-*.json` and `/hot/oc-stock-nfs-*.json`, with a compact archive at `examples/openclaw-migration/results/openclaw-real-gateway-k3s-20261224.json`; the reusable probe is `examples/openclaw-migration/tools/openclaw_gateway_ws_probe.mjs`.
+
+| Run (state location / cold restart) | `health` | Plugins loaded/errors | `sessions.list` | `chat.history` |
+|---|---|---|---|---|
+| Local XFS, initial start | `ok=true`, 97 ms | 18 / 0 | `count=1`, `totalCount=1`, `hasMore=false`; `key=agent:main:main`, `displayName=Hi`, `sessionId=130d6316-c3f8-4352-a5e8-4d640e8eec3d` | `totalMessages=1`, `hasMore=false`; `role=user`, `content="hi"`, `timestamp=1798010074001`, same `sessionId` |
+| Local XFS, stop then cold restart | `ok=true`, 1,690 ms | 18 / 0 | Identical to initial | Identical to initial |
+| NFSv4.2 PVC, initial start | `ok=true`, 96 ms | 18 / 0 | Identical to initial (`path=/pvc/oc-stock-nfs-state/agents/main/agent/openclaw-agent.sqlite`) | Identical to initial |
+| NFSv4.2 PVC, stop then cold restart | `ok=true`, 110 ms | 18 / 0 | Identical to initial | Identical to initial |
+
+Conclusion: the real OpenClaw binary starts its Gateway and serves WebSocket `health`, `sessions.list`, and `chat.history` on both local XFS and the cross-node NFSv4.2 PVC. The same session `agent:main:main`, `sessionId`, and message "hi" survive stopping and restarting the Gateway, validating the restart persistence path with the real binary.
+
+On 2026-12-24T02:19Z the reusable WS probe was re-run against the NFS Gateway (`ws://127.0.0.1:18790`, state `/pvc/oc-stock-nfs-state`, Gateway pid 10371): `health.ok=true` with 18 plugins / 0 errors, `sessions.list` returned `key=agent:main:main`, `displayName=Hi`, `sessionId=130d6316-c3f8-4352-a5e8-4d640e8eec3d`, and `chat.history` returned `role=user`, `content="hi"`, same session. The redacted probe summary plus doctor, session-inspect and stability evidence are archived in `examples/openclaw-migration/results/openclaw-real-gateway-k3s-20261224.json`; `openclaw doctor` reports three advisory warnings (loopback-only bind, plaintext config fields, stale Control UI assets) and zero errors.
+
+### 18.1 OpenClaw doctor and session SQLite inspection
+
+`openclaw doctor --json` returned `checksRun=36`, `checksSkipped=30`, `ok=false` on both local and NFS state, with only three advisory warnings: `core/doctor/node-hosting-preconditions` (Gateway bound to loopback only), `core/doctor/security` (`openclaw.json` contains plaintext fields), and `core/doctor/ui-protocol-freshness` (Control UI assets differ from the current Gateway build). There were no database errors. `openclaw doctor --session-sqlite inspect --session-sqlite-all-agents --json` returned `integrityCheck=ok`, `dbSizeBytes=421224448`, `sqliteEntries=1`, `issues=[]`, and the matching `sessionId` (events=2) on both state locations. This fills in the real-binary path for H12 (the advisory warnings reflect lab configuration, not SQLite failures).
+
+### 18.2 NFS migration caveat: do not raw-copy WAL-mode DBs onto NFS
+
+The first NFS attempt copied the local state directory as-is and failed to start: `Startup failed: required secrets are unavailable. Error: database is locked` (stability bundle `/pvc/oc-stock-nfs-state/logs/stability/openclaw-stability-2026-12-24T01-34-07-408Z-9617-gateway.startup_failed.json`). The state and agent DBs still had `journal_mode=wal` from local execution (with `-shm`/`-wal` sidecars copied). After running `PRAGMA journal_mode=DELETE` on both DBs and removing the stale `-shm`, the real Gateway started on the NFSv4.2 PVC and passed the WS/restart checks above (the DBs then stayed in rollback mode and the directory had no `-shm`/`-wal`). Operational implication: stop the writer before migrating to NFS and build target DBs with the SQLite Online Backup API, `VACUUM INTO`, or `sqlite3_rsync`, or explicitly switch to `DELETE` offline and remove sidecars; do not just copy files.
+
+### 18.3 Gap to netvfs SnapshotApply driver integration (not passed)
+
+This round also tried a Node preload intercepting `node:sqlite` and routing OpenClaw's state/agent DBs (state `/hot/oc-netvfs-local/state/state/openclaw.sqlite` → durable `/pvc/oc-netvfs-durable-2/state`) to `openOpenClawSnapshotApplyDatabaseSync`, so the real Gateway would use SnapshotApply directly. Both attempts failed:
+
+- With default `verifyRestore`: the second open's `quick_check` failed with `snapshot restore quick_check failed: *** in database main *** tree 46 page 46 / tree 48 page 48 / tree 49 page 49: unable to get the page. error code=522` (SQLITE_IOERR_READ); stability bundle `/hot/oc-netvfs-local/state/logs/stability/openclaw-stability-2026-12-24T01-17-59-439Z-7433-gateway.startup_failed.json`.
+- With `verifyRestore` disabled: the Gateway still failed with `[state/db] Shared-state WAL maintenance failed error="disk I/O error"` and `SqliteIntegrityError: SQLite integrity_check failed for /hot/oc-netvfs-local/state/state/openclaw.sqlite: disk I/O error`; stability bundle `...-01-20-56-251Z-7693-gateway.startup_failed.json`.
+
+Logs show the root cause: the real OpenClaw opens the same state DB from multiple worker threads/child processes at the same time (`sqlite-store.worker.js`, `sqlite-readonly-location.worker.js`, `openclaw-state-ownership.worker.js`, `gateway-state-owner-heartbeat.worker.js`, etc.) and keeps native read-only `DatabaseSync` connections. The preload's `shared` registry is per-thread (`globalThis` is isolated between threads) and wraps only read-write opens. Each read-write open may perform a full restore (overwrite the local DB and unlink `-wal`/`-shm`) while live read/write handles exist; the clean-close marker also requires an empty `-wal`, which read-only connections can prevent, so the next open repeatedly restores. Fixing this requires process/pod-wide single-writer and handle reuse (all read-write/read-only handles share one owner; restore runs serially when no other handle exists; the marker tolerates readers holding a non-empty WAL), the P0 item in [`extension-capabilities.md`](extension-capabilities.md) §3, with pod deployment preconditions and integration schema in [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md). Until that exists, real OpenClaw SnapshotApply integration is not counted as verified. The OpenClaw-shaped harness results in §15–§16 remain valid but are a different validation layer from this real-binary baseline.
+
+## 19. Incremental sync stability scenarios and lease heartbeat under main-thread starvation (2026-12-24)
+
+### 19.1 Seven-scenario stability harness
+
+`drivers/ts-sqlite/bench/incremental-sync-stability.ts` exercises both incremental implementations (`SnapshotApplySyncDatabase` and `DeltaStreamDatabase`) with seven business scenarios: `session_chat_lifecycle` (create/update sessions, history reads, deletes), `burst_turns` (200 rapid turns with interleaved reads), `large_payload_messages` (24 × 48 KiB messages), `long_import_transaction` (one transaction importing 150 sessions / 1,200 messages, then 30 follow-up turns), `burst_idle_resume` (writes, flush, idle past the stall threshold, resume), `read_heavy_dashboard` (300 mixed history/aggregate reads with periodic writes), and `durable_fault_stall_recovery` (replace the durable publish target with a regular file, observe the stall callback and `ERR_SYNC_STALE` write rejection, restore the target, recover via `flush()` and resume writes). Each run uses fresh local and durable directories with `syncStallTimeoutMs=1000`, closes, reopens from durable in a new local path, and compares row counts, a SHA-256 digest over `sessions`/`messages`/`meta`, and `PRAGMA integrity_check`.
+
+| Environment | Harness | Runs passed | Non-fault stalls / callbacks | Fault scenario | Restored digest + integrity |
+|---|---|---|---|---|---|
+| Local Windows (Node 24.14.0) | `bench/results/incremental-stability-local.json` | 14 / 14 | 0 / 0 | 1 stall + 1 callback per kind; blocked write `ERR_SYNC_STALE`; recovered after `flush()` | match / `ok` |
+| k3s pod `/hot` (local XFS) | `bench/results/incremental-stability-k3s-hot.json` | 14 / 14 | 0 / 0 | same | match / `ok` |
+| k3s pod `/pvc` (NFSv4.2 PVC) | `bench/results/incremental-stability-k3s-pvc.json` | 14 / 14 | 0 / 0 | same | match / `ok` |
+
+Non-fault scenarios stayed healthy with zero watchdog events and max observed pending time of 577 ms local, 33 ms on `/hot`, and 151 ms on `/pvc` (all below the 1 s threshold). In the fault scenario the watchdog fired at ~1 s (`maxObservedPendingMs` 990–1,114 ms), the blocked transaction failed with `ERR_SYNC_STALE` without changing local rows, and the post-restore `flush()` cleared the stall so subsequent writes and reopen comparisons passed. Wall times (k3s `/hot` 214–1,784 ms per scenario, `/pvc` 194–1,994 ms) include policy windows and are not throughput comparisons. The harness initially expected 1,230 messages for `long_import_transaction`; both implementations produced the correct 1,290 and the expected count was fixed before the recorded runs.
+
+### 19.2 Lease renewal moved off the main thread (heartbeat worker)
+
+Internal validation found that under a busy synchronous Gateway workload, the main-thread lease renewal tick could be starved past `leaseTtlMs`, expiring a healthy writer's lease and fencing it out. All three incremental classes now start `LeaseHeartbeat` (`src/deltastream/lease-heartbeat.ts` + `lease-heartbeat-worker.ts`) after `acquireLease()`. The worker renews `owner.json` every `max(100, ttl/3)` ms on its own thread; a `SharedArrayBuffer` carries `STOP`/`DONE`/`LOST`/`LOST_REASON`. Write entry points check `fenced` and `Atomics.load(LOST)` synchronously without relying on the event loop, then renew inline if needed; a genuine loss rejects the next write with `ERR_FENCED` and its reason before touching the local DB. `close()` keeps the heartbeat alive through the final flush/publish, stops it in `finally`, and releases `owner.json` only after the worker confirms exit, preventing a late renewal from resurrecting the lease.
+
+`test/lease-heartbeat.test.ts` (6 / 6) covers all three classes by blocking the main thread with `Atomics.wait` for 2.8 s against a 2 s TTL (the worker keeps the lease alive and a contender fails `ERR_LEASE_HELD`), by stealing `owner.json`, blocking 1.5 s, and asserting the immediate next write fails `ERR_FENCED` with reason `owner_changed` and no local change before any event-loop turn, and by verifying close releases only its own lease and never resurrects `owner.json` afterwards. The driver suite at that point had 66 tests: 62 pass, 4 skipped (tests requiring the netvfs/shardvfs `.so`), 0 fail; `npm run typecheck` clean; see §20.2 for the latest full run after adding the publisher worker.
+
+Limitation: an uninterruptible NFS syscall can stall both the main thread and the worker, so the lease still expires and fencing rejects writes; pair this with a process/pod-level health check and restart. The heartbeat adds one small `owner.json` atomic write + fsync every `ttl/3` (10 s default TTL); patch-apply publication in `SnapshotApplySyncDatabase` was still on the main-thread timer at that point and moved to the worker in §20.2.
+
+## 20. C extension P0 capabilities and incremental publisher worker (2026-12-24)
+
+### 20.1 Page checksums, fault injection and histograms (C extension)
+
+`src/netvfs.c` absorbs the P0 items from official `cksumvfs` / `vfsstat` / `test_vfs`:
+
+- **Latency histograms**: with `timing=1`, nine op classes (read/write/sync/truncate/lock/unlock/open/delete/access) record nanosecond histograms with 32 fixed buckets (min/p50/p99/max/count/sum, fixed storage, no dynamic allocation); `netvfs_hist()` returns JSON and `netvfs_reset()` clears it; `netvfs_stats()` exposes `timing`/`page_checksum` under `cfg` and a `fault` object.
+- **Fault injection**: `netvfs_fault(op, after, kind[, count[, path_suffix]])` skips `after` matching ops (optionally filtered by path suffix) and injects `count` failures of kind `eio`/`enospc`/`short_read`/`short_write`/`torn_write`; `netvfs_fault('status')`/`('off')` query and disarm it, with injection counts reported in `netvfs_stats().fault` and `cnt`.
+- **Page checksums**: `netvfs_reserve_bytes([schema])` sets the reserve to 8 via `sqlite3_file_control(... SQLITE_FCNTL_RESERVE_BYTES ...)` (SQLite 3.45.1 has no `PRAGMA reserve_bytes`); only when DB header byte20==8, full-page writes store CRC32C + `NFCK` in the page tail (runtime-dispatched SSE4.2 on x86_64 with a slice-by-8 fallback, see §21.1), and with `page_checksum=1` a full-page read mismatch returns `SQLITE_IOERR_DATA` (`page_checksum=0` permits forensic reads); non-checksum databases are counted under `page_checks_skipped`.
+
+Measurements (Ubuntu 24.04, SQLite 3.45.1, `/tmp/nvbuild`): `make test-vfs-features` passes 9/9, covering histograms, config, all five fault kinds, rollback and WAL page checksums, and single-byte corruption detection; `make test-smoke` OK, `make test-classic` 11/11 pass, and `make test` now includes `test-vfs-features`. The repo's prebuilt `netvfs.so` was refreshed from the same build (the §21 optimized build's sha256 is in the header). Limits: CRC32C now uses runtime-dispatched SSE4.2 on x86_64 with a slice-by-8 fallback (no xxh3); checksums cover only full-page writes on databases that explicitly set reserve bytes; fault injection and config are process-global and intended for validation only.
+
+### 20.2 Incremental publisher worker (sync and async SnapshotApply)
+
+Previously `SnapshotApplySyncDatabase` captured WAL frames and applied patches from its main-thread timer, and the async `SnapshotApplyDatabase` also captured/applied patches from a main-thread tick. When the main thread was blocked in synchronous code, publication was deferred to `flush()`/`close()`, widening the unsynced window and watchdog/lease exposure. Both now share `PublisherWorkerHost` (`src/deltastream/snapshot-publisher-host.ts`), whose `snapshot-publisher-worker.ts` worker thread performs WAL frame capture, page coalescing, atomic patch-journal writes, page application to `snapshot.db`, `state.json` advancement, patch pruning and usage accounting. It synchronizes with the main thread through a `SharedArrayBuffer` control block and `Atomics` (command/ACK, `FLUSH`/`PAUSE`/`RESUME`/`STOP`, write generation `SP_WRITE_GEN`/`SP_SYNCED_GEN`, fenced/error text, `NEED_CHECKPOINT`/`BACKPRESSURED`) without relying on the event loop; telemetry is drained over a `MessageChannel` into metrics/runtime-ops. The main thread syncs shared state at write entry, `flush()`, `checkpointLocal()`, `getState()`/`stats()` and related accessors; lease fencing is checked both inside the worker (`verifyFence`) and at write entry (`assertLeaseForWrite()`). `checkpointLocal()` flushes, `PAUSE`s the worker, runs `PRAGMA wal_checkpoint(TRUNCATE)`, then `RESUME`s it. `DeltaStreamDatabase` delta uploads still depend on main-thread metrics/manifest and were not migrated in this round.
+
+`test/snapshot-publisher-worker.test.ts` (6/6) covers both facades: with the main thread blocked in `Atomics.wait`, durable `seq` still advances, patch pages are applied to `snapshot.db`, counters merge, and rows match after a close/reopen; the watchdog stays healthy during the block (pending cleared, 0 stalls); after `owner.json` is stolen, `flush()` throws `ERR_FENCED` (`owner_changed`), subsequent writes are rejected, and durable `state.json` does not advance. The local seven-scenario stability harness was re-run with the worker publisher: 14/14 pass (`bench/results/incremental-stability-local.json`); its fault-target restore now tolerates the background worker recreating the patches directory during recovery on Windows (transient EPERM/EISDIR). Full driver suite: 72 tests, 68 pass, 4 skipped (3 requiring `netvfs.so`, 1 requiring `shardvfs.so`), 0 fail; `npm run typecheck` clean. Limit: the publisher worker cannot preempt an NFS syscall that hangs inside the worker (the lease still expires and fences); async local commits remain on the main thread, so blocking it only allows the worker to publish WAL frames that were already committed.
+
+## 21. Driver and extension hot-path performance (2026-12-24)
+
+A measured optimization pass over the extension (`src/netvfs.c`) and driver (`drivers/ts-sqlite/src/deltastream/`) hot paths. Raw results: `benchmarks/results/ext-perf-{before,after}.json` and `drivers/ts-sqlite/bench/results/metrics-overhead-{before,after}.json`.
+
+### 21.1 C extension (`src/netvfs.c`)
+
+- **CRC32C**: on x86_64 a `pthread_once` + `__builtin_cpu_supports("sse4.2")` runtime dispatch selects an `__attribute__((target("sse4.2")))` hardware `crc32q` implementation; other platforms or CPUs without SSE4.2 fall back to an 8×256 slice-by-8 table (previously a single table byte-wise loop). The standard vector `0xE3069283` and samples across 0–70,000 bytes match on both implementations.
+- **`is_journal` cache**: `NetFile.is_journal` is cached from the file name at `nxOpen`; `nxRead`/`nxWrite`/`nxTruncate` no longer run `strstr`.
+- **Lock-free write count**: `nf->writes` uses `__atomic_fetch_add(..., __ATOMIC_RELEASE)` with acquire loads in `run_group_batch`/`net_sync`, removing `g_mu` from the hot path.
+- **Histogram bucketing**: `hist_record` computes the bucket with `63 - __builtin_clzll(ns)`.
+
+Benchmark (remote Ubuntu 24.04, SQLite 3.45.1, `scripts/bench_extension_perf.py --rows 6000 --rounds 5`, WAL mode, ms, `t0` means `timing=0`):
+
+| Mode | insert before → after | scan before → after | update before → after |
+|---|---:|---:|---:|
+| plain_t0 | 55.3 → 58.7 | 7.29 → 6.72 | 13.37 → 12.12 |
+| checksum_t0 | 69.1 → 55.1 | 52.05 → 9.30 | 28.21 → 13.27 |
+
+For `checksum_t0` relative to `plain_t0`, scan overhead dropped from +614% to +38%, insert from +25% to −6%, and update from +111% to +9%; `page_checks_written=1,210`, `page_checks_verified=3,612`, `mismatch=0` are identical before and after. The plain baseline has ±5–15% noise on the shared remote host, so read the checksum-vs-plain deltas rather than absolute numbers. `make netvfs.so` builds warning-free; `make test-vfs-features` 9/9, `make test-smoke` OK, `make test-classic` 11/11.
+
+### 21.2 TS driver (`snapshot-apply-sync.ts` / `snapshot-publisher-host.ts` / `sync-watchdog.ts`)
+
+- `snapshot-apply-sync.ts`: statement classification uses `classifySqlCached` with a bounded 256-entry Map; Proxy hot methods are resolved to closures once; `performance.now()` and `recordStatement` are skipped when metrics/runtime-ops are off; a `workerNeedCheckpoint` cache over the read-only control block and sync progress replaces calling `syncWorkerState()` on every write; `applyWorkerSync` loops over `PUBLISHER_COUNTER_KEYS` and calls `watchdog.noteSuccessIfNewer`.
+- `snapshot-publisher-host.ts`: new `gate()` / `PublisherGateResult` reads the 4 control atomics plus `nums32` for `SP_SYNCED_GEN`/`SP_LAST_SYNC_OK_AT_MS`, reusing one result object with zero BigInt allocations; `sync()` creates deltas lazily; `cachedUsage` returns null when unchanged; exports `PUBLISHER_COUNTER_KEYS`/`EMPTY_COUNTER_DELTAS`.
+- `snapshot-apply.ts` uses the same gate; `sync-watchdog.ts` adds `noteSuccessIfNewer`.
+
+Benchmark (local Windows, Node 24.14.0, SQLite 3.51.2, `node bench/metrics-overhead.ts --ops 6000 --rounds 3`, `metrics: false`, µs/op):
+
+| Operation | Before | After |
+|---|---:|---:|
+| autocommit write | 72.55 | 57.01 |
+| in-transaction write | 9.057 | 2.408 |
+| query | 10.761 | 6.054 |
+| commit (per transaction phase) | 18.81 | 11.47 |
+
+A temporary facade probe measured `txWrite` dropping from 10.2 to 5.4 µs/op (native driver ~2.1–2.5 µs/op, one `publisher.sync` ~1.0 µs). Local Windows timing is noisy (up to ±30% for the same configuration); the table uses 3-round medians, and the conclusion rests on removing per-statement string classification, per-write worker-state sync, and repeated timer reads from the metrics-off hot path. Verification: `npm run typecheck` clean; `node --test test/*.test.ts` 72 tests, 68 pass, 4 skipped (native `.so`), 0 fail; `bench/incremental-sync-stability.ts` 14/14 pass.
+
+### 21.3 Deployment preconditions
+
+The pod preconditions for embedding in an owner process (normally container PID 1), Kubernetes constraints, and the `state.json`/`owner.json`/`policy.json` and driver config schema are in [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md). Shape B (native Rust publisher sidecar), its CLI/control plane, resource declarations, and end-to-end results are in [`sidecar/README.md`](../sidecar/README.md), [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md) §1.3, and §22 below.
+
+## 22. Native Rust publisher sidecar: cross-language, Docker build, and real OpenClaw k3s end-to-end (2026-12-24)
+
+### 22.1 Implementation, test matrix, MSRV, and container build
+
+`sidecar/` implements deployment shape B ([`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md) §1.3): a native Rust publisher (`netvfs-sidecar 0.1.0`, edition 2021, `rust-version = "1.71"`, `Cargo.lock` format v3, only `serde 1` + `serde_json 1`) with `seed`, `run`, `restore`, and `ctl` subcommands. It writes the same on-disk protocol as the TS driver: `.dsp` (`DSDELTA1` + IEEE CRC-32 trailer — distinct from the CRC32C page checksum in `netvfs.so`), `state.json`, `owner.json`/`leases/`, `policy.json`, atomic write + fsync + rename, and WAL capture mirroring TS `captureWalChanges` (pending across commits, commit-boundary limits, salt-change chain reset, 16,000,000-frame cap).
+
+| Suite | Windows (rustc 1.94.0) | Ubuntu 24.04 (rustc 1.98.0) | Coverage |
+|---|---:|---:|---|
+| lib unit tests | 3 / 3 | 3 / 3 | CRC-32 vector, format/time helpers |
+| `control_tcp` | 2 / 2 | 2 / 2 | TCP control lifecycle and error replies |
+| `control_unix` | 0 (cfg unix) | 2 / 2 | Unix-socket lifecycle, unsupported `tcp:` prefix rejection |
+| `ctl_cli` | 4 / 4 | 5 / 5 | `ctl` status/flush/error/unknown-command + unix roundtrip |
+| `golden` | 7 / 7 | 7 / 7 | 17 WAL fixtures, delta/state/owner/policy fixtures generated by the TS implementation |
+| `lease` | 7 / 7 | 8 / 8 | acquire/renew/takeover, epoch advance, dead-PID reclaim in same process domain, fence reasons |
+| `publisher` | 14 / 14 | 14 / 14 | capture/flush, recovery, pruning, fencing, grow/truncate, pause/resume, recovery rejection of corrupt patch |
+| `restore` | 2 / 2 | 2 / 2 | pending-patch replay + target replacement + `-wal`/`-shm` removal; size-mismatch rejection leaves target untouched |
+| `wal_unlink` | 0 (cfg unix) | 2 / 2 | draining an unlinked WAL fd; publisher publishes the last commit written before clean SQLite close |
+| **Total** | **39** | **45** | all pass, 0 failed |
+
+- **MSRV**: `rustc 1.65.0` cannot build the dependency tree (`serde_json` → `zmij` requires 1.71); `Cargo.toml` sets `rust-version = "1.71"` and `Cargo.lock` was written as format v3 so older Cargo can parse it. With `cargo vendor` + a directory source override, `rustc 1.71.0` built the release binary and passed all 45 Ubuntu tests.
+- **Node 24 interop** (`node sidecar/test/node-interop.ts` after `cargo build`): `{"ok":true,"flow":"sidecar-node-interop","seq":5,"db_size":16384,"page_size":4096,"patch_files":["patch-00000005.dsp"],"lease_released":true,"checkpoints_verified":5}`.
+- **WAL deletion on clean close**: on Unix the sidecar keeps the `-wal` file descriptor open between ticks. When SQLite checkpoints and unlinks `-wal` on the last connection's close, the follower detects the path disappearance and drains remaining committed frames from the unlinked inode (then drops the descriptor; a newly created WAL has a new salt and triggers a chain reset). A path replaced by a different inode (e.g. atomic rename in tests) is switched to immediately. `tests/wal_unlink.rs` covers both the follower and a publisher regression: the last commit appended before `-wal` is unlinked still becomes patch `seq=2`.
+- **Dockerfile**: `sidecar/Dockerfile` (build stage `rust:1.98-slim-bookworm` with `cargo build --release --locked`, runtime `debian:bookworm-slim`, `ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`) built on Ubuntu with Docker 29.6.1; image size 115 MB; `docker run --rm netvfs-sidecar:0.1.0-test --version` printed `netvfs-sidecar 0.1.0`.
+
+### 22.2 Real OpenClaw 2026.10.9 k3s end-to-end (shape B)
+
+Pod `sqlite-dsvfs-lab/openclaw-quarantine-lab` (node `v24.22.2`, OpenClaw `2026.10.9 (8b18b55)`), fresh copies of `/hot/ws-lab/{state,home}` under `/hot/sidecar-e2e`, Gateway port 18791, agent DB `openclaw-agent.sqlite` 421,224,448 B. The sidecar release binary built on Ubuntu 24.04 (rustc 1.98.0) ran in the pod with `/hot` as the local hot volume and `/pvc/sidecar-e2e/agent-durable` on the NFSv4.2 PVC (`--ttl-ms 10000 --tick-interval-ms 20 --flush-interval-ms 100`, control `unix:/tmp/sidecar-e2e.sock`).
+
+| Step | Command / method | Result |
+|---|---|---|
+| Seed | `netvfs-sidecar seed --snapshot <agent db> --durable-dir /pvc/sidecar-e2e/agent-durable --page-size 4096` | 421,224,448 B copied to `snapshot.db` in 1,599 ms; `state.json` `seq=0`; `policy.json` defaults |
+| Start sidecar | `run` with lease token `oc-sidecar-e2e` | `ready` with `state.seq=0`; `owner.json` epoch 1, TTL 10,000 ms; `control_listening unix:/tmp/sidecar-e2e.sock` |
+| Gateway start + WS probe | `openclaw gateway run --allow-unconfigured`; probe `health`/`sessions.list`/`chat.history` | Gateway listened ~19 s after start; probe `ok=true` (health 1,415.5 ms, 18 plugins / 0 errors); session `agent:main:main`, `sessionId=130d6316-c3f8-4352-a5e8-4d640e8eec3d`; `totalMessages=1`, content `"hi"`; sidecar published `seq=1` (1 patch, 2 pages, 8,192 B) |
+| Append via WS | `openclaw gateway call chat.send --params '{"sessionKey":"agent:main:main","message":"sidecar e2e follow-up","idempotencyKey":"sidecar-e2e-followup-1"}'` | `{"runId":"sidecar-e2e-followup-1","status":"started","messageSeq":2}`; no model provider credentials in the lab, so no assistant reply (user message persisted) |
+| WS probe after append | same probe, `limit=10` | `totalMessages=2`: `[user "hi", user "sidecar e2e follow-up"]` (second message timestamp 1798089194448); sidecar `seq=8`, 8 patches written / 7 pruned (kept `patch-00000008.dsp`, 41,036 B), 88 pages applied, `snapshot_apply_bytes=360,448`, `db_size=421,228,544` |
+| Stop sidecar | `ctl flush` (flushed 0, already caught up) then `ctl stop` | `event=stopped`, `seq=8`, `fenced=false`; `owner.json` removed; `claim-1` remains; `state.json` `updated_at=2026-12-24T05:13:20.211Z` |
+| Durable snapshot check | Node `node:sqlite` read-only on `/pvc/.../snapshot.db` | `PRAGMA integrity_check` → `ok`; SHA-256 `fc8c1c9d347b2937aeb4052b521980736dd39160705f19c7e36b8b09393430ff` |
+| Restore | stop Gateway, then `netvfs-sidecar restore --durable-dir /pvc/sidecar-e2e/agent-durable --target <local agent db>` | 1,699 ms; `bytes=421,228,544`, `recovered_patches=0`, removed target `-wal`/`-shm`, lease released; restored local SHA-256 identical to durable snapshot |
+| Cold restart + WS probe | Gateway restarted from restored local DB; probe with session/content expectations | Listened after 17 s; probe `ok=true`, all 5 checks passed; `totalMessages=2`, contents `["hi", "sidecar e2e follow-up"]` |
+
+Archive: [`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json) (probe summaries, messages, counters, hashes; Gateway token not recorded). Scope and limits: only the agent DB was synced (the small state DB stayed on local `/hot`); the lab had no model-provider credentials so the `chat.send` run produced no assistant message; `flush`/`stop` and restore ran with the sidecar stopped before the Gateway, so the clean-close WAL-unlink path was validated by unit/integration tests rather than this run; sustained model-turn load and power loss were not exercised; all test directories and binaries were removed from the pod afterwards.
+
 ## Limits
 
 - The NFSv4.2 loopback lab (§1–§11) uses same-host Docker containers; it exercises the kernel NFS server/client and real protocol path, but has no physical network RTT, server restart, or network partition.
 - No power-loss injection (`dm-flakey`, VM power cut) was performed; `synchronous=NORMAL` durability under power loss and group commit ordering under power loss remain unverified.
-- No RWO block device (Ceph RBD / Longhorn) benchmark; no OpenClaw binary or real workload trace; no Litestream sidecar benchmark.
+- No RWO block device (Ceph RBD / Longhorn) benchmark; no Litestream sidecar benchmark. The real OpenClaw binary validation (§18) covers Gateway WebSocket `health`/`sessions.list`/`chat.history`, `doctor`/`session-sqlite inspect`, and cold-restart persistence on local XFS and NFSv4.2 PVC; it does not cover sustained concurrent turn load on the model path, power loss, or fault injection. Real Gateway integration through the netvfs SnapshotApply shim still fails under concurrent multi-handle opens (§18.3).
 - The k3s validation (§12) is cross-node: the NFSv4.2 server runs in a privileged container on the Ubuntu server node `10.254.254.105`, while the PV is mounted by the CentOS Stream 9 worker `10.254.254.103` and the pod is pinned there, so traffic crosses the physical `10.254.254.0/24` network. It covers the PV/PVC and pod-mount path with the kernel NFS client, a single container NFS server, and a single-writer pod; server restart, network partition, power loss, and external storage remain unverified.
+- The shape-B sidecar e2e (§22) covers one agent DB (421 MB), WS health/sessions/chat.history, a `chat.send` user-message append, patch publication to NFS, restore, and Gateway cold restart; it does not cover the state DB, sustained model turns, concurrent user sessions, power loss, or the app-side fence/readiness integration. The Docker image was built and smoke-tested with `--version` only, not deployed to the cluster.
 - All absolute throughput numbers depend on this host/disk and are not capacity planning figures for production storage.

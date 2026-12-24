@@ -140,6 +140,10 @@ export type OpenClawSnapshotApplyAdapterOptions = Omit<OpenClawAdapterOptions, "
   fastLocalPath?: boolean;
   runtimeOps?: SnapshotApplySyncOptions["runtimeOps"];
   metrics?: boolean | SqliteMetrics | SqliteMetricsOptions;
+  /** Max time unsynced incremental data may persist before writes fail with ERR_SYNC_STALE. */
+  syncStallTimeoutMs?: number;
+  /** Called once when the sync stall threshold is crossed. */
+  onSyncError?: SnapshotApplySyncOptions["onSyncError"];
   driverOptions?: Partial<SqliteDriverOptions>;
 };
 
@@ -175,5 +179,7 @@ export function openOpenClawSnapshotApplyDatabaseSync(
     driverOptions: options.driverOptions,
     runtimeOps: options.runtimeOps,
     metrics: options.metrics,
+    syncStallTimeoutMs: options.syncStallTimeoutMs,
+    onSyncError: options.onSyncError,
   });
 }

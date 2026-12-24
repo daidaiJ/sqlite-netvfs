@@ -1,0 +1,1304 @@
+{
+  "generatedAt": "2026-12-24T02:22:19.219Z",
+  "host": "openclaw-quarantine-lab",
+  "platform": "linux 5.14.0-601.el9.x86_64",
+  "node": "v24.22.2",
+  "root": "/pvc/nv-stability-root",
+  "stallTimeoutMs": 1000,
+  "runs": [
+    {
+      "kind": "snapshot-apply-sync",
+      "name": "session_chat_lifecycle",
+      "ok": true,
+      "durationMs": 318,
+      "error": null,
+      "expected": {
+        "sessions": 32,
+        "messages": 288,
+        "meta": 1
+      },
+      "live": {
+        "sessions": 32,
+        "messages": 288,
+        "meta": 1,
+        "contentBytes": 3831,
+        "sha256": "6301599f76230289f479a749c8623d22da9e8e72ec9c733658525f4df41237c9",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 32,
+        "messages": 288,
+        "meta": 1,
+        "contentBytes": 3831,
+        "sha256": "6301599f76230289f479a749c8623d22da9e8e72ec9c733658525f4df41237c9",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 124
+      },
+      "counters": {
+        "transactions": 170,
+        "writes": 541,
+        "reads": 9
+      },
+      "stats": {
+        "counters": {
+          "patchesWritten": 2,
+          "patchJournalBytes": 90272,
+          "snapshotApplyBytes": 90112,
+          "metadataBytes": 299,
+          "patchesApplied": 0,
+          "pagesApplied": 22,
+          "walFramesCaptured": 628,
+          "capturedCommits": 170,
+          "checkpoints": 0,
+          "chainResets": 1,
+          "prunedPatches": 1,
+          "recoveredPatches": 0,
+          "recoveredPages": 0,
+          "recoveredBytes": 0
+        },
+        "state": {
+          "seq": 2,
+          "db_size": 57344,
+          "page_size": 4096,
+          "updated_at": "2026-12-24T02:22:19.425Z"
+        },
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078939428,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "snapshot-apply-sync",
+      "name": "burst_turns",
+      "ok": true,
+      "durationMs": 315,
+      "error": null,
+      "expected": {
+        "sessions": 25,
+        "messages": 400,
+        "meta": 0
+      },
+      "live": {
+        "sessions": 25,
+        "messages": 400,
+        "meta": 0,
+        "contentBytes": 4180,
+        "sha256": "0a3d369cc6e79c911577950bf83e277a5335715214503217030aa5c86baf776f",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 25,
+        "messages": 400,
+        "meta": 0,
+        "contentBytes": 4180,
+        "sha256": "0a3d369cc6e79c911577950bf83e277a5335715214503217030aa5c86baf776f",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 151
+      },
+      "counters": {
+        "transactions": 202,
+        "writes": 629,
+        "reads": 43
+      },
+      "stats": {
+        "counters": {
+          "patchesWritten": 2,
+          "patchJournalBytes": 82072,
+          "snapshotApplyBytes": 81920,
+          "metadataBytes": 299,
+          "patchesApplied": 0,
+          "pagesApplied": 20,
+          "walFramesCaptured": 821,
+          "capturedCommits": 202,
+          "checkpoints": 0,
+          "chainResets": 1,
+          "prunedPatches": 1,
+          "recoveredPatches": 0,
+          "recoveredPages": 0,
+          "recoveredBytes": 0
+        },
+        "state": {
+          "seq": 2,
+          "db_size": 57344,
+          "page_size": 4096,
+          "updated_at": "2026-12-24T02:22:19.745Z"
+        },
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078939749,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "snapshot-apply-sync",
+      "name": "large_payload_messages",
+      "ok": true,
+      "durationMs": 194,
+      "error": null,
+      "expected": {
+        "sessions": 1,
+        "messages": 24,
+        "meta": 1,
+        "contentBytes": 1179854
+      },
+      "live": {
+        "sessions": 1,
+        "messages": 24,
+        "meta": 1,
+        "contentBytes": 1179854,
+        "sha256": "86aa4ed4a37eb86c32b64ed2d8b27c82fc73416462295e3690f550f3ad3cd5ec",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 1,
+        "messages": 24,
+        "meta": 1,
+        "contentBytes": 1179854,
+        "sha256": "86aa4ed4a37eb86c32b64ed2d8b27c82fc73416462295e3690f550f3ad3cd5ec",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 27
+      },
+      "counters": {
+        "transactions": 27,
+        "writes": 54,
+        "reads": 7
+      },
+      "stats": {
+        "counters": {
+          "patchesWritten": 3,
+          "patchJournalBytes": 1279308,
+          "snapshotApplyBytes": 1277952,
+          "metadataBytes": 403,
+          "patchesApplied": 0,
+          "pagesApplied": 312,
+          "walFramesCaptured": 423,
+          "capturedCommits": 27,
+          "checkpoints": 0,
+          "chainResets": 1,
+          "prunedPatches": 2,
+          "recoveredPatches": 0,
+          "recoveredPages": 0,
+          "recoveredBytes": 0
+        },
+        "state": {
+          "seq": 3,
+          "db_size": 1224704,
+          "page_size": 4096,
+          "updated_at": "2026-12-24T02:22:19.958Z"
+        },
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078939960,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "content bytes match": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "snapshot-apply-sync",
+      "name": "long_import_transaction",
+      "ok": true,
+      "durationMs": 229,
+      "error": null,
+      "expected": {
+        "sessions": 150,
+        "messages": 1290,
+        "meta": 1
+      },
+      "live": {
+        "sessions": 150,
+        "messages": 1290,
+        "meta": 1,
+        "contentBytes": 17109,
+        "sha256": "c3d68eb25d91e805c50abaed32749e8936591aeaa8c3b5284283cfe345daefa9",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 150,
+        "messages": 1290,
+        "meta": 1,
+        "contentBytes": 17109,
+        "sha256": "c3d68eb25d91e805c50abaed32749e8936591aeaa8c3b5284283cfe345daefa9",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 0
+      },
+      "counters": {
+        "transactions": 32,
+        "writes": 1475,
+        "reads": 3
+      },
+      "stats": {
+        "counters": {
+          "patchesWritten": 2,
+          "patchJournalBytes": 147672,
+          "snapshotApplyBytes": 147456,
+          "metadataBytes": 300,
+          "patchesApplied": 0,
+          "pagesApplied": 36,
+          "walFramesCaptured": 186,
+          "capturedCommits": 32,
+          "checkpoints": 0,
+          "chainResets": 1,
+          "prunedPatches": 1,
+          "recoveredPatches": 0,
+          "recoveredPages": 0,
+          "recoveredBytes": 0
+        },
+        "state": {
+          "seq": 2,
+          "db_size": 114688,
+          "page_size": 4096,
+          "updated_at": "2026-12-24T02:22:20.164Z"
+        },
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078940166,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "snapshot-apply-sync",
+      "name": "burst_idle_resume",
+      "ok": true,
+      "durationMs": 1665,
+      "error": null,
+      "expected": {
+        "sessions": 5,
+        "messages": 200,
+        "meta": 0
+      },
+      "live": {
+        "sessions": 5,
+        "messages": 200,
+        "meta": 0,
+        "contentBytes": 3260,
+        "sha256": "5263e56c6f4e1aa172725823ccaf48684157f9e9ed3cc0d72d2a08213dc2497f",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 5,
+        "messages": 200,
+        "meta": 0,
+        "contentBytes": 3260,
+        "sha256": "5263e56c6f4e1aa172725823ccaf48684157f9e9ed3cc0d72d2a08213dc2497f",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 0
+      },
+      "counters": {
+        "transactions": 102,
+        "writes": 209,
+        "reads": 3
+      },
+      "stats": {
+        "counters": {
+          "patchesWritten": 3,
+          "patchJournalBytes": 78008,
+          "snapshotApplyBytes": 77824,
+          "metadataBytes": 399,
+          "patchesApplied": 0,
+          "pagesApplied": 19,
+          "walFramesCaptured": 313,
+          "capturedCommits": 102,
+          "checkpoints": 0,
+          "chainResets": 1,
+          "prunedPatches": 2,
+          "recoveredPatches": 0,
+          "recoveredPages": 0,
+          "recoveredBytes": 0
+        },
+        "state": {
+          "seq": 3,
+          "db_size": 40960,
+          "page_size": 4096,
+          "updated_at": "2026-12-24T02:22:21.869Z"
+        },
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078941872,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "snapshot-apply-sync",
+      "name": "read_heavy_dashboard",
+      "ok": true,
+      "durationMs": 248,
+      "error": null,
+      "expected": {
+        "sessions": 50,
+        "messages": 410,
+        "meta": 0
+      },
+      "live": {
+        "sessions": 50,
+        "messages": 410,
+        "meta": 0,
+        "contentBytes": 3653,
+        "sha256": "8ecc1ad8b0b0fc2892339bff000c813ac6157780395f16ec1bdf1907cbaccea6",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 50,
+        "messages": 410,
+        "meta": 0,
+        "contentBytes": 3653,
+        "sha256": "8ecc1ad8b0b0fc2892339bff000c813ac6157780395f16ec1bdf1907cbaccea6",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 0
+      },
+      "counters": {
+        "transactions": 12,
+        "writes": 464,
+        "reads": 903
+      },
+      "stats": {
+        "counters": {
+          "patchesWritten": 3,
+          "patchJournalBytes": 98508,
+          "snapshotApplyBytes": 98304,
+          "metadataBytes": 399,
+          "patchesApplied": 0,
+          "pagesApplied": 24,
+          "walFramesCaptured": 50,
+          "capturedCommits": 12,
+          "checkpoints": 0,
+          "chainResets": 1,
+          "prunedPatches": 2,
+          "recoveredPatches": 0,
+          "recoveredPages": 0,
+          "recoveredBytes": 0
+        },
+        "state": {
+          "seq": 3,
+          "db_size": 57344,
+          "page_size": 4096,
+          "updated_at": "2026-12-24T02:22:22.118Z"
+        },
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078942121,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "snapshot-apply-sync",
+      "name": "durable_fault_stall_recovery",
+      "ok": true,
+      "durationMs": 1178,
+      "error": null,
+      "expected": {
+        "sessions": 15,
+        "messages": 60,
+        "meta": 1,
+        "blockedCode": "ERR_SYNC_STALE",
+        "errorCode": "ERR_SYNC_STALE"
+      },
+      "live": {
+        "sessions": 15,
+        "messages": 60,
+        "meta": 1,
+        "contentBytes": 624,
+        "sha256": "7fc8b941280b6e1ed66aeeb27448711e1be7535ed60be9fd018f2748a526e11d",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 15,
+        "messages": 60,
+        "meta": 1,
+        "contentBytes": 624,
+        "sha256": "7fc8b941280b6e1ed66aeeb27448711e1be7535ed60be9fd018f2748a526e11d",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 1,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 1,
+        "callbackCodes": [
+          "ERR_SYNC_STALE"
+        ],
+        "maxObservedPendingMs": 990
+      },
+      "counters": {
+        "transactions": 7,
+        "writes": 81,
+        "reads": 6
+      },
+      "stats": {
+        "counters": {
+          "patchesWritten": 4,
+          "patchJournalBytes": 102644,
+          "snapshotApplyBytes": 102400,
+          "metadataBytes": 499,
+          "patchesApplied": 0,
+          "pagesApplied": 25,
+          "walFramesCaptured": 40,
+          "capturedCommits": 7,
+          "checkpoints": 0,
+          "chainResets": 1,
+          "prunedPatches": 3,
+          "recoveredPatches": 0,
+          "recoveredPages": 0,
+          "recoveredBytes": 0
+        },
+        "state": {
+          "seq": 4,
+          "db_size": 32768,
+          "page_size": 4096,
+          "updated_at": "2026-12-24T02:22:23.306Z"
+        },
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078943311,
+          "lastFailureAtMs": 1798078943284,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 1
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "stall event recorded": true,
+        "expected stall event code": true
+      }
+    },
+    {
+      "kind": "delta-stream",
+      "name": "session_chat_lifecycle",
+      "ok": true,
+      "durationMs": 827,
+      "error": null,
+      "expected": {
+        "sessions": 32,
+        "messages": 288,
+        "meta": 1
+      },
+      "live": {
+        "sessions": 32,
+        "messages": 288,
+        "meta": 1,
+        "contentBytes": 3831,
+        "sha256": "6301599f76230289f479a749c8623d22da9e8e72ec9c733658525f4df41237c9",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 32,
+        "messages": 288,
+        "meta": 1,
+        "contentBytes": 3831,
+        "sha256": "6301599f76230289f479a749c8623d22da9e8e72ec9c733658525f4df41237c9",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 33
+      },
+      "counters": {
+        "transactions": 170,
+        "writes": 541,
+        "reads": 9
+      },
+      "stats": {
+        "counters": {
+          "uploads": 21,
+          "deltaBytesUploaded": 418956,
+          "deltaPagesUploaded": 102,
+          "capturedCommits": 170,
+          "walFramesCaptured": 628,
+          "checkpoints": 0,
+          "compactions": 0,
+          "compactedShardsWritten": 0,
+          "compactedShardsReused": 0,
+          "compactedBytesUploaded": 0,
+          "chainResets": 1,
+          "policyChanges": 0,
+          "admissionRejected": 0,
+          "ghostHits": 0
+        },
+        "revision": 22,
+        "deltaCount": 21,
+        "deltaBytes": 418956,
+        "lastDeltaSeq": 21,
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078944129,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "delta-stream",
+      "name": "burst_turns",
+      "ok": true,
+      "durationMs": 1555,
+      "error": null,
+      "expected": {
+        "sessions": 25,
+        "messages": 400,
+        "meta": 0
+      },
+      "live": {
+        "sessions": 25,
+        "messages": 400,
+        "meta": 0,
+        "contentBytes": 4180,
+        "sha256": "0a3d369cc6e79c911577950bf83e277a5335715214503217030aa5c86baf776f",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 25,
+        "messages": 400,
+        "meta": 0,
+        "contentBytes": 4180,
+        "sha256": "0a3d369cc6e79c911577950bf83e277a5335715214503217030aa5c86baf776f",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 38
+      },
+      "counters": {
+        "transactions": 202,
+        "writes": 629,
+        "reads": 43
+      },
+      "stats": {
+        "counters": {
+          "uploads": 27,
+          "deltaBytesUploaded": 525772,
+          "deltaPagesUploaded": 128,
+          "capturedCommits": 202,
+          "walFramesCaptured": 821,
+          "checkpoints": 0,
+          "compactions": 0,
+          "compactedShardsWritten": 0,
+          "compactedShardsReused": 0,
+          "compactedBytesUploaded": 0,
+          "chainResets": 1,
+          "policyChanges": 5,
+          "admissionRejected": 0,
+          "ghostHits": 0
+        },
+        "revision": 28,
+        "deltaCount": 27,
+        "deltaBytes": 525772,
+        "lastDeltaSeq": 27,
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078945547,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "delta-stream",
+      "name": "large_payload_messages",
+      "ok": true,
+      "durationMs": 501,
+      "error": null,
+      "expected": {
+        "sessions": 1,
+        "messages": 24,
+        "meta": 1,
+        "contentBytes": 1179854
+      },
+      "live": {
+        "sessions": 1,
+        "messages": 24,
+        "meta": 1,
+        "contentBytes": 1179854,
+        "sha256": "86aa4ed4a37eb86c32b64ed2d8b27c82fc73416462295e3690f550f3ad3cd5ec",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 1,
+        "messages": 24,
+        "meta": 1,
+        "contentBytes": 1179854,
+        "sha256": "86aa4ed4a37eb86c32b64ed2d8b27c82fc73416462295e3690f550f3ad3cd5ec",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 37
+      },
+      "counters": {
+        "transactions": 27,
+        "writes": 54,
+        "reads": 7
+      },
+      "stats": {
+        "counters": {
+          "uploads": 4,
+          "deltaBytesUploaded": 1303944,
+          "deltaPagesUploaded": 318,
+          "capturedCommits": 27,
+          "walFramesCaptured": 423,
+          "checkpoints": 0,
+          "compactions": 0,
+          "compactedShardsWritten": 0,
+          "compactedShardsReused": 0,
+          "compactedBytesUploaded": 0,
+          "chainResets": 1,
+          "policyChanges": 0,
+          "admissionRejected": 0,
+          "ghostHits": 0
+        },
+        "revision": 5,
+        "deltaCount": 4,
+        "deltaBytes": 1303944,
+        "lastDeltaSeq": 4,
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078946150,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "content bytes match": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "delta-stream",
+      "name": "long_import_transaction",
+      "ok": true,
+      "durationMs": 493,
+      "error": null,
+      "expected": {
+        "sessions": 150,
+        "messages": 1290,
+        "meta": 1
+      },
+      "live": {
+        "sessions": 150,
+        "messages": 1290,
+        "meta": 1,
+        "contentBytes": 17109,
+        "sha256": "c3d68eb25d91e805c50abaed32749e8936591aeaa8c3b5284283cfe345daefa9",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 150,
+        "messages": 1290,
+        "meta": 1,
+        "contentBytes": 17109,
+        "sha256": "c3d68eb25d91e805c50abaed32749e8936591aeaa8c3b5284283cfe345daefa9",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 32
+      },
+      "counters": {
+        "transactions": 32,
+        "writes": 1475,
+        "reads": 3
+      },
+      "stats": {
+        "counters": {
+          "uploads": 5,
+          "deltaBytesUploaded": 225680,
+          "deltaPagesUploaded": 55,
+          "capturedCommits": 32,
+          "walFramesCaptured": 186,
+          "checkpoints": 0,
+          "compactions": 0,
+          "compactedShardsWritten": 0,
+          "compactedShardsReused": 0,
+          "compactedBytesUploaded": 0,
+          "chainResets": 1,
+          "policyChanges": 0,
+          "admissionRejected": 0,
+          "ghostHits": 0
+        },
+        "revision": 6,
+        "deltaCount": 5,
+        "deltaBytes": 225680,
+        "lastDeltaSeq": 5,
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078946792,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "delta-stream",
+      "name": "burst_idle_resume",
+      "ok": true,
+      "durationMs": 1994,
+      "error": null,
+      "expected": {
+        "sessions": 5,
+        "messages": 200,
+        "meta": 0
+      },
+      "live": {
+        "sessions": 5,
+        "messages": 200,
+        "meta": 0,
+        "contentBytes": 3260,
+        "sha256": "5263e56c6f4e1aa172725823ccaf48684157f9e9ed3cc0d72d2a08213dc2497f",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 5,
+        "messages": 200,
+        "meta": 0,
+        "contentBytes": 3260,
+        "sha256": "5263e56c6f4e1aa172725823ccaf48684157f9e9ed3cc0d72d2a08213dc2497f",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 35
+      },
+      "counters": {
+        "transactions": 102,
+        "writes": 209,
+        "reads": 3
+      },
+      "stats": {
+        "counters": {
+          "uploads": 13,
+          "deltaBytesUploaded": 201368,
+          "deltaPagesUploaded": 49,
+          "capturedCommits": 102,
+          "walFramesCaptured": 313,
+          "checkpoints": 0,
+          "compactions": 0,
+          "compactedShardsWritten": 0,
+          "compactedShardsReused": 0,
+          "compactedBytesUploaded": 0,
+          "chainResets": 1,
+          "policyChanges": 5,
+          "admissionRejected": 0,
+          "ghostHits": 0
+        },
+        "revision": 14,
+        "deltaCount": 13,
+        "deltaBytes": 201368,
+        "lastDeltaSeq": 13,
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078948827,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "delta-stream",
+      "name": "read_heavy_dashboard",
+      "ok": true,
+      "durationMs": 232,
+      "error": null,
+      "expected": {
+        "sessions": 50,
+        "messages": 410,
+        "meta": 0
+      },
+      "live": {
+        "sessions": 50,
+        "messages": 410,
+        "meta": 0,
+        "contentBytes": 3653,
+        "sha256": "8ecc1ad8b0b0fc2892339bff000c813ac6157780395f16ec1bdf1907cbaccea6",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 50,
+        "messages": 410,
+        "meta": 0,
+        "contentBytes": 3653,
+        "sha256": "8ecc1ad8b0b0fc2892339bff000c813ac6157780395f16ec1bdf1907cbaccea6",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 0,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 0,
+        "callbackCodes": [],
+        "maxObservedPendingMs": 21
+      },
+      "counters": {
+        "transactions": 12,
+        "writes": 464,
+        "reads": 903
+      },
+      "stats": {
+        "counters": {
+          "uploads": 4,
+          "deltaBytesUploaded": 114944,
+          "deltaPagesUploaded": 28,
+          "capturedCommits": 12,
+          "walFramesCaptured": 50,
+          "checkpoints": 0,
+          "compactions": 0,
+          "compactedShardsWritten": 0,
+          "compactedShardsReused": 0,
+          "compactedBytesUploaded": 0,
+          "chainResets": 1,
+          "policyChanges": 0,
+          "admissionRejected": 0,
+          "ghostHits": 0
+        },
+        "revision": 5,
+        "deltaCount": 4,
+        "deltaBytes": 114944,
+        "lastDeltaSeq": 4,
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078949098,
+          "lastFailureAtMs": null,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 0
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "no stall events": true,
+        "all checks passed": true
+      }
+    },
+    {
+      "kind": "delta-stream",
+      "name": "durable_fault_stall_recovery",
+      "ok": true,
+      "durationMs": 1220,
+      "error": null,
+      "expected": {
+        "sessions": 15,
+        "messages": 60,
+        "meta": 1,
+        "blockedCode": "ERR_SYNC_STALE",
+        "errorCode": "ERR_SYNC_STALE"
+      },
+      "live": {
+        "sessions": 15,
+        "messages": 60,
+        "meta": 1,
+        "contentBytes": 624,
+        "sha256": "fb618bc90f9149c6804f9d352c8a9cace547e0961b44420d328e1b5b427a657b",
+        "integrity": "ok"
+      },
+      "restored": {
+        "restoreSource": "durable",
+        "sessions": 15,
+        "messages": 60,
+        "meta": 1,
+        "contentBytes": 624,
+        "sha256": "fb618bc90f9149c6804f9d352c8a9cace547e0961b44420d328e1b5b427a657b",
+        "integrity": "ok"
+      },
+      "sync": {
+        "stalls": 1,
+        "healthy": true,
+        "stalled": false,
+        "lastError": null,
+        "consecutiveFailures": 0,
+        "callbackEvents": 1,
+        "callbackCodes": [
+          "ERR_SYNC_STALE"
+        ],
+        "maxObservedPendingMs": 1002
+      },
+      "counters": {
+        "transactions": 7,
+        "writes": 80,
+        "reads": 6
+      },
+      "stats": {
+        "counters": {
+          "uploads": 5,
+          "deltaBytesUploaded": 123180,
+          "deltaPagesUploaded": 30,
+          "capturedCommits": 7,
+          "walFramesCaptured": 40,
+          "checkpoints": 0,
+          "compactions": 0,
+          "compactedShardsWritten": 0,
+          "compactedShardsReused": 0,
+          "compactedBytesUploaded": 0,
+          "chainResets": 1,
+          "policyChanges": 5,
+          "admissionRejected": 0,
+          "ghostHits": 0
+        },
+        "revision": 6,
+        "deltaCount": 5,
+        "deltaBytes": 123180,
+        "lastDeltaSeq": 5,
+        "sync": {
+          "enabled": true,
+          "healthy": true,
+          "stalled": false,
+          "thresholdMs": 1000,
+          "pendingMs": 0,
+          "pendingSinceMs": null,
+          "stalledSinceMs": null,
+          "lastSuccessAtMs": 1798078950310,
+          "lastFailureAtMs": 1798078950271,
+          "lastError": null,
+          "consecutiveFailures": 0,
+          "stalls": 1
+        }
+      },
+      "checks": {
+        "expected counts": true,
+        "restored digest matches live": true,
+        "live integrity ok": true,
+        "restored integrity ok": true,
+        "restored from durable": true,
+        "live status healthy": true,
+        "stall event recorded": true,
+        "expected stall event code": true
+      }
+    }
+  ],
+  "summary": {
+    "runs": 14,
+    "passed": 14,
+    "failed": 0,
+    "totalStallEvents": 2,
+    "allIntegrityOk": true,
+    "allRestoredDigestsMatch": true
+  }
+}

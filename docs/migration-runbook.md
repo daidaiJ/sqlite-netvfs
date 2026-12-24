@@ -45,7 +45,7 @@ Note: for local-hot + snapshots, size the RPO as snapshot interval + snapshot co
 1. Copy a production snapshot to the target filesystem/configuration (see Stage 2 for creating a consistent copy).
 2. Verify the extension on the target runtime:
    ```bash
-   sha256sum netvfs.so   # expected 5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca
+   sha256sum netvfs.so   # expected 6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991 (v0.2.5 repo build; release CI builds may differ by build-id)
    make test
    ```
 3. Measure on the target storage, not just with injected latency:

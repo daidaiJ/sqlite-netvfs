@@ -30,13 +30,22 @@ jobs:
           npm run typecheck
           npm test
           npm run build
+      - name: Test and build Rust sidecar
+        working-directory: sidecar
+        run: |
+          rustc --version
+          cargo test --locked
+          cargo build --release --locked
+          ./target/release/netvfs-sidecar --version
       - name: Collect release assets
         run: |
           set -euo pipefail
           mkdir -p dist
           cp netvfs.so dist/netvfs.so
           (cd drivers/ts-sqlite && npm pack --pack-destination "$GITHUB_WORKSPACE/dist" --silent)
-          (cd dist && sha256sum netvfs.so sqlite-netvfs-driver-*.tgz > SHA256SUMS && cat SHA256SUMS)
+          SIDECAR_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' sidecar/Cargo.toml | head -n1)
+          cp sidecar/target/release/netvfs-sidecar "dist/netvfs-sidecar-${SIDECAR_VERSION}-linux-x86_64"
+          (cd dist && sha256sum netvfs.so sqlite-netvfs-driver-*.tgz netvfs-sidecar-* > SHA256SUMS && cat SHA256SUMS)
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

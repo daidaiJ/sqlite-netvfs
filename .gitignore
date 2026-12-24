@@ -8,3 +8,7 @@ __pycache__/
 *.db-shm
 node_modules/
 dist/
+sidecar/target/
+.ssh-mcp-out/
+.ssh-mcp-state/
+logs/

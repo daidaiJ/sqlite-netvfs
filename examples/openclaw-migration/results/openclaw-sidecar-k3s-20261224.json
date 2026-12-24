@@ -1,0 +1,383 @@
+{
+  "generatedAt": "2026-12-24T05:18:23.303Z",
+  "environment": {
+    "hostname": "openclaw-quarantine-lab",
+    "platform": "linux 5.14.0-601.el9.x86_64",
+    "node": "v24.22.2",
+    "pod": "openclaw-quarantine-lab",
+    "namespace": "sqlite-dsvfs-lab",
+    "openclawVersion": "OpenClaw 2026.10.9 (8b18b55)",
+    "sidecar": {
+      "binary": "netvfs-sidecar 0.1.0",
+      "builtWith": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+      "edition": "2021",
+      "rustVersionMsrv": "1.65"
+    },
+    "layout": {
+      "hot": "/hot/sidecar-e2e (emptyDir)",
+      "durable": "/pvc/sidecar-e2e/agent-durable (NFSv4 RWX PVC)",
+      "localAgentDb": "/hot/sidecar-e2e/state/agents/main/agent/openclaw-agent.sqlite",
+      "control": "unix:/tmp/sidecar-e2e.sock"
+    },
+    "sidecarOptions": {
+      "ttlMs": 10000,
+      "tickIntervalMs": 20,
+      "flushIntervalMs": 100,
+      "maxPages": 256,
+      "maxBytes": 1048576,
+      "leaseToken": "oc-sidecar-e2e"
+    }
+  },
+  "seed": {
+    "command": "netvfs-sidecar seed --snapshot <agent db> --durable-dir /pvc/sidecar-e2e/agent-durable --page-size 4096",
+    "elapsedMs": 1599,
+    "snapshotBytes": 421224448,
+    "pageSize": 4096,
+    "stateSeq": 0
+  },
+  "sidecarPublish": {
+    "beforeAppend": {
+      "seq": 1,
+      "dbSize": 421224448,
+      "patchesWritten": 1,
+      "counters": {
+        "captured_commits": 1,
+        "chain_resets": 1,
+        "patches_written": 1,
+        "pages_applied": 2,
+        "snapshot_apply_bytes": 8192,
+        "wal_frames": 2
+      }
+    },
+    "afterAppend": {
+      "seq": 8,
+      "dbSize": 421228544,
+      "patchesWritten": 8,
+      "prunedPatches": 7,
+      "counters": {
+        "captured_commits": 9,
+        "chain_resets": 2,
+        "patches_written": 8,
+        "pruned_patches": 7,
+        "pages_applied": 88,
+        "patch_journal_bytes": 361088,
+        "snapshot_apply_bytes": 360448,
+        "metadata_bytes": 832,
+        "wal_frames": 98
+      }
+    },
+    "flushBeforeStop": {
+      "flushed": 0,
+      "seq": 8
+    },
+    "stop": {
+      "seq": 8,
+      "fenced": false,
+      "leaseReleased": true
+    },
+    "durable": {
+      "state": {
+        "seq": 8,
+        "db_size": 421228544,
+        "page_size": 4096,
+        "updated_at": "2026-12-24T05:13:20.211Z"
+      },
+      "keptPatches": [
+        "patch-00000008.dsp"
+      ],
+      "keptPatchBytes": 41036,
+      "leases": [
+        "claim-1"
+      ],
+      "ownerPresentAfterStop": false,
+      "snapshotBytes": 421228544,
+      "snapshotSha256": "fc8c1c9d347b2937aeb4052b521980736dd39160705f19c7e36b8b09393430ff",
+      "snapshotIntegrityCheck": "ok"
+    }
+  },
+  "wsProbes": {
+    "beforeAppend": {
+      "summary": {
+        "probe": "openclaw-gateway-ws",
+        "generatedAt": "2026-12-24T05:12:52.337Z",
+        "openclawVersion": "OpenClaw 2026.10.9 (8b18b55)",
+        "url": "ws://127.0.0.1:18791",
+        "stateDir": "/hot/sidecar-e2e/state",
+        "requested": {
+          "sessionKey": "agent:main:main",
+          "limit": 5
+        },
+        "health": {
+          "elapsedMs": 1415.5,
+          "ok": true,
+          "durationMs": 513,
+          "pluginsLoaded": 18,
+          "pluginErrors": 0
+        },
+        "sessions": {
+          "elapsedMs": 1322,
+          "path": "/hot/sidecar-e2e/state/agents/main/agent/openclaw-agent.sqlite",
+          "count": 1,
+          "totalCount": 1,
+          "hasMore": false,
+          "first": {
+            "key": "agent:main:main",
+            "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "displayName": "Hi",
+            "updatedAt": 1798010090046
+          }
+        },
+        "history": {
+          "elapsedMs": 1631.7,
+          "sessionKey": "agent:main:main",
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "totalMessages": 1,
+          "hasMore": false,
+          "first": {
+            "role": "user",
+            "content": "hi",
+            "timestamp": 1798010074001
+          }
+        },
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "sessions.list.first.sessionId",
+            "ok": true,
+            "expected": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "actual": "130d6316-c3f8-4352-a5e8-4d640e8eec3d"
+          },
+          {
+            "name": "chat.history.sessionId",
+            "ok": true,
+            "expected": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "actual": "130d6316-c3f8-4352-a5e8-4d640e8eec3d"
+          },
+          {
+            "name": "chat.history.first.content",
+            "ok": true,
+            "expected": "hi",
+            "actual": "hi"
+          },
+          {
+            "name": "chat.history.sessionKey",
+            "ok": true,
+            "expected": "agent:main:main",
+            "actual": "agent:main:main"
+          }
+        ],
+        "ok": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi",
+          "timestamp": 1798010074001
+        }
+      ]
+    },
+    "afterAppend": {
+      "summary": {
+        "probe": "openclaw-gateway-ws",
+        "generatedAt": "2026-12-24T05:13:34.115Z",
+        "openclawVersion": "OpenClaw 2026.10.9 (8b18b55)",
+        "url": "ws://127.0.0.1:18791",
+        "stateDir": "/hot/sidecar-e2e/state",
+        "requested": {
+          "sessionKey": "agent:main:main",
+          "limit": 10
+        },
+        "health": {
+          "elapsedMs": 1285.5,
+          "ok": true,
+          "durationMs": 43,
+          "pluginsLoaded": 18,
+          "pluginErrors": 0
+        },
+        "sessions": {
+          "elapsedMs": 1297.9,
+          "path": "/hot/sidecar-e2e/state/agents/main/agent/openclaw-agent.sqlite",
+          "count": 1,
+          "totalCount": 1,
+          "hasMore": false,
+          "first": {
+            "key": "agent:main:main",
+            "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "displayName": "Hi",
+            "updatedAt": 1798089200087
+          }
+        },
+        "history": {
+          "elapsedMs": 1448.4,
+          "sessionKey": "agent:main:main",
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "totalMessages": 2,
+          "hasMore": false,
+          "first": {
+            "role": "user",
+            "content": "hi",
+            "timestamp": 1798010074001
+          }
+        },
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "chat.history.sessionKey",
+            "ok": true,
+            "expected": "agent:main:main",
+            "actual": "agent:main:main"
+          }
+        ],
+        "ok": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi",
+          "timestamp": 1798010074001
+        },
+        {
+          "role": "user",
+          "content": "sidecar e2e follow-up",
+          "timestamp": 1798089194448
+        }
+      ]
+    },
+    "afterColdRestore": {
+      "summary": {
+        "probe": "openclaw-gateway-ws",
+        "generatedAt": "2026-12-24T05:15:46.039Z",
+        "openclawVersion": "OpenClaw 2026.10.9 (8b18b55)",
+        "url": "ws://127.0.0.1:18791",
+        "stateDir": "/hot/sidecar-e2e/state",
+        "requested": {
+          "sessionKey": "agent:main:main",
+          "limit": 10
+        },
+        "health": {
+          "elapsedMs": 1677.9,
+          "ok": true,
+          "durationMs": 365,
+          "pluginsLoaded": 18,
+          "pluginErrors": 0
+        },
+        "sessions": {
+          "elapsedMs": 2145.6,
+          "path": "/hot/sidecar-e2e/state/agents/main/agent/openclaw-agent.sqlite",
+          "count": 1,
+          "totalCount": 1,
+          "hasMore": false,
+          "first": {
+            "key": "agent:main:main",
+            "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "displayName": "Hi",
+            "updatedAt": 1798089200087
+          }
+        },
+        "history": {
+          "elapsedMs": 2446.7,
+          "sessionKey": "agent:main:main",
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "totalMessages": 2,
+          "hasMore": false,
+          "first": {
+            "role": "user",
+            "content": "hi",
+            "timestamp": 1798010074001
+          }
+        },
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "sessions.list.first.sessionId",
+            "ok": true,
+            "expected": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "actual": "130d6316-c3f8-4352-a5e8-4d640e8eec3d"
+          },
+          {
+            "name": "chat.history.sessionId",
+            "ok": true,
+            "expected": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "actual": "130d6316-c3f8-4352-a5e8-4d640e8eec3d"
+          },
+          {
+            "name": "chat.history.first.content",
+            "ok": true,
+            "expected": "hi",
+            "actual": "hi"
+          },
+          {
+            "name": "chat.history.sessionKey",
+            "ok": true,
+            "expected": "agent:main:main",
+            "actual": "agent:main:main"
+          }
+        ],
+        "ok": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi",
+          "timestamp": 1798010074001
+        },
+        {
+          "role": "user",
+          "content": "sidecar e2e follow-up",
+          "timestamp": 1798089194448
+        }
+      ]
+    }
+  },
+  "chatSend": {
+    "method": "chat.send",
+    "params": {
+      "sessionKey": "agent:main:main",
+      "message": "sidecar e2e follow-up",
+      "idempotencyKey": "sidecar-e2e-followup-1"
+    },
+    "response": {
+      "runId": "sidecar-e2e-followup-1",
+      "status": "started",
+      "messageSeq": 2
+    },
+    "note": "User message persisted via WS; the lab has no model provider credentials, so the agent run produced no assistant reply."
+  },
+  "coldRestore": {
+    "command": "netvfs-sidecar restore --durable-dir /pvc/sidecar-e2e/agent-durable --target <local agent db> --lease-token oc-sidecar-restore",
+    "elapsedMs": 1699,
+    "bytes": 421228544,
+    "recoveredPatches": 0,
+    "removedSidecars": [
+      "/hot/sidecar-e2e/state/agents/main/agent/openclaw-agent.sqlite-wal",
+      "/hot/sidecar-e2e/state/agents/main/agent/openclaw-agent.sqlite-shm"
+    ],
+    "targetSha256": "fc8c1c9d347b2937aeb4052b521980736dd39160705f19c7e36b8b09393430ff",
+    "targetMatchesSnapshot": true,
+    "leaseReleased": true,
+    "gatewayListenAfterMs": 17000,
+    "wsProbeOk": true,
+    "followUpPresentAfterRestore": true
+  },
+  "notes": [
+    "Gateway ran against the local emptyDir copy; the native Rust sidecar tailed <agent db>-wal and published patch-NNNNNNNN.dsp + snapshot.db + state.json to the NFS PVC.",
+    "Sidecar was flushed, stopped and lease-released before restore, matching the documented cold-recovery order.",
+    "After restore the gateway was restarted from the restored local DB and the WS probe still returned health ok, the original session id and both user messages.",
+    "Gateway token is never written to this file; test directories and binaries in the pod were removed after the run."
+  ]
+}

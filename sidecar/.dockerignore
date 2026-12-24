@@ -1,0 +1,5 @@
+target
+tests
+testdata
+test
+*.md

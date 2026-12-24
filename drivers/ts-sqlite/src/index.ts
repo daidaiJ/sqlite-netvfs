@@ -43,6 +43,14 @@ export {
   type SnapshotApplySyncOptions,
 } from "./deltastream/snapshot-apply-sync.ts";
 export {
+  SyncWatchdog,
+  SyncStaleError,
+  formatSyncError,
+  DEFAULT_SYNC_STALL_TIMEOUT_MS,
+  type SyncStallOptions,
+  type SyncHealthSnapshot,
+} from "./deltastream/sync-watchdog.ts";
+export {
   SqliteMetrics,
   createSqliteMetrics,
   type SqliteMetricCategory,

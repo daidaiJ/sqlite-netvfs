@@ -1,0 +1,407 @@
+# 增量同步 Pod 部署前提与接入 Schema
+
+[English](../incremental-sync-pod-integration.md) | **简体中文**
+
+本页说明增量同步（`SnapshotApplySyncDatabase`、`SnapshotApplyDatabase`、`DeltaStreamDatabase`）在 Kubernetes Pod 中的部署前提、形态 B 原生 Rust 发布 sidecar，以及供 OpenClaw 或其它服务接入的推荐 schema 形式（配置、文件布局、API 形态、生命周期、探针与错误处理）。性能与本轮验证数据见 [`validation-report.md`](validation-report.md) §19–§22。
+
+## 1. 结论与适用范围
+
+- 增量同步已有两种落地形态：
+  - **形态 A**：嵌入属主进程的库（单写者租约、`LeaseHeartbeat`、`PublisherWorkerHost` 与属主进程同生命周期）。
+  - **形态 B**：原生 Rust 发布 sidecar（`sidecar/`，`netvfs-sidecar 0.1.0`），独占租约、PVC 上的 `durableDir`、WAL tail、发布与恢复；应用继续用普通本地 SQLite 写热库。详见 §1.3 与 [`sidecar/README.zh-CN.md`](../../sidecar/README.zh-CN.md)。
+  形态 C（SQLite owner/broker sidecar）与形态 A 的进程级 handle broker 仍未实现。
+- 形态 A 的属主进程通常就是容器主进程（**PID 1**），因此下面这条前提无法绕过：
+
+  > **单 Pod、单属主进程（PID 1）独占 `durableDir` 与 `localPath`；Pod 内所有数据库访问（主线程、worker 线程、子进程）都必须经该属主进程内的同一个 facade 实例复用句柄；PID 1 退出或阻塞时，进程内 worker 一起退出或停摆，由租约 TTL + fencing + 探针重启兜底。**
+
+- 形态 B 把租约/发布/恢复生命周期移到独立容器：应用写普通本地 SQLite（`emptyDir` 上的 `WAL`），sidecar 是 PVC 上 `durableDir` 的唯一写者，运行期间不改动本地库。应用不再是租约属主，可以继续由多线程/子进程打开 SQLite（真实 OpenClaw 二进制即如此）。形态 B 的端到端验证见 §1.3 与 [`validation-report.md`](validation-report.md) §22。
+- 形态 A 适用：单写者 Pod（例如 OpenClaw Gateway 主进程或其它服务主进程），本地热库（`WAL+NORMAL`） + PVC 物化 `snapshot.db` 的增量发布拓扑。
+- 形态 A 暂不适用：多进程同时直连同一 `localPath`/`durableDir`；独立进程承担 WAL 捕获/发布；真实 OpenClaw 当前直接由多个 worker 线程/子进程各自打开 state 库的形态（§18.3 的 P0 多句柄缺口，见 [`extension-capabilities.md`](extension-capabilities.md) §3）。后一类场景在应用可以写本地库而不经 SnapshotApply facade 时，当前答案是形态 B。
+
+### 1.1 三种形态定位（先选形态）
+
+| 形态 | 数据面归属 | 稳定性收益 | 代价 / 现状 | 适用 |
+|---|---|---|---|---|
+| **A. 嵌入属主进程（当前实现，已验证）** | 主线程写本地热库；同进程 `LeaseHeartbeat` + `PublisherWorkerHost` 负责续租与发布 | 无 IPC，延迟最低；驱动测试与稳定性 harness 已覆盖 | 与属主进程（通常 PID 1）同生共死；Pod 内多线程/子进程各自直开 SQLite 会竞争（§6） | 单进程，或所有 DB 访问统一经同一 facade 的单写者 Pod；首选 |
+| **B. Publisher sidecar（Rust 已实现，已验证）** | 应用用普通 SQLite 写本地热库（`emptyDir`）；sidecar 独占 `durableDir`、租约、restore 与发布 | 应用容器重启/升级不换租约、不重做 restore；只有 sidecar 挂 PVC；应用可继续用多线程/多进程/多句柄；sidecar 不需要 Node 运行时 | 需多部署和观测一个进程；sidecar 必须在 SQLite checkpoint/截断 WAL 前采到提交；应用内没有写门禁；sidecar 与 NFS 挂起限制共存 | 需要解耦发布/恢复生命周期，或应用由多线程/子进程直接打开 SQLite（如 OpenClaw）；见 §1.3 |
+| **C. Owner/broker sidecar（未实现，重构级）** | sidecar 独占 SQLite；应用全部经同步 IPC 代理访问 | 根治多句柄并发打开；租约属主与业务进程完全隔离 | 同步 RPC 的逐语句延迟与事务语义成本；读路径要另设只读副本/页共享 | 必须由一个 broker 进程经同步 RPC 独占 SQLite |
+
+**决策顺序**：能保证所有 DB 访问经进程内单 facade 就选 A；需要解耦生命周期，或应用必须继续用普通 SQLite 多句柄/多线程（真实 OpenClaw）就选 B（`sidecar/`，§1.3 已验证）。形态 C 与进程内 handle broker 仍是后续工作；C 的收益断言仍需实现后用同一套稳定性 harness 实测。
+
+**形态 B 实现**：Rust（`sidecar/`，`netvfs-sidecar 0.1.0`），edition 2021，`rust-version = "1.71"`（依赖链 `serde_json` → `zmij` 要求 1.71；`Cargo.lock` 为 v3 格式），仅依赖 `serde` + `serde_json`；已在 rustc 1.71.0（MSRV）、1.94.0（本地 Windows）、1.98.0（远程 Ubuntu 24.04）验证。磁盘协议与 TS 驱动一致：`.dsp`（`DSDELTA1` + IEEE CRC-32 尾校验，布局见 `drivers/ts-sqlite/src/deltastream/wal.ts`；IEEE CRC-32 与 `netvfs.so` 页校验使用的 CRC32C 不是同一算法）、`state.json`、`owner.json`/`leases/`、`policy.json`，以及原子写 + fsync + rename 语义。`sidecar/Dockerfile` 在 `rust:1.98-slim-bookworm` 中 `--locked` 构建，运行镜像为 `debian:bookworm-slim`，`ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`。控制面为 `tcp:127.0.0.1:<port>` 或 `unix:/path` 上的按行 JSON（`status|ping|flush|pause|resume|stop`），并提供 `netvfs-sidecar ctl` 客户端用于探针与 `preStop`。形态 B 下应用写路径不经过控制面。
+
+### 1.2 最小落地路线与验证清单（形态 A）
+
+1. **配置**：按 §4.1 传 `localPath`（`emptyDir`）与 `durableDir`（PVC），Pod 用 `replicas: 1` + `Recreate`，exec 形式启动使服务成为 PID 1。生产性能模式设 `runtimeOps: false`、`metrics: false`（见 [`validation-report.md`](validation-report.md) §21.2）；排障时再开 `runtimeOps`。需要与 `openOpenClawDatabaseSync` 相同的 pragma 时显式传 `busyTimeoutMs: 30000`、`cacheSizeKiB: 65536`、`foreignKeys: true`（门面自身默认见 §4.1）。
+2. **句柄收敛**：主线程、worker 线程、子进程的所有读写/只读访问都经 §5.3 的 owner 单例，不直接打开 SQLite。
+3. **生命周期**：Open → readiness 以 `db.isOpen && db.syncStatus().healthy && !db.fenced` 为准；SIGTERM → 停写 → `flush()` → `close()` → 退出。
+4. **失败处理**：`ERR_SYNC_STALE` 在目标恢复后 `flush()` 清除；`ERR_FENCED` / `ERR_SYNC_WORKER_EXIT` 重启属主进程；`SQLITE_IOERR_DATA` 停止服务该库并从 durable 恢复。
+5. **验证命令与证据（已在本仓库通过）**：
+   - `cd drivers/ts-sqlite && npm run typecheck`：通过
+   - `node --test test/*.test.ts`：72 项，68 通过、4 跳过（需原生 `.so`）、0 失败
+   - `node bench/incremental-sync-stability.ts --out bench/results/incremental-stability-local.json`：14/14；k3s `/hot`、`/pvc` 记录各 14/14
+   - 性能模式证据：`bench/results/metrics-overhead-{before,after}.json`（[`validation-report.md`](validation-report.md) §21.2）
+   - 尚未验证：形态 C、形态 A 嵌入门面的跨进程 handle broker。形态 B 已验证，见 §1.3。
+
+### 1.3 形态 B 落地：原生 Rust 发布 sidecar（已验证）
+
+```text
+Pod (replicas=1, strategy=Recreate)
+├─ 应用容器（容器 PID 1，如 OpenClaw Gateway，普通 SQLite）
+│   └─ 直接写 /hot/state/.../openclaw-agent.sqlite（+ -wal/-shm），可多句柄/多线程
+├─ netvfs-sidecar 容器（容器 PID 1，Rust，PVC 唯一写者）
+│   ├─ 租约属主（owner.json + leases/claim-<epoch>），每 max(200, ttl/3) ms 续期
+│   ├─ 默认每 20 ms tick：WAL 捕获 → staged 页 → patch journal → snapshot.db → state.json → prune
+│   └─ 控制面：unix:/var/run/nv/sidecar.sock（或 tcp:127.0.0.1:<port>）— status/flush/pause/resume/stop
+├─ /hot     （emptyDir，应用与 sidecar 共享）：本地热库 + -wal/-shm + 控制 socket 目录
+└─ /pvc     （PVC/NFS，只挂 sidecar）        ：durableDir（snapshot.db、patches/、state.json、policy.json、owner.json、leases/）
+```
+
+最小落地步骤：
+
+1. **停应用后 checkpoint 并 seed**：`netvfs-sidecar seed --snapshot /hot/state/agents/main/agent/openclaw-agent.sqlite --durable-dir /pvc/agent-durable --page-size 4096`。`seed` 复制为 `snapshot.db`，写 `state.json`（`seq=0`）与 `policy.json`；源库存在非空 `-wal` 时告警。
+2. **启动 sidecar**（先于应用；或在应用已写之后启动，sidecar 会从现有 WAL 补采）：`netvfs-sidecar run --durable-dir /pvc/agent-durable --wal-path /hot/state/agents/main/agent/openclaw-agent.sqlite-wal --control unix:/var/run/nv/sidecar.sock --ttl-ms 10000 --tick-interval-ms 20 --flush-interval-ms 100`。sidecar 先恢复未完成 patch，再获取租约、启动控制面，stdout 打印 `control_listening <endpoint>`，stderr 输出 JSON 事件。
+3. **运行应用**：应用用普通 SQLite 写本地热库，不打开 PVC 文件。
+4. **运维与探针**：`netvfs-sidecar ctl --control unix:/var/run/nv/sidecar.sock --expect-unfenced status`（仅 `ok=true` 且 `fenced!=true` 退出 0）、`... flush` 强制发布屏障、`... stop` 刷新并释放租约。`status` 返回 `state.seq/db_size`、`fenced`/`fenced_reason`、`staged_*`、`counters`、`policy`、`wal_bytes`、`lease.epoch/expires_at_ms`。
+5. **冷恢复**：停应用 → `netvfs-sidecar ctl ... stop`（或确认 sidecar 已停）→ `netvfs-sidecar restore --durable-dir /pvc/agent-durable --target /hot/state/agents/main/agent/openclaw-agent.sqlite`（先重放未完成 patch，校验大小/文件头，原子复制 `snapshot.db`，删除残留 `-wal`/`-shm` 并释放租约）→ 启动应用。`emptyDir` 重建后也可从可信快照重新 `seed`（`seq` 归零）。
+
+Kubernetes 示意（完整清单与探针写法见 [`sidecar/README.zh-CN.md`](../../sidecar/README.zh-CN.md)）：
+
+```yaml
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  template:
+    spec:
+      terminationGracePeriodSeconds: 30          # ≥ 租约 ttl(10s) + flush 余量
+      containers:
+        - name: app                              # 普通 SQLite 写 /hot，不挂 PVC
+          volumeMounts: [{ name: hot, mountPath: /hot }]
+        - name: netvfs-sidecar                   # 也可用 K8s 1.29+ 原生 sidecar（initContainer + restartPolicy: Always）
+          args:
+            - run
+            - --durable-dir=/pvc/agent-durable
+            - --wal-path=/hot/state/agents/main/agent/openclaw-agent.sqlite-wal
+            - --control=unix:/var/run/nv/sidecar.sock
+            - --ttl-ms=10000 --tick-interval-ms=20 --flush-interval-ms=100
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: "500m", memory: 256Mi }
+          volumeMounts:
+            - { name: hot, mountPath: /hot }
+            - { name: hot-ctl, mountPath: /var/run/nv }   # emptyDir medium: Memory，sizeLimit 4Mi（socket）
+            - { name: durable, mountPath: /pvc }
+          livenessProbe:
+            exec: { command: ["/usr/local/bin/netvfs-sidecar", "ctl", "--control=unix:/var/run/nv/sidecar.sock", "--expect-unfenced", "--timeout-ms=2000", "status"] }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec: { command: ["/usr/local/bin/netvfs-sidecar", "ctl", "--control=unix:/var/run/nv/sidecar.sock", "stop"] }
+      volumes:
+        - name: hot
+          emptyDir: { sizeLimit: 512Mi }          # ≥ 本地库 + WAL 余量
+        - name: hot-ctl
+          emptyDir: { medium: Memory, sizeLimit: 4Mi }
+        - name: durable
+          persistentVolumeClaim: { claimName: openclaw-durable-pvc }
+```
+
+sidecar 资源声明典型值（默认策略 `max_delta_bytes=1 MiB`、`max_delta_pages=256`）：
+
+| 资源 | Request | Limit | 依据 |
+|---|---|---|---|
+| CPU | `50m` | `500m` | 大部分时间空闲；突发来自页合并/编码与 flush 时的 NFS `fsync` |
+| 内存 | `64Mi` | `256Mi` | 二进制约 1 MiB；staged 帧/页按 flush 有界。上调 `--max-bytes` 时限制按 ≥ 4× `max_delta_bytes` + 64 MiB 估算（如 16 MiB delta → 512 MiB） |
+| 临时存储 | — | `4Mi`（内存 emptyDir） | sidecar 本地只写控制 socket |
+| PVC 容量 | — | ≥ 实时库 × 2.2 | 稳态 ≈ 实时库 + 最新 patch；`seed` 在同目录写临时副本，需约 2× 瞬时空间（421 MB 库 → 约 843 MB） |
+
+形态 B 要点与限制：
+
+- 只有 sidecar 写 `durableDir`；应用不挂载也不写 PVC。`replicas: 1` + `Recreate` 仍适用于 Pod。
+- 不需要 `shareProcessNamespace`，sidecar 是自身容器的 PID 1。应用不会收到 fence/stall 异常，需用 `ctl status`、告警（`fenced`、`wal_bytes`、`counters`）与存活/就绪探针；`local_storage_limit_bytes` 仅记录不强制，应限制应用 `emptyDir`。
+- sidecar 无 SIGTERM 处理器，需在 `preStop` 调 `ctl stop`；否则租约在 `ttl`（10 s）后过期，新 sidecar 需再等 `ttl + 2000 ms`。容器重启会改变 `pid_ns`，旧租约不会被立即回收。
+- WAL 捕获要求 sidecar 在 SQLite checkpoint/截断 WAL 之前处于运行状态。WAL 游标在内存中；重启会重扫当前 WAL，但 sidecar 停机期间的 WAL 重置会丢失已 checkpoint 掉的帧。Unix 上 sidecar 在 tick 之间保持 `-wal` 文件描述符打开：最后一个 SQLite 连接关闭、checkpoint 并 unlink `-wal`（Node 退出路径）时，sidecar 从已 unlink 的 inode 读完剩余已提交帧再切换新 WAL；新 WAL salt 不同按 chain reset 处理。非 Unix 平台按 tick 重开文件，两次 tick 间被删除的帧可能丢失。
+- `restore` 必须在应用停止时执行，不能对存活数据库执行。
+- 验证：Ubuntu 24.04（rustc 1.98.0）Rust 测试 45/45；MSRV 1.71.0 用 vendored 依赖完成构建与全部测试；Windows（rustc 1.94.0）39/39；`sidecar/Dockerfile` 在 Ubuntu Docker 29.6.1 构建成功并冒烟 `--version`（镜像 115 MB）；Node 24 互通（`sidecar/test/node-interop.ts`）验证 5 次提交 / `patch-00000005.dsp` / 租约释放；k3s 上真实 OpenClaw 2026.10.9（agent 库 421,224,448 B）seed 1.6 s，WS `health`/`sessions.list`/`chat.history` 正常，`chat.send` 追加消息落库，发布 8 个 patch（`seq=8`），`restore` 1.7 s 且 SHA-256 一致，Gateway 从恢复后的本地库重启后 WS 探针仍返回两条消息（[`validation-report.md`](validation-report.md) §22、`examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`）。该 e2e 只同步 agent 库，state 库留在本地 `/hot`；实验环境没有模型凭据（user 消息落库、无 assistant 回复）；未覆盖持续 turn 负载与掉电。
+
+## 2. 前提限制（部署前逐项确认）
+
+下表按形态 A（应用进程持有租约）编写；形态 B 的对应关系：
+
+- **#1** 适用于 `durableDir`：只有 sidecar 写 PVC；Pod 仍要求 `replicas: 1` + `Recreate`。
+- **#2** 适用于 sidecar 容器主进程（`owner.json` 记录 sidecar 容器内 PID 1）；应用不是租约属主。
+- **#3** 仅适用于形态 A facade。形态 B 中应用在本地卷上使用普通 SQLite；sidecar 在应用运行期间不打开本地库（只有 `restore` 在应用停止时打开）。
+- **#4** 同时适用于应用（优雅停止自己的本地库）与 sidecar（`preStop` 调 `ctl stop`，或等待租约过期）。
+- **#5**、**#6** 对 sidecar 进程与租约原样适用。
+- **#7** 本地存储预算由形态 A 驱动强制；形态 B 的 sidecar 只记录 `local_storage_limit_bytes` 并上报 `staged_bytes`/`wal_bytes`，应限制应用 `emptyDir` 并监控这些计数。
+- **#8**（写门禁/看门狗）适用于形态 A；形态 B 没有进程内写门禁，需监控 `ctl status`（`fenced`、counters）并使用 §1.3 探针。
+
+| # | 前提 | 说明与违反后的表现 |
+|---|---|---|
+| 1 | 单写者 Pod | `replicas: 1` + `strategy: Recreate`；禁止 CronJob、doctor、CLI、sidecar、其它容器写同一 `durableDir`/`localPath`。第二个写者会得到 `ERR_LEASE_HELD`（同进程域且旧 PID 存活），或等待旧租约到期后接管。 |
+| 2 | 属主进程即容器主进程（PID 1） | 服务自身必须以主进程启动（exec 形式 entrypoint，不要让 shell wrapper 吞掉 SIGTERM）。容器内 `owner.json` 的 `pid` 为 `1`。 |
+| 3 | 进程内单实例 + 句柄复用 | 每个 `(localPath, durableDir)` 只创建一个 facade 实例；读写、只读、worker 线程、子进程都经它代理（`prepare/exec` 或 IPC/RPC）。直接在子进程/其它线程 `new DatabaseSync(localPath)` 会与 restore 竞争并触发 `quick_check`/`disk I/O error`（真实 OpenClaw 的根因）。只读连接还必须允许持有非空 WAL，否则 clean-close 对齐标记会被判失效并反复全量恢复。 |
+| 4 | 进程生命周期与优雅退出 | PID 1 捕获 SIGTERM/SIGINT：停止接收新写 → 等待在途事务 → `flush()` + `close()`（发布 pending patch、释放 `owner.json`、停止心跳与发布 worker）→ 退出。建议 `terminationGracePeriodSeconds ≥ 30`（默认租约 TTL 10 s + 发布余量）。 |
+| 5 | 阻塞边界 | NFS 系统调用在 PID 1 内进入不可中断挂起时，主线程、心跳 worker、发布 worker 都无法续期/发布；租约到期后写入口以 `ERR_FENCED` 拒绝。必须配合 liveness 探针触发 Pod 重启，并使用 `hard,timeo=600,retrans=2` 等有界 NFS 挂载选项。 |
+| 6 | 租约回收语义 | `owner.json` 记录 `hostname`/`pid`/`boot_id`/`pid_ns`。同一进程域内只有 PID 1 本人持有租约，容器内 PID 1 不复活；Pod/容器重建后 `hostname` 或 `pid_ns` 变化，新进程不会立即回收旧租约，而是等待旧租约到期（`leaseWaitMs` 默认 `leaseTtlMs + 2000`），或在确认旧 Pod 已终止后显式 `takeover: true`。使用 `shareProcessNamespace: true` 时不要混布写 sidecar。 |
+| 7 | 本地盘与预算 | `localPath` 放 Pod 本地卷（`emptyDir`），`durableDir` 放 PVC/NFS。默认 `local_storage_limit_bytes=64 MiB`，压力达高水位会触发 checkpoint/背压，耗尽抛 `ERR_LOCAL_STORAGE_LIMIT`；大库或大事务需调大 policy 或分批提交。 |
+| 8 | 失败封闭与恢复 | 默认 `syncStallTimeoutMs=30000`：超过阈值后写入口抛 `ERR_SYNC_STALE` 并触发一次 `onSyncError`，读仍可用；目标恢复后 `flush()` 成功会清除 stall。`ERR_FENCED` 不能原地重试，必须重启属主进程/实例重新获取租约。 |
+| 9 | 当前未实现的能力 | 形态 C（SQLite owner/broker sidecar）；形态 A 的跨线程/跨进程 handle broker（P0，见 [`extension-capabilities.md`](extension-capabilities.md) §3）；多写者；把 `DeltaStreamDatabase` 的上传迁出主线程（其 delta 上传仍依赖主线程 metrics/manifest）；形态 B 的自动 SIGTERM 处理与应用侧 fence 反馈。 |
+
+## 3. 拓扑与文件 Schema
+
+下方为形态 A 拓扑；形态 B 拓扑见 §1.3。两种形态共用同一套 `durableDir` 文件 schema。
+
+```text
+Pod (replicas=1, strategy=Recreate)
+├─ PID 1  owner process (服务主进程，如 OpenClaw Gateway / node service)
+│   ├─ main thread      : facade 实例（sync 或 async API）
+│   ├─ heartbeat thread : LeaseHeartbeat，每 max(100ms, ttl/3) 续期 owner.json
+│   ├─ publisher thread : WAL 捕获 → patch journal → snapshot.db → state.json → prune
+│   └─ 其它线程/子进程   : 经 MessagePort/IPC 把 DB 调用路由到 main owner，不直接打开 SQLite
+├─ /hot  (emptyDir)     : localPath 热库（WAL+NORMAL）+ -wal/-shm + 对齐标记
+└─ /pvc  (PVC / NFS)    : durableDir
+    ├─ snapshot.db                单文件物化 SQLite 快照
+    ├─ patches/patch-NNNNNNNN.dsp 页增量（DSDELTA1 + IEEE CRC-32 尾校验）
+    ├─ state.json                 当前发布序列与库大小
+    ├─ policy.json                策略快照（含自适应批处理）
+    ├─ owner.json                 当前租约与 fencing 属主
+    └─ leases/claim-<epoch>       纪元声明（防并发接管）
+```
+
+### 3.1 `state.json`（publisher 每次发布原子推进）
+
+```json
+{
+  "seq": 12,
+  "db_size": 7340032,
+  "page_size": 4096,
+  "updated_at": "2026-12-24T02:00:00.000Z"
+}
+```
+
+### 3.2 `owner.json`（租约 / fencing）
+
+```json
+{
+  "token": "8b0e4d2c-7a1f-4d0e-9f4b-2c1a6e8d9f00",
+  "epoch": 17,
+  "hostname": "openclaw-0",
+  "pid": 1,
+  "boot_id": "0f6c9a1e-...",
+  "pid_ns": "pid:[4026539999]",
+  "acquired_at_ms": 1798000000000,
+  "expires_at_ms": 1798000010000,
+  "ttl_ms": 10000
+}
+```
+
+`boot_id`/`pid_ns` 在 Linux 上自动采集；同进程域内 PID 已退出时可立即回收，跨 Pod/容器只按过期时间（或显式 `takeover`）接管。
+
+### 3.3 `policy.json`
+
+```json
+{
+  "schema": 1,
+  "updated_at": "2026-12-24T02:00:00.000Z",
+  "reason": "startup",
+  "policy": {
+    "version": 1,
+    "delta_flush_interval_ms": 100,
+    "max_delta_bytes": 1048576,
+    "max_delta_pages": 256,
+    "local_storage_limit_bytes": 67108864,
+    "local_high_water_ratio": 0.8,
+    "local_low_water_ratio": 0.5
+  }
+}
+```
+
+`policy` 的完整字段见 `drivers/ts-sqlite/src/deltastream/types.ts` 的 `PolicyConfig` / `DEFAULT_POLICY`；启动时按 `DEFAULT_POLICY ← 持久化 policy.json ← 调用方 opts.policy` 合并，运行时可通过 `updatePolicy()` 更新并同步给发布 worker。
+
+### 3.4 本地文件
+
+- `localPath`：本地热库，`WAL + NORMAL`，另有 `-wal` / `-shm`。
+- `.<basename>.netvfs-align.json`：干净 `close()` 后写入的对齐标记（`schema: 1`，记录 durable `state`/`snapshot` stat 与 local stat）；下次打开校验 durable 未变化、无 pending patch、本地无未 checkpoint 的 WAL/journal 时跳过整库拷贝与 `quick_check`。任何变化、fence 或崩溃都会回退完整恢复。
+
+## 4. 接入配置 Schema
+
+### 4.1 驱动选项（推荐封装为服务的 `incrementalSync` 配置块）
+
+```ts
+interface IncrementalSyncPodConfig {
+  localPath: string;            // 必填：/hot/.../hot.db（emptyDir）
+  durableDir: string;           // 必填：/pvc/.../state（PVC/NFS）
+  leaseTtlMs?: number;          // 默认 10000（最小 1000）
+  leaseWaitMs?: number;         // 默认 leaseTtlMs + 2000；0 表示立即失败
+  takeover?: boolean;           // 默认 false；仅在确认旧 Pod 已终止的受控切换时 true
+  leaseToken?: string;          // 默认随机 UUID
+  autoStart?: boolean;          // 默认 true（发布 worker 自动 tick）
+  tickIntervalMs?: number;      // 默认 20
+  verifyRestore?: boolean;      // 默认 true（恢复后 PRAGMA quick_check）
+  syncStallTimeoutMs?: number;  // 默认 30000；0 关闭看门狗
+  onSyncError?: (err: SyncStaleError, status: SyncHealthSnapshot) => void;
+  fastLocalPath?: boolean;      // durableDir 为本地 POSIX 时仍走 snapshot-apply 路径
+  busyTimeoutMs?: number;       // 默认 30000
+  cacheSizeKiB?: number;        // 门面默认 16384；对齐 openOpenClawDatabaseSync 时显式传 65536
+  foreignKeys?: boolean;        // 缺省不设置（SQLite 默认 OFF）；对齐 OpenClaw 适配器时显式传 true
+  runtimeOps?: false | { enabled?: boolean; dbPath?: string; dbName?: string; traceId?: string; exportPath?: string | null; flushThreshold?: number }; // 默认开启（写本地 runtime-ops.db）；性能模式建议 false
+  metrics?: boolean | SqliteMetricsOptions; // 默认 false
+  policy?: Partial<PolicyConfig>;
+}
+```
+
+### 4.2 环境变量映射示例
+
+```json
+{
+  "incrementalSync": {
+    "localPath": "/hot/state/hot.db",
+    "durableDir": "/pvc/incremental-state",
+    "leaseTtlMs": 10000,
+    "leaseWaitMs": 12000,
+    "syncStallTimeoutMs": 30000,
+    "verifyRestore": true,
+    "runtimeOps": false,
+    "metrics": false,
+    "policy": {
+      "delta_flush_interval_ms": 100,
+      "max_delta_pages": 256,
+      "max_delta_bytes": 1048576,
+      "local_storage_limit_bytes": 67108864
+    }
+  }
+}
+```
+
+### 4.3 Pod 部署约束（Kubernetes）
+
+```yaml
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  template:
+    spec:
+      terminationGracePeriodSeconds: 30   # ≥ ttl + flush/close 余量
+      # 不要设置 shareProcessNamespace 混布写 sidecar
+      containers:
+        - name: service
+          # 必须 exec 形式直接启动服务，使服务成为 PID 1 并收到 SIGTERM
+          command: ["node", "service.mjs"]
+          env:
+            - { name: LOCAL_PATH, value: /hot/state/hot.db }
+            - { name: DURABLE_DIR, value: /pvc/incremental-state }
+            - { name: SYNC_STALL_TIMEOUT_MS, value: "30000" }
+          volumeMounts:
+            - { name: hot, mountPath: /hot }
+            - { name: durable, mountPath: /pvc }
+          readinessProbe:
+            httpGet: { path: /healthz/ready, port: 8080 }   # 只读内存状态，不打开 SQLite/durable 文件
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: { path: /healthz/live, port: 8080 }
+            periodSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - { name: hot, emptyDir: {} }
+        - name: durable
+          persistentVolumeClaim: { claimName: durable-pvc }
+```
+
+探针约定：`/healthz/ready` 检查 `db.isOpen && db.syncStatus().healthy && !db.fenced`；`/healthz/live` 检查心跳未丢失（`db.stats()` 的 `lastError`/`fenced`/`sync.stalled`）与事件循环活性。探针**不要**自己打开 SQLite 或读取 durable 文件。形态 B 的 Pod 配置（sidecar 挂 PVC、应用只挂 `/hot`、`ctl` 探针与 `preStop`）见 §1.3 与 [`sidecar/README.zh-CN.md`](../../sidecar/README.zh-CN.md)。
+
+## 5. 接入 API 形态
+
+### 5.1 OpenClaw 同步适配（DatabaseSync 兼容）
+
+```ts
+import { openOpenClawSnapshotApplyDatabaseSync } from "sqlite-netvfs-driver";
+
+const db = openOpenClawSnapshotApplyDatabaseSync(
+  "/hot/state/hot.db",
+  "/pvc/incremental-state",
+  {
+    leaseTtlMs: 10000,
+    syncStallTimeoutMs: 30000,
+    onSyncError(err, status) { markNotReady(err, status); },
+    policy: { max_delta_pages: 256, max_delta_bytes: 1 << 20 },
+  },
+);
+```
+
+- 兼容同步 `prepare()/exec()` 与语句 `run()/get()/all()/iterate()`；
+- 公开生命周期/观测：`flush()`、`getState()`、`stats()`、`syncStatus()`、`assertSyncHealthy()`、`updatePolicy()`、`metricsSnapshot()`、`close()`；
+- 同一进程内按 `(resolve(localPath), resolve(durableDir))` 建单例注册表，其它 worker 线程/子进程经 IPC 调用该单例，**不得**各自 open。
+
+### 5.2 服务端异步适配（事务/批量写）
+
+```ts
+import { openSnapshotApplyDatabase } from "sqlite-netvfs-driver";
+
+const db = await openSnapshotApplyDatabase({
+  localPath: "/hot/state/hot.db",
+  durableDir: "/pvc/incremental-state",
+  leaseTtlMs: 10000,
+  syncStallTimeoutMs: 30000,
+});
+await db.write((tx) => tx.run("INSERT INTO messages(...) VALUES(...)", payload), {
+  op_group: "turn_write",
+  op_name: "insert_message",
+});
+await db.flush();   // 强制发布并在失败时抛 ERR_FENCED/ERR_SYNC_STALE
+await db.close();   // 停止 worker、释放租约；PID 1 的 SIGTERM 处理器里调用
+```
+
+### 5.3 单写者句柄代理模式（多线程/子进程服务必须遵守）
+
+```ts
+// owner 进程（PID 1）内：每个 durable 目录只有一个实例
+const owners = new Map<string, SnapshotApplySyncDatabase>();
+export function ownerFor(cfg: IncrementalSyncPodConfig) {
+  const key = `${path.resolve(cfg.localPath)}|${path.resolve(cfg.durableDir)}`;
+  let db = owners.get(key);
+  if (!db || !db.isOpen) {
+    db = openSnapshotApplyDatabaseSync(cfg);
+    owners.set(key, db);
+  }
+  return db;
+}
+
+// worker_threads / child_process：只转发请求，不直接打开 SQLite
+// port.on("message", ({ sql, args, method }) => reply(ownerFor(cfg)[method](sql, ...args)));
+```
+
+### 5.4 生命周期序列
+
+1. **Open**：`acquireLease()`（`owner.json` + `leases/claim-<epoch>`）→ 启动 `LeaseHeartbeat` → 恢复/校验本地热库（可能执行 pending patch 重放或整库拷贝）→ 启动发布 worker 与看门狗。
+2. **Ready**：Open 返回且 `syncStatus().healthy === true`、`!fenced`。
+3. **Steady**：业务经 facade 读写；发布 worker 持续捕获 WAL 并发布；`flush()` 用于显式屏障；监控 `stats()` / `syncStatus()` / `getState().seq`。
+4. **降级/失败**：`onSyncError` 触发时置 NotReady；写请求按错误码拒绝；恢复目标后 `flush()` 清除 stall；`ERR_FENCED` 必须重启属主进程。
+5. **Shutdown**：停止接新写 → 等待在途事务 → `close()`（发布 + 停 worker + 释放租约）→ 退出；在 `terminationGracePeriodSeconds` 内完成。
+
+### 5.5 错误与健康语义
+
+| 错误码 / 字段 | 触发位置 | 含义 | 处理 |
+|---|---|---|---|
+| `ERR_LEASE_HELD` | open / acquire | 另一个活写者持有租约 | 等待旧 Pod 终止；确认无写者后才可用 `takeover: true` |
+| `ERR_FENCED`（`reason`: `owner_changed` / `lease_expired` / `owner_missing` / `renew_failed` / `fenced`） | 写入口 / flush | 租约丢失或被抢占 | 停止写入并重启属主进程；不要绕过重试 |
+| `ERR_SYNC_STALE` | 写入口（看门狗阈值） | 增量发布停滞超过 `syncStallTimeoutMs` | 修复 durable 目标后 `flush()` 恢复；探针置 NotReady |
+| `ERR_LOCAL_STORAGE_LIMIT` | 写入口 | 本地热库+WAL+staged 超过预算 | 触发 checkpoint/flush，或调大 `local_storage_limit_bytes` / 分批提交 |
+| `ERR_SYNC_WORKER_EXIT` / `ERR_PUBLISHER_COMMAND` | `flush()` / 命令 | 发布 worker 异常退出 | 重启属主进程 |
+| `SQLITE_IOERR_DATA` | 读（netvfs `page_checksum=1`） | 页校验 CRC32C 不匹配 | 隔离/从 durable 恢复，勿继续服务该库 |
+| `stats().fenced` / `sync.stalled` / `sync.pendingMs` | 观测 | fencing / 停滞 / 未同步时长 | 映射到 readiness 与告警 |
+
+## 6. 与 OpenClaw 的当前边界
+
+- **已验证**：单进程属主形态的 OpenClaw 形态负载（同步/异步 facade、崩溃恢复、租约、watchdog、发布 worker）通过驱动测试与稳定性 harness；真实 OpenClaw 二进制在原生 SQLite（本地 XFS / NFSv4.2 PVC）下通过 WS `health`、`sessions.list`、`chat.history` 与冷重启（[`validation-report.md`](validation-report.md) §18）。形态 B 下未修改的真实 OpenClaw `2026.10.9` Gateway 在本地 `/hot` agent 库上运行、Rust sidecar 发布到 NFS PVC：`chat.send` 追加前后 WS 探针均通过（`chat.history` 两条 user 消息），sidecar 达到 `seq=8`、写入 8 个 patch（清理 7 个），`restore` + Gateway 重启后 WS 探针仍返回两条消息（[`validation-report.md`](validation-report.md) §22、`examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`）。范围：同步的是 agent 库，较小的 state 库留在本地 `/hot`；实验环境无模型凭据（user 消息落库、无 assistant 回复）；未测持续 turn 负载与掉电。
+- **未通过**：真实 OpenClaw 通过 preload 直接嵌入 SnapshotApply 仍失败（§18.3），原因是它同时从多个 worker 线程/子进程各自打开 state 库、并保持只读 `DatabaseSync` 连接。形态 B 通过让应用继续用普通 SQLite 绕开了这一点；形态 A 的嵌入接入仍需先满足 §2 第 3 条：实现进程级 handle broker / 只读代理（[`extension-capabilities.md`](extension-capabilities.md) §3 P0），或把 OpenClaw 的所有 DB 访问统一改经属主进程 IPC。形态 B 目前没有应用侧 fence 门禁，也不替代形态 A 的 handle broker 工作。
+
+## 7. 参考
+
+- [`sidecar/README.zh-CN.md`](../../sidecar/README.zh-CN.md)：Rust 发布 sidecar（形态 B）协议、CLI、控制面、Kubernetes 清单、资源声明与限制
+- [`sidecar/README.md`](../../sidecar/README.md)：英文说明
+- [`drivers/ts-sqlite/README.zh-CN.md`](../../drivers/ts-sqlite/README.zh-CN.md)：facade API、测试矩阵与限制
+- [`extension-capabilities.md`](extension-capabilities.md) §3：多句柄单写者 P0 缺口与后续能力
+- [`validation-report.md`](validation-report.md) §18–§22：真实 OpenClaw、稳定性、worker、性能与 sidecar 端到端验证
+- `examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`：sidecar + OpenClaw k3s e2e 证据（WS 探针、发布计数、恢复哈希）

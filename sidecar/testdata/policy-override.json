@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-24T02:00:00.000Z",
+  "reason": "fixture",
+  "policy": {
+    "version": 1,
+    "delta_flush_interval_ms": 25,
+    "max_delta_bytes": 65536,
+    "max_delta_pages": 4,
+    "local_storage_limit_bytes": 1048576
+  }
+}

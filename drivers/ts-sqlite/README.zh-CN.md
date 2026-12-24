@@ -116,7 +116,7 @@ console.log(sdbSync.runtimeOpsRootCause("query_recent_sessions"));
 sdbSync.close();
 ```
 
-`SnapshotApplyDatabase` / `SnapshotApplySyncDatabase` 的持久化布局：`snapshot.db`（单文件物化 SQLite 快照）、`patches/patch-NNNNNNNN.dsp`（页 delta + CRC）、`state.json`（`{ seq, db_size, page_size, updated_at }`）、`policy.json`，以及单写者租约 `owner.json`/`leases/`。当 `durableDir` 为本地 POSIX 文件系统时，默认直写模式不创建任何辅助文件：由 SQLite 直接以 WAL 写入 `durableDir/snapshot.db`，`localPath` 不被使用。冷启动先幂等重放 `seq > state.seq` 的 pending patch，再把 `snapshot.db` 拷贝到 `localPath` 并执行 `PRAGMA quick_check`。`localPath` 已是普通文件时原地覆盖以保持 `dev/ino` 不变（`restoreInfo.local_identity_preserved`），文件缺失或原地覆盖失败时回退为原子替换。干净 `close()` 会在 `localPath` 同目录写入对齐标记（`.<basename>.netvfs-align.json`，见 `localAlignMarkerPath`）；下次打开校验标记与 durable `state.json`、快照 stat、本地文件 stat 一致后消费标记，跳过整库拷贝与 `PRAGMA quick_check`（`restoreInfo.restore_skipped: true`、`bytes: 0`）。本地文件变化、durable 被其他 Pod 发布、存在 pending patch、WAL/journal 非空、fence 或崩溃时都会回退完整恢复。租约记录 `boot_id`/`pid_ns`：同 host/boot/PID 命名空间的死进程立即接管，其他 Pod 的租约在 `leaseWaitMs` 内等待到期后再接管，否则抛 `ERR_LEASE_HELD`；损坏的 `owner.json` 视为缺失，旧 writer 在下次 flush 时被 fence（`ERR_FENCED`）。`write()`/`read()` 支持可选的 `SnapshotApplyOpMeta`（`phase`、`op_group`、`op_name`、`sql_text`），让运行时统计与查询计划带上调用方语义。同步门面在构造函数内完成冷恢复与 `quick_check`，并由主线程后台定时器应用 patch（`flush()`/`close()` 强制触发）；完全不让出事件循环的循环会把 patch 推迟到 flush，若要去除事件循环阻塞需改用 worker thread/sidecar。
+`SnapshotApplyDatabase` / `SnapshotApplySyncDatabase` 的持久化布局：`snapshot.db`（单文件物化 SQLite 快照）、`patches/patch-NNNNNNNN.dsp`（页 delta + CRC）、`state.json`（`{ seq, db_size, page_size, updated_at }`）、`policy.json`，以及单写者租约 `owner.json`/`leases/`。当 `durableDir` 为本地 POSIX 文件系统时，默认直写模式不创建任何辅助文件：由 SQLite 直接以 WAL 写入 `durableDir/snapshot.db`，`localPath` 不被使用。冷启动先幂等重放 `seq > state.seq` 的 pending patch，再把 `snapshot.db` 拷贝到 `localPath` 并执行 `PRAGMA quick_check`。`localPath` 已是普通文件时原地覆盖以保持 `dev/ino` 不变（`restoreInfo.local_identity_preserved`），文件缺失或原地覆盖失败时回退为原子替换。干净 `close()` 会在 `localPath` 同目录写入对齐标记（`.<basename>.netvfs-align.json`，见 `localAlignMarkerPath`）；下次打开校验标记与 durable `state.json`、快照 stat、本地文件 stat 一致后消费标记，跳过整库拷贝与 `PRAGMA quick_check`（`restoreInfo.restore_skipped: true`、`bytes: 0`）。本地文件变化、durable 被其他 Pod 发布、存在 pending patch、WAL/journal 非空、fence 或崩溃时都会回退完整恢复。租约记录 `boot_id`/`pid_ns`：同 host/boot/PID 命名空间的死进程立即接管，其他 Pod 的租约在 `leaseWaitMs` 内等待到期后再接管，否则抛 `ERR_LEASE_HELD`；损坏的 `owner.json` 视为缺失，旧 writer 在下次 flush 时被 fence（`ERR_FENCED`）。`write()`/`read()` 支持可选的 `SnapshotApplyOpMeta`（`phase`、`op_group`、`op_name`、`sql_text`），让运行时统计与查询计划带上调用方语义。两个门面在 snapshot-apply 路径下都由共享 `PublisherWorkerHost` 的独立 worker 线程执行 WAL 捕获与 patch 发布（`snapshot-publisher-host.ts` + `snapshot-publisher-worker.ts`）：主线程在写入口、`flush()`、`checkpointLocal()`、`getState()`、`stats()` 等位置通过 `SharedArrayBuffer` + `Atomics` 同步状态，`flush()` 发送 `FLUSH` 命令并等待 ACK，`checkpointLocal()` 先 flush 并 `PAUSE` worker、执行 `PRAGMA wal_checkpoint(TRUNCATE)` 后再 `RESUME`；主线程被同步代码阻塞时，已提交 WAL 帧仍由 worker 发布。`DeltaStreamDatabase` 的 delta 上传仍依赖主线程 metrics/manifest。
 
 ## 选项与 OpenClaw 策略
 
@@ -264,7 +264,61 @@ const snap = db.metricsSnapshot();             // cold_start / query / write / c
 db.resetMetrics();
 ```
 
-k3s worker 开销（`bench/metrics-overhead.ts --ops 20000 --rounds 5`，中位数，关闭 runtime-ops；`bench/results/metrics-overhead-k3s-nfsv4.json` / `-nfsv3.json`）：`metrics: true`（聚合 + 64 条 recent）约 **0.2–1.1 us/语句**。事务内插入的相对增幅最高（13.9–17.3%，绝对 +0.24–0.45 us），因为本地热库基线只有约 2.6 us；autocommit 写（12.8–13.0 us，受 WAL fsync 支配）增幅 1.5–7.8%。`recentLimit: 0`（仅聚合）把写开销降到约 +0.2–0.4 us。`metricsSnapshot()` 每次 6–14 us，应采样调用而非逐语句调用；`onEvent` 回调开销由调用方承担。关闭模式下语句路径只有一次布尔判断、无分配；开销发生在本地热连接上，与 NFS 协议无关。
+k3s worker 开销（`bench/metrics-overhead.ts --ops 20000 --rounds 5`，中位数，关闭 runtime-ops；`bench/results/metrics-overhead-k3s-nfsv4.json` / `-nfsv3.json`）：`metrics: true`（聚合 + 64 条 recent）约 **0.2–1.1 us/语句**。事务内插入的相对增幅最高（13.9–17.3%，绝对 +0.24–0.45 us），因为本地热库基线只有约 2.6 us；autocommit 写（12.8–13.0 us，受 WAL fsync 支配）增幅 1.5–7.8%。`recentLimit: 0`（仅聚合）把写开销降到约 +0.2–0.4 us。`metricsSnapshot()` 每次 6–14 us，应采样调用而非逐语句调用；`onEvent` 回调开销由调用方承担。同时关闭 `runtimeOps` 与 `metrics` 时，语句热路径跳过 `performance.now()`/`recordStatement` 并复用有界 SQL 分类缓存（见下文「热路径性能」）；开销发生在本地热连接上，与 NFS 协议无关。
+
+## 增量同步停滞看门狗
+
+`SnapshotApplyDatabase`、`SnapshotApplySyncDatabase`、`DeltaStreamDatabase`（含 `openOpenClawSnapshotApplyDatabaseSync`）都带增量同步看门狗：本地写入成功后记 pending；若超过 `syncStallTimeoutMs`（默认 `30000`，`0` 关闭）仍没有一次完整成功的持久化同步（patch/delta 发布 + state/manifest 推进），看门狗触发止损：
+
+- `onSyncError(error, status)` 只回调一次（回调抛错会被吞掉，不影响同步循环）；`error.code === "ERR_SYNC_STALE"`，带 `stalledMs`、`thresholdMs`、`lastError`、`pendingSinceMs`。
+- 之后所有写语句/写事务（含 `COMMIT`）在落本地库前抛 `SyncStaleError`（`ERR_SYNC_STALE`），读路径保持可用；同步失败（`tick`/发布/租约异常）也会计入 `lastError` 与失败次数，并在无 pending 时从失败时刻起计时。
+- 调 `flush()`（或下次后台 `tick` 完整同步成功）会清零 pending 与 stall，恢复写入；`syncStatus()`/`stats().sync` 返回 `enabled/healthy/stalled/pendingMs/lastSuccessAtMs/lastFailureAtMs/lastError/consecutiveFailures/stalls`，`assertSyncHealthy()` 可手动探活。`direct` 模式没有增量流，看门狗关闭。
+
+```ts
+const db = openOpenClawSnapshotApplyDatabaseSync("/hot/state.db", "/pvc/state", {
+  storageKind: "shared_network",
+  syncStallTimeoutMs: 30_000,
+  onSyncError: (err, status) => {
+    // 上报 OTel/Prom/告警；同时停止业务写入，避免数据损失窗口扩大
+    console.error(err.code, err.message, status.pendingMs);
+  },
+});
+```
+
+限制：阈值检查依赖主线程事件循环或写入口的 `assertSyncHealthy()`。SnapshotApply 两个门面的 WAL 捕获/patch 发布已迁到 worker 线程，但 `DeltaStreamDatabase` 的 delta 上传仍依赖主线程 metrics/manifest；如果 NFS `fsync`/`write` 本身卡住主线程或 worker，仍需进程级健康检查配合租约 fencing 重启。
+
+## 租约心跳 worker
+
+持久单写者租约由独立的 `worker_threads` worker（`src/deltastream/lease-heartbeat.ts` + `lease-heartbeat-worker.ts`）续期，在 `SnapshotApplyDatabase`、`SnapshotApplySyncDatabase`、`DeltaStreamDatabase`（异步与同步路径）`acquireLease()` 之后立即启动；默认每 `max(100, ttl/3)` ms 续期一次，不依赖主线程定时器/事件循环。
+
+原因：繁忙的同步 Gateway 负载下，旧的主线程续期 tick 可能被饿死超过租约 TTL，导致健康的写者把自己 fence 掉。主线程被 JavaScript、同步 SQLite 或同步文件操作阻塞时，worker 仍可继续续期。
+
+- 控制与状态放在共享 `SharedArrayBuffer`（`STOP`、`DONE`、`LOST`、`LOST_REASON`）。写入口（`write()`、同步 SQL/`COMMIT` 路径、`ensureCapacityForWrite()`）在修改本地库前调用 `assertLeaseForWrite()`：先检查 `fenced`，再用 `Atomics.load` 直接读 `LOST`（不依赖事件循环），必要时内联续期。
+- 租约确实丢失时（worker 报告 `owner_missing`、`owner_changed`、`lease_expired`），下一次写立即以 `ERR_FENCED`（带 `reason`）拒绝，且不修改本地库；`onLost` 回调同时置 `fenced`、记录 `lastError`、标记看门狗失败。
+- `close()` 先停定时器，最终 flush/发布期间保持心跳；在 `finally` 中要求 worker 停止并最多等待 2 s（`Atomics.wait` 等 `DONE`）。只有 worker 确认停止后才释放 `owner.json`，否则宁可让旧租约自然过期，避免释放后又把 `owner.json` 写回来。
+- 若 `worker_threads` 无法同步启动，退回到既有 `tick`/`flush`/写路径的主线程续期检查。
+
+限制：如果 NFS 系统调用本身处于不可中断挂起，主线程和 worker 都无法完成续期；租约过期后 fencing 拒绝写入，需配合进程级健康检查与 Pod 重启策略。打开期间每 `ttl/3` 会增加一次小文件 `owner.json` 原子写 + fsync（默认 TTL 为 10 s）。
+
+## 发布 worker（SnapshotApply WAL 捕获与 patch 发布）
+
+`SnapshotApplyDatabase` 与 `SnapshotApplySyncDatabase` 在 snapshot-apply 路径下共用 `PublisherWorkerHost`（`src/deltastream/snapshot-publisher-host.ts`），由 `snapshot-publisher-worker.ts` 在独立 `worker_threads` 线程执行 WAL 帧捕获、页合并、patch journal 原子写、`snapshot.db` 页应用、`state.json` 推进、patch 清理与 usage 统计。控制块与计数放在 `SharedArrayBuffer`，通过 `Atomics` 传命令/ACK（`FLUSH`/`PAUSE`/`RESUME`/`STOP`）、写入代数（`SP_WRITE_GEN`/`SP_SYNCED_GEN`）、fenced/错误状态与背压标志，不依赖事件循环；telemetry 通过 `MessageChannel` 合并到 metrics/runtime-ops。
+
+- 主线程写入口同步 worker 状态后再做租约/看门狗/背压检查；`write()` 提交后递增写入代数，worker 仅在已同步代数覆盖已提交写入时报告成功。
+- worker 在发布前执行 `verifyFence()`；租约被抢占时通过错误文本与 ACK 状态返回 `ERR_FENCED`（带 `reason`），主线程记录 `lastError`、置 `fenced` 并让后续写失败。
+- `checkpointLocal()` 先 flush 并暂停 worker，再执行 `PRAGMA wal_checkpoint(TRUNCATE)`，随后恢复；`close()` 在 `db.close()` 前停止 worker。
+- 若 worker 无法启动，退回原有主线程 `tick` 定时器路径。`DeltaStreamDatabase` 的 delta 上传仍运行在主线程。
+
+`test/snapshot-publisher-worker.test.ts`（6/6）验证同步与异步门面：主线程 `Atomics.wait` 阻塞期间 durable `seq` 仍推进、计数合并、重开后行一致；阻塞期间看门狗保持健康；抢占 `owner.json` 后 `flush()` 抛 `ERR_FENCED`、后续写被拒且 `state.json` 不前进。
+
+Pod 部署前提（单属主进程，通常即容器 PID 1，所有访问经同一 facade 实例）、文件/配置 schema、A/B/C 形态选型与最小落地清单见 [`../../docs/zh-CN/incremental-sync-pod-integration.md`](../../docs/zh-CN/incremental-sync-pod-integration.md)。应用可以继续用普通 SQLite 写本地热库时（真实 OpenClaw 的 state 库由多线程/子进程直接打开），形态 B 已实现为原生 Rust 发布 sidecar（[`../../sidecar/`](../../sidecar/README.zh-CN.md)），在 Node.js 之外独占租约、WAL tail、发布与恢复。
+
+## 热路径性能（扩展与驱动）
+
+- `src/netvfs.c`：页校验 CRC32C 在 x86_64 上运行时派发到 SSE4.2，回退 slice-by-8；`NetFile.is_journal` 在 open 时缓存；`nf->writes` 改为原子 release-add（热路径不再取 `g_mu`）；直方图分桶用 `clz`。
+- 驱动（`snapshot-apply-sync.ts`、`snapshot-publisher-host.ts`、`sync-watchdog.ts`）：缓存语句分类（有界 Map）、缓存 Proxy 热方法闭包、关闭 metrics/runtime-ops 时跳过 `performance.now()`/`recordStatement`、只读控制块的 `workerNeedCheckpoint` 缓存，以及零 BigInt 的发布 `gate()`（4 个控制原子 + `nums32`）。
+- 实测：`checksum_t0` scan 52.0 → 9.3 ms（相对 plain 的校验开销 +614% → +38%），insert 69.1 → 55.1 ms，update 28.2 → 13.3 ms（`../../benchmarks/results/ext-perf-{before,after}.json`）；关闭 metrics 与 runtime-ops 时，事务内写 9.057 → 2.408 µs/op、query 10.761 → 6.054 µs/op、autocommit 写 72.55 → 57.01 µs/op（`bench/results/metrics-overhead-{before,after}.json`；本地 Windows 3 轮中位数，波动可达 ±30%）。
+- `runtimeOps` 默认开启并写本地 `runtime-ops.db`；生产低开销路径请传 `runtimeOps: false` 与 `metrics: false`。细节与限制见 [`../../docs/zh-CN/validation-report.md`](../../docs/zh-CN/validation-report.md) §21。
 
 ## 测试
 
@@ -274,7 +328,9 @@ NETVFS_SO=/path/to/netvfs.so node --test test/*.test.ts   # 额外运行 netvfs 
 SHARDVFS_SO=/path/to/shardvfs.so node --test test/*.test.ts  # 扩展构建后额外运行分片 VFS 测试
 ```
 
-覆盖：`DatabaseSync` 接口兼容、OpenClaw 策略/PRAGMA 应用与 SSHFS 拒绝、组提交聚合与行完整性、savepoint 错误隔离、异步回调拒绝、关闭/重开完整性、WAL checkpoint、`lockingMode=EXCLUSIVE`、适配器行为、内联 netvfs 计数器、`journal_cache`、内联 `netvfs group=1` syncfs 路径、异步与同步 SnapshotApply（冷恢复、崩溃重放、租约、runtime-ops 归因、查询计划）、OpenClaw 同步 SnapshotApply 工厂，以及可选轻量 metrics（聚合、直方图、回调/recent 环形缓冲、同步/异步汇总）。
+覆盖：`DatabaseSync` 接口兼容、OpenClaw 策略/PRAGMA 应用与 SSHFS 拒绝、组提交聚合与行完整性、savepoint 错误隔离、异步回调拒绝、关闭/重开完整性、WAL checkpoint、`lockingMode=EXCLUSIVE`、适配器行为、内联 netvfs 计数器、`journal_cache`、内联 `netvfs group=1` syncfs 路径、异步与同步 SnapshotApply（冷恢复、崩溃重放、租约、runtime-ops 归因、查询计划）、OpenClaw 同步 SnapshotApply 工厂、可选轻量 metrics（聚合、直方图、回调/recent 环形缓冲、同步/异步汇总）、增量同步停滞看门狗（阈值回调、写入口 `ERR_SYNC_STALE` 止损、flush 恢复）、租约心跳 worker（三类库在主线程 `Atomics.wait` 阻塞超过 TTL 时仍续期、不经过事件循环的同步 `ERR_FENCED` 抢占检测、close 后不复活 `owner.json`），以及 SnapshotApply 发布 worker（同步/异步门面阻塞期间发布并合并计数、看门狗健康、租约被抢占后 `ERR_FENCED` 且 durable state 不前进）。
+
+稳定性 harness：`node bench/incremental-sync-stability.ts --out bench/results/incremental-stability-local.json` 对两种增量实现运行 7 个业务场景（会话/聊天生命周期、突发 turn、大 payload、长导入事务、突发-空闲-恢复、读多仪表盘、持久写故障），关闭后从 durable 副本重开并对比行数、内容 digest 与 `integrity_check`。本地与 k3s `/hot`、`/pvc` 全部 14/14 通过（`bench/results/incremental-stability-{local,k3s-hot,k3s-pvc}.json`）：非故障场景 0 stall；故障场景在阈值恰好触发一次 `onSyncError`，被阻断的写以 `ERR_SYNC_STALE` 拒绝，恢复后 `flush()` 通过且 digest 一致、`integrity ok`。
 
 ## 目录
 
@@ -284,23 +340,24 @@ drivers/ts-sqlite/
 ├─ src/group-commit.ts       # 单写者组提交队列与逐回调 savepoint
 ├─ src/openclaw-adapter.ts   # 存储检测、OpenClaw 策略、同步/组提交/snapshot-apply 工厂
 ├─ src/sqlite-metrics.ts     # 可选轻量内存级 metrics 收集器
-├─ src/deltastream/          # delta 流 + snapshot-apply 运行时、WAL 解析、durable 租约、runtime-ops 统计、预取、分片存储
+├─ src/deltastream/          # delta 流 + snapshot-apply 运行时、WAL 解析、durable 租约与心跳/发布 worker、runtime-ops 统计、预取、分片存储、同步停滞看门狗
 ├─ src/index.ts              # 导出
 ├─ test/driver.test.ts       # node:test 测试
 ├─ test/deltastream.test.ts  # delta 流编解码/恢复/合并/compaction/策略/缓存测试
-├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts / sqlite-metrics.test.ts
+├─ test/snapshot-apply.test.ts / snapshot-apply-sync.test.ts / runtime-ops.test.ts / sqlite-metrics.test.ts / sync-watchdog.test.ts / lease-heartbeat.test.ts
 ├─ bench/bench.ts            # 可复现微基准脚本
 ├─ bench/openclaw-e2e.ts     # OpenClaw 风格端到端负载（启动/读取/turn/删除/快照/snapshot-apply）
 ├─ bench/deltastream-bench.ts # 全量快照 vs DeltaStream + 冷缓存/压缩基准
 ├─ bench/metrics-overhead.ts # off/on/on_min/on_callback 语句与打开/关闭开销基准
-└─ bench/results/            # 原始 JSON（linux-ext4、nfs-v42、openclaw-e2e-nfs*、openclaw-*-k3s-nfsv3-pvc、metrics-overhead-k3s-*）
+├─ bench/incremental-sync-stability.ts # 7 个业务场景 × 2 种增量类的稳定性 harness
+└─ bench/results/            # 原始 JSON（linux-ext4、nfs-v42、openclaw-e2e-nfs*、openclaw-*-k3s-nfsv3-pvc、metrics-overhead-k3s-*、incremental-stability-*）
 ```
 
 ## 限制
 
-- OpenClaw 的 `sqlite-wal.ts` 使用同步 `DatabaseSync` 接口；启用驱动组提交需要把写调用点改为 `await db.write(tx => ...)`。`openOpenClawSnapshotApplyDatabaseSync` 是无需改调用点的同步 drop-in 门面，但后台 patch 应用运行在主线程定时器（k3s 实测每次约 6 ms）；不让出事件循环的循环会把 patch 推迟到 `flush()`/`close()`，彻底消除阻塞需要 worker thread/sidecar（未实现）。
+- OpenClaw 的 `sqlite-wal.ts` 使用同步 `DatabaseSync` 接口；启用驱动组提交需要把写调用点改为 `await db.write(tx => ...)`。`openOpenClawSnapshotApplyDatabaseSync` 是无需改调用点的同步 drop-in 门面；租约续期与 SnapshotApply 的 WAL 捕获/patch 发布均已在 worker 线程，主线程被阻塞时仍可继续发布。`DeltaStreamDatabase` 的 delta 上传仍依赖主线程 metrics/manifest（未迁移）；若 NFS 系统调用在 worker 内挂起，租约仍会过期并 fence，需要进程级健康检查与 Pod 重启。
 - `node:sqlite` 在 Node 中仍标记为实验特性；请在你的 Node/OpenClaw 版本上复测。
-- 组提交限定单进程、单写者，不会让多写者网络文件系统变安全；继续遵守 `replicas: 1`、`Recreate` 与 `../../docs/zh-CN/pvc-guide.md` 中的单写者约束。
+- 组提交限定单进程、单写者，不会让多写者网络文件系统变安全；继续遵守 `replicas: 1`、`Recreate` 与 `../../docs/zh-CN/pvc-guide.md` 中的单写者约束。Pod 内增量同步属主在句柄代理落地前必须满足单属主前提（通常即容器 PID 1），见 [`../../docs/zh-CN/incremental-sync-pod-integration.md`](../../docs/zh-CN/incremental-sync-pod-integration.md)。
 - `lockingMode: "EXCLUSIVE"` 在事务间保持数据库锁，会阻止其他连接/进程（含快照 sidecar）打开该库；仅当每个库只有一个连接时使用。
 - `netvfs.journalCache` 依赖单写者约束并在进程内缓存 journal 头状态；新进程对每个库执行一次真实热 journal 探测。它只跳过通过本 VFS 观察到已清零的 journal，不会掩盖热/未提交 journal。
 - 压测负载为小行单条插入；多语句回调可用，但每批仍受 `maxBatch` 与一次提交约束，请按实际负载选择 `windowMs`。

@@ -82,6 +82,12 @@ import {
   encodeShardFile,
   type WalCaptureState,
 } from "./wal.ts";
+import {
+  SyncWatchdog,
+  type SyncHealthSnapshot,
+  type SyncStaleError,
+} from "./sync-watchdog.ts";
+import { LeaseHeartbeat } from "./lease-heartbeat.ts";
 
 export interface DeltaStreamOptions {
   /** Container-local hot DB path (tmpfs/emptyDir/local NVMe). */
@@ -109,6 +115,13 @@ export interface DeltaStreamOptions {
   driverOptions?: Partial<SqliteDriverOptions>;
   /** Force page size for brand-new stores before SQLite reports it. */
   pageSize?: number;
+  /**
+   * Max time (ms) local committed data may stay unsynced before write paths
+   * fail with ERR_SYNC_STALE. Default 30000; 0 disables the stall watchdog.
+   */
+  syncStallTimeoutMs?: number;
+  /** Called once when the sync stall threshold is crossed. */
+  onSyncError?: (error: SyncStaleError, status: SyncHealthSnapshot) => void;
 }
 
 export interface LocalUsage {
@@ -246,6 +259,8 @@ export class DeltaStreamDatabase {
   };
 
   private opts: DeltaStreamOptions;
+  private readonly watchdog: SyncWatchdog;
+  private heartbeat: LeaseHeartbeat | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private tickBusy = false;
   private closed = false;
@@ -282,6 +297,10 @@ export class DeltaStreamDatabase {
     this.shardvfsSo = opts.shardvfsSo ? path.resolve(opts.shardvfsSo) : null;
     this.prefetchEnabled = opts.prefetch !== false;
     this.policy = { ...DEFAULT_POLICY, ...(opts.policy || {}) };
+    this.watchdog = new SyncWatchdog({
+      maxStalenessMs: opts.syncStallTimeoutMs,
+      onSyncError: opts.onSyncError,
+    });
   }
 
   static async open(opts: DeltaStreamOptions): Promise<DeltaStreamDatabase> {
@@ -311,6 +330,7 @@ export class DeltaStreamDatabase {
         takeover: !!this.opts.takeover,
       });
       this.lastLeaseRenewAt = Date.now();
+      this.startLeaseHeartbeat();
 
       // Load policy overrides persisted from the previous run + explicit opts.
       let durablePolicy: Partial<PolicyConfig> | null = null;
@@ -430,7 +450,8 @@ export class DeltaStreamDatabase {
         // ignore
       }
       try {
-        if (this.lease) releaseLease(this.durableDir, this.lease);
+        const leaseSafe = this.stopLeaseHeartbeat();
+        if (this.lease && leaseSafe) releaseLease(this.durableDir, this.lease);
       } catch {
         // best-effort cleanup
       }
@@ -695,7 +716,66 @@ export class DeltaStreamDatabase {
     return this.fenced;
   }
 
+  private startLeaseHeartbeat(): void {
+    this.heartbeat = new LeaseHeartbeat({
+      durableDir: this.durableDir,
+      lease: this.lease,
+      ttlMs: this.leaseTtlMs,
+      onLost: (reason) => {
+        this.fenced = true;
+        const err: any = new Error(`lease lost: ${reason}`);
+        err.code = "ERR_FENCED";
+        err.reason = reason;
+        this.lastError = `${err.code}: ${err.message}`;
+        this.watchdog.noteFailure(err);
+      },
+      onRenewed: (expiresAtMs) => {
+        this.lastLeaseRenewAt = Date.now();
+        if (this.lease) this.lease.expires_at_ms = expiresAtMs;
+      },
+    });
+    if (!this.heartbeat.start()) {
+      this.heartbeat = null;
+    }
+  }
+
+  private stopLeaseHeartbeat(): boolean {
+    if (!this.heartbeat) return true;
+    const stopped = this.heartbeat.stop();
+    if (!stopped) {
+      this.lastError = "lease heartbeat did not stop in time; skipping owner.json release";
+    }
+    return stopped;
+  }
+
+  private assertLeaseForWrite(): void {
+    if (this.fenced) {
+      const err: any = new Error("writer is fenced");
+      err.code = "ERR_FENCED";
+      err.reason = "fenced";
+      throw err;
+    }
+    if (this.heartbeat?.lost()) {
+      const reason = this.heartbeat.lostReason();
+      this.fenced = true;
+      const err: any = new Error(`lease lost: ${reason}`);
+      err.code = "ERR_FENCED";
+      err.reason = reason;
+      throw err;
+    }
+    this.renewLeaseIfNeeded();
+  }
+
   private renewLeaseIfNeeded(force = false): void {
+    if (!this.lease) return;
+    if (this.heartbeat?.lost()) {
+      const reason = this.heartbeat.lostReason();
+      this.fenced = true;
+      const err = new Error(`lease lost: ${reason}`);
+      (err as any).code = "ERR_FENCED";
+      (err as any).reason = reason;
+      throw err;
+    }
     const now = Date.now();
     if (!force && now - this.lastLeaseRenewAt < Math.max(200, Math.floor(this.leaseTtlMs / 3))) return;
     const res = renewLease(this.durableDir, this.lease, this.leaseTtlMs);
@@ -805,10 +885,18 @@ export class DeltaStreamDatabase {
 
   async flush(): Promise<void> {
     if (this.closed || this.closing) return;
-    await this.db.flush();
-    this.syncGroupCommitMetrics();
-    this.flushWALSync(true);
-    this.updateLocalUsage();
+    try {
+      await this.db.flush();
+      this.syncGroupCommitMetrics();
+      this.flushWALSync(true);
+      this.updateLocalUsage();
+      if (!this.hasStaged()) this.watchdog.noteSuccess();
+      else this.watchdog.notePending();
+      this.watchdog.check();
+    } catch (e) {
+      this.watchdog.noteFailure(e);
+      throw e;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1128,9 +1216,13 @@ export class DeltaStreamDatabase {
     if (this.closed || this.closing || this.tickBusy) return;
     this.tickBusy = true;
     try {
-      if (this.fenced) return;
+      if (this.fenced) {
+        this.watchdog.check();
+        return;
+      }
       this.renewLeaseIfNeeded();
       const now = Date.now();
+      let drained = false;
       for (let i = 0; i < 16; i++) {
         if (
           this.stagedPages.size >= this.policy.max_delta_pages ||
@@ -1138,7 +1230,10 @@ export class DeltaStreamDatabase {
         ) {
           break;
         }
-        if (!this.captureOnce()) break;
+        if (!this.captureOnce()) {
+          drained = true;
+          break;
+        }
       }
       if (this.hasStaged()) {
         const elapsed = this.stagedFirstCaptureAt ? now - this.stagedFirstCaptureAt : 0;
@@ -1169,8 +1264,12 @@ export class DeltaStreamDatabase {
       if (this.shouldCompact()) {
         await this.compact();
       }
+      if (drained && !this.hasStaged()) this.watchdog.noteSuccess();
+      else if (this.hasStaged()) this.watchdog.notePending();
+      this.watchdog.check();
     } catch (e: any) {
       this.lastError = `${e?.code || e?.name || "Error"}: ${e?.message || e}`;
+      this.watchdog.noteFailure(e);
       if (e?.code === "ERR_FENCED") {
         this.fenced = true;
         if (this.timer) {
@@ -1209,10 +1308,14 @@ export class DeltaStreamDatabase {
   /** Write through the single-writer group-commit queue with budget backpressure. */
   async write<T>(fn: (tx: any) => T): Promise<T> {
     if (this.closed || this.closing) throw new Error("DeltaStreamDatabase is closed");
+    this.assertLeaseForWrite();
+    this.watchdog.assertHealthy();
     if (this.backpressured) {
       await this.drainLocalPressure();
     }
-    return this.db.write(fn);
+    const res = await this.db.write(fn);
+    this.watchdog.notePending();
+    return res;
   }
 
   async read<T>(fn: (tx: any) => T): Promise<T> {
@@ -1249,6 +1352,16 @@ export class DeltaStreamDatabase {
     this.metrics.recordShardAccess(shardId, opts);
   }
 
+  /** Incremental sync health (stall watchdog state). */
+  syncStatus(): SyncHealthSnapshot {
+    return this.watchdog.status();
+  }
+
+  /** Throw ERR_SYNC_STALE when incremental syncing has stalled past the threshold. */
+  assertSyncHealthy(): void {
+    this.watchdog.assertHealthy();
+  }
+
   stats(): any {
     const deltas = this.currentManifest?.deltas || [];
     const deltaBytes = deltas.reduce((n, d) => n + d.bytes, 0);
@@ -1271,6 +1384,7 @@ export class DeltaStreamDatabase {
       backpressured: this.backpressured,
       fenced: this.fenced,
       lastError: this.lastError,
+      sync: this.watchdog.status(),
       policy: this.policy,
       virtualPlan: this.virtualPlan
         ? {
@@ -1319,6 +1433,7 @@ export class DeltaStreamDatabase {
         await this.db.flush();
         this.syncGroupCommitMetrics();
         this.flushWALSync(true);
+        if (!this.hasStaged()) this.watchdog.noteSuccess();
         if (this.usingVfs) {
           await this.db.exclusive(() => {
             try {
@@ -1359,7 +1474,8 @@ export class DeltaStreamDatabase {
         // ignore
       }
       try {
-        if (this.lease) releaseLease(this.durableDir, this.lease);
+        const leaseSafe = this.stopLeaseHeartbeat();
+        if (this.lease && leaseSafe) releaseLease(this.durableDir, this.lease);
       } catch {
         // ignore
       }

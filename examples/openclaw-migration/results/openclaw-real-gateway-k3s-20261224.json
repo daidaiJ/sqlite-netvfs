@@ -1,0 +1,334 @@
+{
+  "generatedAt": "2026-12-24T02:21:02.537Z",
+  "environment": {
+    "hostname": "openclaw-quarantine-lab",
+    "platform": "linux 5.14.0-601.el9.x86_64",
+    "node": "v24.22.2",
+    "pod": "openclaw-quarantine-lab",
+    "namespace": "sqlite-dsvfs-lab"
+  },
+  "realGatewayWsProbe": {
+    "probe": "openclaw-gateway-ws",
+    "generatedAt": "2026-12-24T02:19:53.788Z",
+    "openclawVersion": "OpenClaw 2026.10.9 (8b18b55)",
+    "url": "ws://127.0.0.1:18790",
+    "stateDir": "/pvc/oc-stock-nfs-state",
+    "requested": {
+      "sessionKey": "agent:main:main",
+      "limit": 5
+    },
+    "health": {
+      "elapsedMs": 1217.4,
+      "ok": true,
+      "durationMs": 14,
+      "pluginsLoaded": 18,
+      "pluginErrors": 0
+    },
+    "sessions": {
+      "elapsedMs": 1272.7,
+      "path": "/pvc/oc-stock-nfs-state/agents/main/agent/openclaw-agent.sqlite",
+      "count": 1,
+      "totalCount": 1,
+      "hasMore": false,
+      "first": {
+        "key": "agent:main:main",
+        "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+        "displayName": "Hi",
+        "updatedAt": 1798010090046
+      }
+    },
+    "history": {
+      "elapsedMs": 1351,
+      "sessionKey": "agent:main:main",
+      "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+      "totalMessages": 1,
+      "hasMore": false,
+      "first": {
+        "role": "user",
+        "content": "hi",
+        "timestamp": 1798010074001
+      }
+    },
+    "checks": [
+      {
+        "name": "health.ok",
+        "ok": true,
+        "expected": true,
+        "actual": true
+      },
+      {
+        "name": "sessions.list.first.sessionId",
+        "ok": true,
+        "expected": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+        "actual": "130d6316-c3f8-4352-a5e8-4d640e8eec3d"
+      },
+      {
+        "name": "chat.history.sessionId",
+        "ok": true,
+        "expected": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+        "actual": "130d6316-c3f8-4352-a5e8-4d640e8eec3d"
+      },
+      {
+        "name": "chat.history.first.content",
+        "ok": true,
+        "expected": "hi",
+        "actual": "hi"
+      },
+      {
+        "name": "chat.history.sessionKey",
+        "ok": true,
+        "expected": "agent:main:main",
+        "actual": "agent:main:main"
+      }
+    ],
+    "ok": true
+  },
+  "evidence": {
+    "localHot": {
+      "stateDir": "/hot/oc-stock-state",
+      "initial": {
+        "name": "local_initial",
+        "health": {
+          "ok": true,
+          "durationMs": 97,
+          "pluginsLoaded": 18,
+          "pluginErrors": 0,
+          "missing": null
+        },
+        "sessions": {
+          "count": 1,
+          "totalCount": 1,
+          "hasMore": false,
+          "path": "/hot/oc-stock-state/agents/main/agent/openclaw-agent.sqlite",
+          "first": {
+            "key": "agent:main:main",
+            "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "displayName": "Hi",
+            "updatedAt": 1798010090046
+          },
+          "missing": null
+        },
+        "history": {
+          "sessionKey": "agent:main:main",
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "totalMessages": 1,
+          "hasMore": false,
+          "first": {
+            "role": "user",
+            "content": "hi",
+            "timestamp": 1798010074001
+          },
+          "missing": null
+        }
+      },
+      "restart": {
+        "name": "local_restart",
+        "health": {
+          "ok": true,
+          "durationMs": 1690,
+          "pluginsLoaded": 18,
+          "pluginErrors": 0,
+          "missing": null
+        },
+        "sessions": {
+          "count": 1,
+          "totalCount": 1,
+          "hasMore": false,
+          "path": "/hot/oc-stock-state/agents/main/agent/openclaw-agent.sqlite",
+          "first": {
+            "key": "agent:main:main",
+            "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "displayName": "Hi",
+            "updatedAt": 1798010090046
+          },
+          "missing": null
+        },
+        "history": {
+          "sessionKey": "agent:main:main",
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "totalMessages": 1,
+          "hasMore": false,
+          "first": {
+            "role": "user",
+            "content": "hi",
+            "timestamp": 1798010074001
+          },
+          "missing": null
+        }
+      },
+      "doctor": {
+        "ok": false,
+        "mode": null,
+        "checksRun": 36,
+        "checksSkipped": 30,
+        "findings": [
+          {
+            "checkId": "core/doctor/node-hosting-preconditions",
+            "severity": "warning",
+            "message": "Gateway is only bound to loopback. Set gateway.publicOrigin to your public HTTPS origin, configure plugins.entries.device-pair.config.publicUrl, enable tailscale serve, or set gateway.bind=lan."
+          },
+          {
+            "checkId": "core/doctor/security",
+            "severity": "warning",
+            "message": "WARNING: openclaw.json contains plaintext secret-bearing config fields."
+          },
+          {
+            "checkId": "core/doctor/ui-protocol-freshness",
+            "severity": "warning",
+            "message": "Control UI assets do not match the current Gateway build.\n- Run: pnpm --dir /opt/openclaw ui:build"
+          }
+        ],
+        "missing": null
+      },
+      "sessionInspect": {
+        "ok": null,
+        "targetPath": null,
+        "sqliteEntries": 1,
+        "issues": 0,
+        "integrityCheck": "ok",
+        "dbSizeBytes": 421224448,
+        "largestSession": {
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "events": 2
+        },
+        "missing": null
+      }
+    },
+    "nfsPvc": {
+      "stateDir": "/pvc/oc-stock-nfs-state",
+      "initial": {
+        "name": "nfs_initial",
+        "health": {
+          "ok": true,
+          "durationMs": 96,
+          "pluginsLoaded": 18,
+          "pluginErrors": 0,
+          "missing": null
+        },
+        "sessions": {
+          "count": 1,
+          "totalCount": 1,
+          "hasMore": false,
+          "path": "/pvc/oc-stock-nfs-state/agents/main/agent/openclaw-agent.sqlite",
+          "first": {
+            "key": "agent:main:main",
+            "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "displayName": "Hi",
+            "updatedAt": 1798010090046
+          },
+          "missing": null
+        },
+        "history": {
+          "sessionKey": "agent:main:main",
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "totalMessages": 1,
+          "hasMore": false,
+          "first": {
+            "role": "user",
+            "content": "hi",
+            "timestamp": 1798010074001
+          },
+          "missing": null
+        }
+      },
+      "restart": {
+        "name": "nfs_restart",
+        "health": {
+          "ok": true,
+          "durationMs": 110,
+          "pluginsLoaded": 18,
+          "pluginErrors": 0,
+          "missing": null
+        },
+        "sessions": {
+          "count": 1,
+          "totalCount": 1,
+          "hasMore": false,
+          "path": "/pvc/oc-stock-nfs-state/agents/main/agent/openclaw-agent.sqlite",
+          "first": {
+            "key": "agent:main:main",
+            "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+            "displayName": "Hi",
+            "updatedAt": 1798010090046
+          },
+          "missing": null
+        },
+        "history": {
+          "sessionKey": "agent:main:main",
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "totalMessages": 1,
+          "hasMore": false,
+          "first": {
+            "role": "user",
+            "content": "hi",
+            "timestamp": 1798010074001
+          },
+          "missing": null
+        }
+      },
+      "doctor": {
+        "ok": false,
+        "mode": null,
+        "checksRun": 36,
+        "checksSkipped": 30,
+        "findings": [
+          {
+            "checkId": "core/doctor/node-hosting-preconditions",
+            "severity": "warning",
+            "message": "Gateway is only bound to loopback. Set gateway.publicOrigin to your public HTTPS origin, configure plugins.entries.device-pair.config.publicUrl, enable tailscale serve, or set gateway.bind=lan."
+          },
+          {
+            "checkId": "core/doctor/security",
+            "severity": "warning",
+            "message": "WARNING: openclaw.json contains plaintext secret-bearing config fields."
+          },
+          {
+            "checkId": "core/doctor/ui-protocol-freshness",
+            "severity": "warning",
+            "message": "Control UI assets do not match the current Gateway build.\n- Run: pnpm --dir /opt/openclaw ui:build"
+          }
+        ],
+        "missing": null
+      },
+      "sessionInspect": {
+        "ok": null,
+        "targetPath": null,
+        "sqliteEntries": 1,
+        "issues": 0,
+        "integrityCheck": "ok",
+        "dbSizeBytes": 421224448,
+        "largestSession": {
+          "sessionId": "130d6316-c3f8-4352-a5e8-4d640e8eec3d",
+          "events": 2
+        },
+        "missing": null
+      }
+    }
+  },
+  "startupFailures": {
+    "nfsStock": [
+      {
+        "file": "/pvc/oc-stock-nfs-state/logs/stability/openclaw-stability-2026-12-24T01-34-07-408Z-9617-gateway.startup_failed.json",
+        "generatedAt": "2026-12-24T01:34:07.408Z",
+        "reason": "gateway.startup_failed",
+        "errorMessage": "Startup failed: required secrets are unavailable. Error: database is locked",
+        "processPid": 9617,
+        "eventCount": 0
+      }
+    ],
+    "localNetvfsShim": [
+      {
+        "file": "/hot/oc-netvfs-local/state/logs/stability/openclaw-stability-2026-12-24T01-20-56-251Z-7693-gateway.startup_failed.json",
+        "generatedAt": "2026-12-24T01:20:56.251Z",
+        "reason": "gateway.startup_failed",
+        "errorMessage": "Startup failed: required secrets are unavailable. SqliteIntegrityError: SQLite integrity_check failed for /hot/oc-netvfs-local/state/state/openclaw.sqlite: disk I/O error",
+        "processPid": 7693,
+        "eventCount": 0
+      }
+    ]
+  },
+  "notes": {
+    "nfsWalCopyPitfall": "Raw-copying a live WAL SQLite DB to NFS leaves WAL/SHM state and fails startup with 'database is locked'; normalize with PRAGMA journal_mode=DELETE and remove -shm before publishing.",
+    "netvfsShimPitfall": "Shim netvfs multi-handle SQLite run failed integrity_check with 'disk I/O error' and is not part of the validated Gateway path."
+  }
+}

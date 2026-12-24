@@ -7,7 +7,7 @@ SQLITE_VERSION ?= 3450100
 SQLITE_DIR := build/sqlite-amalgamation-$(SQLITE_VERSION)
 SQLITE_ZIP := build/sqlite-amalgamation-$(SQLITE_VERSION).zip
 
-.PHONY: all fetch-sqlite test test-smoke test-classic bench-sim snapshot clean
+.PHONY: all fetch-sqlite test test-smoke test-classic test-vfs-features bench-sim snapshot clean
 
 all: netvfs.so
 
@@ -21,13 +21,16 @@ $(SQLITE_DIR)/sqlite3.h:
 netvfs.so: src/netvfs.c $(SQLITE_DIR)/sqlite3.h $(SQLITE_DIR)/sqlite3ext.h
 	$(CC) $(CFLAGS) -I$(SQLITE_DIR) -o $@ src/netvfs.c $(LDFLAGS)
 
-test: netvfs.so test-smoke test-classic
+test: netvfs.so test-smoke test-classic test-vfs-features
 
 test-smoke: netvfs.so
 	NETVFS_SO=$(CURDIR)/netvfs.so python3 tests/test_smoke.py
 
 test-classic: netvfs.so
 	NETVFS_SO=$(CURDIR)/netvfs.so python3 tests/test_classic.py --json-out benchmarks/results/test_classic.json
+
+test-vfs-features: netvfs.so
+	NETVFS_SO=$(CURDIR)/netvfs.so python3 tests/test_vfs_features.py
 
 bench-sim: netvfs.so
 	mkdir -p work/results

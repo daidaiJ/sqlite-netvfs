@@ -55,17 +55,23 @@ import {
 } from "./snapshot-apply.ts";
 import { DEFAULT_POLICY, type Lease, type PolicyConfig } from "./types.ts";
 import {
-  captureWalChanges,
-  decodeDeltaSegment,
-  emptyWalState,
-  encodeDeltaSegment,
-  type WalCaptureState,
-} from "./wal.ts";
+  SyncWatchdog,
+  formatSyncError,
+  type SyncHealthSnapshot,
+  type SyncStaleError,
+} from "./sync-watchdog.ts";
+import { LeaseHeartbeat } from "./lease-heartbeat.ts";
+import {
+  PUBLISHER_COUNTER_KEYS,
+  PublisherWorkerHost,
+  type PublisherCounterSnapshot,
+  type PublisherSyncResult,
+} from "./snapshot-publisher-host.ts";
+import type { WorkerPatchTelemetry } from "./snapshot-publisher-shared.ts";
+import { captureWalChanges, decodeDeltaSegment, emptyWalState, encodeDeltaSegment, type WalCaptureState } from "./wal.ts";
+import { applyPagesToSnapshot, estimatePatchBytes, patchFileName } from "./snapshot-patch-io.ts";
 
 export type SnapshotApplySyncOptions = SnapshotApplyOptions;
-
-const PATCH_HEADER_BYTES = 32;
-const CRC_BYTES = 4;
 
 function fileSize(p: string): number {
   try {
@@ -105,37 +111,6 @@ function fsyncFile(p: string): void {
   }
 }
 
-function patchFileName(seq: number): string {
-  return `patch-${String(seq).padStart(8, "0")}.dsp`;
-}
-
-function writeAllSync(fd: number, buf: Buffer, position: number): void {
-  let off = 0;
-  while (off < buf.length) {
-    const n = fs.writeSync(fd, buf, off, buf.length - off, position + off);
-    if (n <= 0) throw new Error("short write applying snapshot patch");
-    off += n;
-  }
-}
-
-function applyPagesToSnapshot(
-  snapshotPath: string,
-  dbSize: number,
-  pages: Map<number, Buffer>,
-  pageSize: number,
-): number {
-  const fd = fs.openSync(snapshotPath, "r+");
-  try {
-    for (const [pgno, page] of pages) writeAllSync(fd, page, (pgno - 1) * pageSize);
-    const st = fs.fstatSync(fd);
-    if (st.size !== dbSize) fs.ftruncateSync(fd, dbSize);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  return pages.size * pageSize;
-}
-
 function copyFileAtomic(src: string, dest: string): void {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   const tmp = `${dest}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
@@ -143,11 +118,6 @@ function copyFileAtomic(src: string, dest: string): void {
   fsyncFile(tmp);
   fs.renameSync(tmp, dest);
   fsyncDir(path.dirname(dest));
-}
-
-function estimatePatchBytes(pageCount: number, pageSize: number): number {
-  if (pageCount === 0) return 0;
-  return PATCH_HEADER_BYTES + pageCount * (4 + pageSize) + CRC_BYTES;
 }
 
 interface ColdPhaseRec {
@@ -165,6 +135,22 @@ interface SqlClass {
   op_name: string;
   is_read: boolean;
   cold_budget: boolean;
+}
+
+const SQL_CLASS_CACHE_MAX = 256;
+const sqlClassCache = new Map<string, SqlClass | null>();
+
+/** Classify SQL once per distinct statement text (bounded cache). */
+function classifySqlCached(sql: string): SqlClass | null {
+  const hit = sqlClassCache.get(sql);
+  if (hit !== undefined) return hit;
+  const cls = classifySqlText(sql);
+  if (sqlClassCache.size >= SQL_CLASS_CACHE_MAX) {
+    const oldest = sqlClassCache.keys().next().value;
+    if (oldest !== undefined) sqlClassCache.delete(oldest);
+  }
+  sqlClassCache.set(sql, cls);
+  return cls;
 }
 
 function classifySqlText(sql: string): SqlClass | null {
@@ -277,12 +263,17 @@ export class SnapshotApplySyncDatabase {
   };
 
   private opts: SnapshotApplySyncOptions;
+  private readonly watchdog: SyncWatchdog;
+  private heartbeat: LeaseHeartbeat | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private tickBusy = false;
   private closed = false;
   private closing = false;
   private lastLeaseRenewAt = 0;
   private leaseTtlMs: number;
+  private publisher: PublisherWorkerHost | null = null;
+  private workerNeedCheckpoint = false;
+  private lastCommittedGen = 0;
   private walState: WalCaptureState = emptyWalState();
   private stagedPages = new Map<number, Buffer>();
   private stagedCommits = 0;
@@ -309,6 +300,11 @@ export class SnapshotApplySyncDatabase {
     this.policy = { ...DEFAULT_POLICY, ...(opts.policy || {}) };
     this.coldHistoryBudget = Math.max(0, Math.floor(Number(opts.coldStartHistoryOps ?? 5)));
     this.metrics = createSqliteMetrics(opts.metrics);
+    this.watchdog = new SyncWatchdog({
+      maxStalenessMs: opts.syncStallTimeoutMs,
+      onSyncError: opts.onSyncError,
+      disabled: this.mode === "direct",
+    });
     this.init();
   }
 
@@ -360,6 +356,7 @@ export class SnapshotApplySyncDatabase {
         waitMs: Math.max(0, this.opts.leaseWaitMs ?? this.leaseTtlMs + 2000),
       });
       this.lastLeaseRenewAt = Date.now();
+      this.startLeaseHeartbeat();
       this.coldPhase(phases, "lease_acquire", initT0, {
         bottleneck: "metadata_rpc",
         files: 2,
@@ -514,17 +511,19 @@ export class SnapshotApplySyncDatabase {
       }
       this.walState = emptyWalState();
       this.updateLocalUsage();
-      if (this.opts.autoStart !== false) {
-        const interval = Math.max(5, this.opts.tickIntervalMs ?? 20);
-        this.timer = setInterval(() => {
-          try {
-            this.tick();
-          } catch (e: any) {
-            this.lastError = `${e?.code || e?.name || "Error"}: ${e?.message || e}`;
-            if (e?.code === "ERR_FENCED") this.fenced = true;
-          }
-        }, interval);
-        (this.timer as any).unref?.();
+      if (!this.startPublisherWorker()) {
+        if (this.opts.autoStart !== false) {
+          const interval = Math.max(5, this.opts.tickIntervalMs ?? 20);
+          this.timer = setInterval(() => {
+            try {
+              this.tick();
+            } catch (e: any) {
+              this.lastError = `${e?.code || e?.name || "Error"}: ${e?.message || e}`;
+              if (e?.code === "ERR_FENCED") this.fenced = true;
+            }
+          }, interval);
+          (this.timer as any).unref?.();
+        }
       }
     } catch (e: any) {
       if (this.metrics) {
@@ -536,13 +535,15 @@ export class SnapshotApplySyncDatabase {
           phases: phaseMap,
         });
       }
+      this.stopPublisherWorker();
       try {
         this.driver?.close();
       } catch {
         // ignore
       }
+      const leaseSafe = this.stopLeaseHeartbeat();
       try {
-        if (this.lease) releaseLease(this.durableDir, this.lease);
+        if (this.lease && leaseSafe) releaseLease(this.durableDir, this.lease);
       } catch {
         // ignore
       }
@@ -553,6 +554,177 @@ export class SnapshotApplySyncDatabase {
       }
       throw e;
     }
+  }
+
+  private applyWorkerError(err: Error): void {
+    this.lastError = formatSyncError(err);
+    if ((err as any)?.code === "ERR_FENCED") this.fenced = true;
+    this.watchdog.noteFailure(err);
+  }
+
+  private recordWorkerPatch(ev: WorkerPatchTelemetry): void {
+    const written = ev.patchBytes + ev.applyBytes + ev.stateBytes;
+    if (this.metrics) {
+      this.metrics.record("maintenance", "patch_apply", ev.flushMs, {
+        ok: true,
+        bytes: written,
+        rows: ev.pages,
+      });
+    }
+    if (this.runtimeOps) {
+      const opId = this.runtimeOps.recordOp({
+        phase: "steady",
+        op_group: "maintenance",
+        op_name: "patch_apply",
+        duration_ms: ev.flushMs,
+        bytes_written: written,
+        pages_read: ev.pages,
+        pages_missed: ev.pages,
+        nfs_writes: 3,
+        nfs_bytes: written,
+        fsyncs: 4,
+        status: "ok",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "wal_capture",
+        source: "local_file",
+        duration_ms: ev.captureMs,
+        bottleneck: "local_io",
+        note: ev.pages + " distinct page(s) coalesced from committed WAL frames",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "delta_encode",
+        source: "local_file",
+        duration_ms: ev.encodeMs,
+        bottleneck: "local_io",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "journal_write",
+        source: "nfs",
+        bytes: ev.patchBytes,
+        duration_ms: ev.journalMs,
+        bottleneck: "nfs_write",
+        note: "patch-" + ev.seq + " atomic write + fsync + rename",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "snapshot_apply",
+        source: "nfs",
+        bytes: ev.applyBytes,
+        duration_ms: ev.applyMs,
+        bottleneck: "nfs_write",
+        note: "pwrite changed pages into snapshot.db + fsync",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "state_write",
+        source: "nfs",
+        bytes: ev.stateBytes,
+        duration_ms: ev.stateMs,
+        bottleneck: "nfs_write",
+        note: "atomic state.json advance",
+      });
+      this.runtimeOps.recordSpan(opId, {
+        span_kind: "patch_prune",
+        source: "nfs",
+        bytes: 0,
+        duration_ms: ev.pruneMs,
+        bottleneck: "metadata_rpc",
+      });
+    }
+  }
+
+  private applyWorkerSync(res: PublisherSyncResult | null): void {
+    if (!res) return;
+    if (res.error) this.applyWorkerError(res.error);
+    if (res.fenced) this.fenced = true;
+    for (const key of PUBLISHER_COUNTER_KEYS) {
+      const delta = res.counterDeltas[key] ?? 0;
+      if (delta) this.statsCounter[key] += delta;
+    }
+    if (res.state) this.state = res.state;
+    if (res.usage) this.usage = res.usage;
+    this.backpressured = res.backpressured;
+    this.workerNeedCheckpoint = res.needCheckpoint;
+    if (res.syncedGen >= this.lastCommittedGen && res.lastSyncOkMs > 0 && !this.fenced) {
+      this.watchdog.noteSuccessIfNewer(res.lastSyncOkMs);
+    }
+  }
+
+  /** Write-path probe: ctrl flags + sync progress, no state/usage/counter merge. */
+  private syncWorkerGate(): void {
+    const pub = this.publisher;
+    if (!pub) {
+      this.workerNeedCheckpoint = false;
+      return;
+    }
+    const g = pub.gate();
+    if (g.error) this.applyWorkerError(g.error);
+    if (g.fenced) this.fenced = true;
+    this.backpressured = g.backpressured;
+    this.workerNeedCheckpoint = g.needCheckpoint;
+    if (g.syncedGen >= this.lastCommittedGen && g.lastSyncOkMs > 0 && !this.fenced) {
+      this.watchdog.noteSuccessIfNewer(g.lastSyncOkMs);
+    }
+  }
+
+  private startPublisherWorker(): boolean {
+    if (this.mode === "direct") return false;
+    if (!this.state || !this.lease) return false;
+    const host = new PublisherWorkerHost({
+      durableDir: this.durableDir,
+      localPath: this.localPath,
+      walPath: this.walPath,
+      snapshotPath: this.snapshotPath,
+      patchesDir: this.patchesDir,
+      statePath: this.statePath,
+      pageSize: this.pageSize,
+      lease: this.lease,
+      state: this.state,
+      autoStart: this.opts.autoStart !== false,
+      tickIntervalMs: Math.max(5, this.opts.tickIntervalMs ?? 20),
+      policy: this.policy,
+      usage: this.usage,
+      telemetry: !!(this.metrics || this.runtimeOps),
+      onTelemetry: (ev) => this.recordWorkerPatch(ev),
+      onWorkerError: (err) => {
+        this.lastError = formatSyncError(err);
+        try {
+          this.watchdog.noteFailure(err);
+        } catch {
+          // ignore callback errors
+        }
+      },
+    });
+    if (!host.start()) return false;
+    this.publisher = host;
+    return true;
+  }
+
+  private syncWorkerState(): void {
+    const pub = this.publisher;
+    if (!pub) return;
+    this.applyWorkerSync(pub.sync(this.state));
+  }
+
+  private stopPublisherWorker(): boolean {
+    const pub = this.publisher;
+    if (!pub) return true;
+    const res = pub.stop(this.state);
+    this.applyWorkerSync(res.sync);
+    this.publisher = null;
+    return res.stopped;
+  }
+
+  private assertWriteAllowed(): void {
+    if (this.mode === "direct") return;
+    if (this.publisher) this.syncWorkerGate();
+    this.assertLeaseForWrite();
+    this.watchdog.assertHealthy();
+  }
+
+  private noteCommittedWrite(): void {
+    this.watchdog.notePending();
+    this.lastCommittedGen++;
+    this.publisher?.writeGen(this.lastCommittedGen);
   }
 
   private dbName(): string {
@@ -864,7 +1036,68 @@ export class SnapshotApplySyncDatabase {
     };
   }
 
+  private startLeaseHeartbeat(): void {
+    this.heartbeat = new LeaseHeartbeat({
+      durableDir: this.durableDir,
+      lease: this.lease,
+      ttlMs: this.leaseTtlMs,
+      onLost: (reason) => {
+        this.fenced = true;
+        const err: any = new Error(`lease lost: ${reason}`);
+        err.code = "ERR_FENCED";
+        err.reason = reason;
+        this.lastError = `${err.code}: ${err.message}`;
+        this.watchdog.noteFailure(err);
+      },
+      onRenewed: (expiresAtMs) => {
+        this.lastLeaseRenewAt = Date.now();
+        if (this.lease) this.lease.expires_at_ms = expiresAtMs;
+      },
+    });
+    if (!this.heartbeat.start()) {
+      this.heartbeat = null;
+    }
+  }
+
+  private stopLeaseHeartbeat(): boolean {
+    if (!this.heartbeat) return true;
+    const stopped = this.heartbeat.stop();
+    if (!stopped) {
+      this.lastError = "lease heartbeat did not stop in time; skipping owner.json release";
+    }
+    return stopped;
+  }
+
+  private assertLeaseForWrite(): void {
+    if (this.mode === "direct") return;
+    if (this.fenced) {
+      const err: any = new Error("writer is fenced");
+      err.code = "ERR_FENCED";
+      err.reason = "fenced";
+      throw err;
+    }
+    const lost = this.heartbeat?.lost();
+    if (lost) {
+      const reason = this.heartbeat?.lostReason() ?? "lease_lost";
+      this.fenced = true;
+      const err: any = new Error(`lease lost: ${reason}`);
+      err.code = "ERR_FENCED";
+      err.reason = reason;
+      throw err;
+    }
+    this.renewLeaseIfNeeded();
+  }
+
   private renewLeaseIfNeeded(force = false): void {
+    if (this.mode === "direct" || !this.lease) return;
+    if (this.heartbeat?.lost()) {
+      const reason = this.heartbeat.lostReason();
+      this.fenced = true;
+      const err = new Error(`lease lost: ${reason}`);
+      (err as any).code = "ERR_FENCED";
+      (err as any).reason = reason;
+      throw err;
+    }
     const now = Date.now();
     if (!force && now - this.lastLeaseRenewAt < Math.max(200, Math.floor(this.leaseTtlMs / 3))) return;
     const res = renewLease(this.durableDir, this.lease, this.leaseTtlMs);
@@ -919,12 +1152,17 @@ export class SnapshotApplySyncDatabase {
   }
 
   private flushPatch(): boolean {
-    if (this.stagedPages.size === 0) return false;
+    const pages = this.stagedPages;
+    const dbSize = this.stagedDbSize > 0 ? this.stagedDbSize : this.state.db_size;
+    if (pages.size === 0 && (this.stagedDbSize <= 0 || dbSize === this.state.db_size)) {
+      this.stagedDbSize = 0;
+      this.stagedCommits = 0;
+      this.stagedFirstCaptureAt = 0;
+      return false;
+    }
     this.checkFence();
     const tFlush = performance.now();
     const captureMs = this.pendingCaptureMs;
-    const pages = this.stagedPages;
-    const dbSize = this.stagedDbSize > 0 ? this.stagedDbSize : this.state.db_size;
     const seq = this.state.seq + 1;
     const tEncode = performance.now();
     const buf = encodeDeltaSegment(this.pageSize, dbSize, pages);
@@ -1033,6 +1271,22 @@ export class SnapshotApplySyncDatabase {
     return true;
   }
 
+  private hasStaged(): boolean {
+    return this.stagedPages.size > 0 || this.stagedDbSize > 0;
+  }
+
+  /** Incremental sync health (stall watchdog state). */
+  syncStatus(): SyncHealthSnapshot {
+    if (this.publisher) this.syncWorkerState();
+    return this.watchdog.status();
+  }
+
+  /** Throw ERR_SYNC_STALE when incremental syncing has stalled past the threshold. */
+  assertSyncHealthy(): void {
+    if (this.publisher) this.syncWorkerState();
+    this.watchdog.assertHealthy();
+  }
+
   private captureUntilStopped(forceFlush: boolean): number {
     let flushed = 0;
     const maxPages = Math.max(1, Math.floor(this.policy.max_delta_pages));
@@ -1046,7 +1300,7 @@ export class SnapshotApplySyncDatabase {
       }
       if (!progressed) break;
     }
-    if (forceFlush && this.stagedPages.size > 0) {
+    if (forceFlush && this.hasStaged()) {
       if (this.flushPatch()) flushed++;
     }
     return flushed;
@@ -1090,6 +1344,10 @@ export class SnapshotApplySyncDatabase {
       this.backpressured = false;
       return;
     }
+    if (this.publisher) {
+      this.syncWorkerState();
+      return;
+    }
     this.usage = this.localUsageNow();
     if (this.usage.pressure >= 0.95) this.backpressured = true;
     else if (this.usage.pressure <= this.policy.local_low_water_ratio) this.backpressured = false;
@@ -1099,11 +1357,37 @@ export class SnapshotApplySyncDatabase {
     if (this.driver.isTransaction) return;
     const t0 = performance.now();
     this.renewLeaseIfNeeded();
-    this.captureUntilStopped(true);
-    this.updateLocalUsage();
-    this.driver.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    const pub = this.publisher;
+    let paused = false;
+    if (pub) {
+      if (!this.fenced) this.flush();
+      pub.pause();
+      paused = true;
+    } else {
+      this.captureUntilStopped(true);
+      this.updateLocalUsage();
+    }
+    let checkpointError: any = null;
+    try {
+      this.driver.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch (e) {
+      checkpointError = e;
+    }
+    if (paused) {
+      try {
+        pub?.resume();
+      } catch (e) {
+        if (!checkpointError) checkpointError = e;
+        else this.lastError = formatSyncError(e);
+      }
+    }
+    if (checkpointError) throw checkpointError;
     this.statsCounter.checkpoints++;
-    this.updateLocalUsage();
+    if (pub) {
+      this.syncWorkerState();
+    } else {
+      this.updateLocalUsage();
+    }
     const duration = performance.now() - t0;
     if (this.metrics) {
       this.metrics.record("maintenance", "local_checkpoint", duration, { ok: true });
@@ -1145,31 +1429,46 @@ export class SnapshotApplySyncDatabase {
     if (this.closed || this.closing || this.tickBusy) return;
     this.tickBusy = true;
     try {
-      if (this.fenced) return;
+      if (this.fenced) {
+        this.watchdog.check();
+        return;
+      }
       this.renewLeaseIfNeeded();
       const maxPages = Math.max(1, Math.floor(this.policy.max_delta_pages));
       const maxBytes = Math.max(this.pageSize, Math.floor(this.policy.max_delta_bytes));
+      let drained = false;
       for (let i = 0; i < 16; i++) {
         const progressed = this.captureOnce();
         const stagedBytes = this.stagedEstimatedBytes();
         const elapsed = this.stagedFirstCaptureAt ? Date.now() - this.stagedFirstCaptureAt : 0;
         const pressure = this.localUsageNow().pressure;
         if (
-          this.stagedPages.size >= maxPages ||
-          stagedBytes >= maxBytes ||
-          (this.stagedPages.size > 0 &&
-            (elapsed >= this.policy.delta_flush_interval_ms ||
-              pressure >= this.policy.local_high_water_ratio))
+          this.hasStaged() &&
+          (this.stagedPages.size >= maxPages ||
+            stagedBytes >= maxBytes ||
+            elapsed >= this.policy.delta_flush_interval_ms ||
+            pressure >= this.policy.local_high_water_ratio)
         ) {
           this.flushPatch();
         }
-        if (!progressed) break;
+        if (!progressed) {
+          drained = true;
+          break;
+        }
       }
       this.updateLocalUsage();
       if (this.usage.pressure >= this.policy.local_high_water_ratio && !this.driver.isTransaction) {
         this.checkpointLocal();
       }
       if (this.backpressured && !this.driver.isTransaction) this.drainLocalPressure();
+      if (drained && !this.hasStaged()) this.watchdog.noteSuccess();
+      else if (this.hasStaged()) this.watchdog.notePending();
+      this.watchdog.check();
+    } catch (e: any) {
+      this.lastError = `${e?.code || e?.name || "Error"}: ${e?.message || e}`;
+      this.watchdog.noteFailure(e);
+      if (e?.code === "ERR_FENCED") this.fenced = true;
+      throw e;
     } finally {
       this.tickBusy = false;
     }
@@ -1185,13 +1484,44 @@ export class SnapshotApplySyncDatabase {
       this.updateLocalUsage();
       return;
     }
-    this.renewLeaseIfNeeded();
-    this.captureUntilStopped(true);
-    this.updateLocalUsage();
+    if (this.publisher) {
+      try {
+        this.publisher.flush();
+        this.syncWorkerState();
+        if (!this.fenced) this.watchdog.noteSuccess();
+        this.watchdog.check();
+      } catch (e: any) {
+        this.lastError = formatSyncError(e);
+        if (e?.code === "ERR_FENCED") this.fenced = true;
+        this.watchdog.noteFailure(e);
+        throw e;
+      }
+      return;
+    }
+    try {
+      this.renewLeaseIfNeeded();
+      this.captureUntilStopped(true);
+      this.updateLocalUsage();
+      if (!this.hasStaged()) this.watchdog.noteSuccess();
+      else this.watchdog.notePending();
+      this.watchdog.check();
+    } catch (e) {
+      this.watchdog.noteFailure(e);
+      throw e;
+    }
   }
 
   private ensureCapacityForWrite(): void {
     if (this.closed || this.closing) throw new Error("SnapshotApplySyncDatabase is closed");
+    this.assertWriteAllowed();
+    if (this.publisher) {
+      if (this.workerNeedCheckpoint && !this.driver.isTransaction) {
+        this.checkpointLocal();
+        this.syncWorkerState();
+      }
+      if (this.backpressured) this.drainLocalPressure();
+      return;
+    }
     if (this.backpressured) this.drainLocalPressure();
   }
 
@@ -1281,18 +1611,31 @@ export class SnapshotApplySyncDatabase {
     });
   }
 
-  private runStatement(kind: "run" | "get" | "all" | "iterate", sql: string, raw: any, args: any[]): any {
+  private runStatement(
+    kind: "run" | "get" | "all" | "iterate",
+    cls: SqlClass | null,
+    sql: string,
+    raw: any,
+    args: any[],
+  ): any {
     if (this.closed || this.closing) throw new Error("SnapshotApplySyncDatabase is closed");
-    const cls = classifySqlText(sql);
-    if (cls && !cls.is_read && kind === "run") this.ensureCapacityForWrite();
-    const t0 = performance.now();
+    const isWrite = cls !== null && !cls.is_read && cls.op_name !== "rollback";
+    if (isWrite) {
+      if (cls!.op_name === "commit") {
+        this.assertWriteAllowed();
+      } else this.ensureCapacityForWrite();
+    }
+    const recording = !!(this.metrics || this.runtimeOps);
+    const t0 = recording ? performance.now() : 0;
     try {
       const res = raw[kind](...args);
-      const duration = performance.now() - t0;
-      if (cls) this.recordStatement(cls, sql, kind, res, duration, "ok");
+      if (recording && cls) this.recordStatement(cls, sql, kind, res, performance.now() - t0, "ok");
+      if (isWrite && !this.driver.isTransaction) {
+        this.noteCommittedWrite();
+      }
       return res;
     } catch (e: any) {
-      if (cls) {
+      if (recording && cls) {
         this.recordStatement(cls, sql, kind, null, performance.now() - t0, "error", `${e?.code || e?.name || "Error"}: ${e?.message || e}`);
       }
       throw e;
@@ -1302,32 +1645,50 @@ export class SnapshotApplySyncDatabase {
   prepare(sql: string): any {
     if (this.closed || this.closing) throw new Error("SnapshotApplySyncDatabase is closed");
     const raw = this.driver.prepare(sql);
+    const cls = classifySqlCached(sql);
     const self = this;
+    const run = (...args: any[]) => self.runStatement("run", cls, sql, raw, args);
+    const get = (...args: any[]) => self.runStatement("get", cls, sql, raw, args);
+    const all = (...args: any[]) => self.runStatement("all", cls, sql, raw, args);
+    const iterate = (...args: any[]) => self.runStatement("iterate", cls, sql, raw, args);
+    const bound = new Map<PropertyKey, any>();
     return new Proxy(raw, {
       get(target, prop) {
-        if (prop === "run" || prop === "get" || prop === "all" || prop === "iterate") {
-          const kind = prop as "run" | "get" | "all" | "iterate";
-          return (...args: any[]) => self.runStatement(kind, sql, target, args);
-        }
+        if (prop === "run") return run;
+        if (prop === "get") return get;
+        if (prop === "all") return all;
+        if (prop === "iterate") return iterate;
         const value = Reflect.get(target, prop, target);
-        return typeof value === "function" ? value.bind(target) : value;
+        if (typeof value !== "function") return value;
+        let fn = bound.get(prop);
+        if (!fn) {
+          fn = value.bind(target);
+          bound.set(prop, fn);
+        }
+        return fn;
       },
     });
   }
 
   exec(sql: string): void {
     if (this.closed || this.closing) throw new Error("SnapshotApplySyncDatabase is closed");
-    const cls = classifySqlText(sql);
-    if (cls && !cls.is_read && cls.op_name !== "commit" && cls.op_name !== "rollback") {
-      this.ensureCapacityForWrite();
+    const cls = classifySqlCached(sql);
+    const isWrite = cls !== null && !cls.is_read && cls.op_name !== "rollback";
+    if (isWrite) {
+      if (cls!.op_name === "commit") {
+        this.assertWriteAllowed();
+      } else this.ensureCapacityForWrite();
     }
-    const t0 = performance.now();
+    const recording = !!(this.metrics || this.runtimeOps);
+    const t0 = recording ? performance.now() : 0;
     try {
       this.driver.exec(sql);
-      const duration = performance.now() - t0;
-      if (cls) this.recordStatement(cls, sql, "exec", null, duration, "ok");
+      if (recording && cls) this.recordStatement(cls, sql, "exec", null, performance.now() - t0, "ok");
+      if (isWrite && !this.driver.isTransaction) {
+        this.noteCommittedWrite();
+      }
     } catch (e: any) {
-      if (cls) {
+      if (recording && cls) {
         this.recordStatement(cls, sql, "exec", null, performance.now() - t0, "error", `${e?.code || e?.name || "Error"}: ${e?.message || e}`);
       }
       throw e;
@@ -1384,10 +1745,12 @@ export class SnapshotApplySyncDatabase {
 
   updatePolicy(next: Partial<PolicyConfig>): void {
     this.policy = { ...this.policy, ...next };
+    if (this.publisher) this.publisher.updatePolicy(this.policy);
     this.updateLocalUsage();
   }
 
   getState(): SnapshotApplyState {
+    if (this.publisher) this.syncWorkerState();
     if (this.mode === "direct") {
       const dbBytes = fileSize(this.snapshotPath);
       if (this.state) this.state = { ...this.state, db_size: dbBytes };
@@ -1396,17 +1759,20 @@ export class SnapshotApplySyncDatabase {
   }
 
   runtimeOpsSummary(exportFile?: string | null): RuntimeOpsSummary {
+    if (this.publisher) this.syncWorkerState();
     if (!this.runtimeOps) throw new Error("runtime ops recording is disabled");
     return this.runtimeOps.exportSummary(exportFile);
   }
 
   runtimeOpsRootCause(opName: string, phase?: string) {
+    if (this.publisher) this.syncWorkerState();
     if (!this.runtimeOps) throw new Error("runtime ops recording is disabled");
     return this.runtimeOps.rootCause(opName, phase);
   }
 
   /** Lightweight in-memory metrics snapshot, or null when the metrics option is off. */
   metricsSnapshot(): SqliteMetricsSnapshot | null {
+    if (this.publisher) this.syncWorkerState();
     return this.metrics ? this.metrics.snapshot() : null;
   }
 
@@ -1416,18 +1782,20 @@ export class SnapshotApplySyncDatabase {
   }
 
   stats(): any {
+    if (this.publisher) this.syncWorkerState();
     return {
       strategy: this.mode === "direct" ? "snapshot-direct-sync" : "snapshot-apply-sync",
       mode: this.mode,
       fastLocalPath: this.fastLocalPath,
       counters: { ...this.statsCounter },
       policy: this.policy,
-      usage: this.usage,
-      state: this.state,
+      usage: { ...this.usage },
+      state: { ...this.state },
       restoreInfo: this.restoreInfo,
       lastError: this.lastError,
       backpressured: this.backpressured,
       fenced: this.fenced,
+      sync: this.watchdog.status(),
       uptime_ms: performance.now() - this.startedAt,
     };
   }
@@ -1447,13 +1815,19 @@ export class SnapshotApplySyncDatabase {
       cleanClose = !this.fenced;
     } finally {
       try {
+        this.stopPublisherWorker();
+      } catch {
+        // ignore publisher stop failure during close
+      }
+      try {
         if (this.driver) this.driver.close();
         if (cleanClose && this.mode === "snapshot-apply") {
           writeLocalAlignMarker(this.localPath, this.snapshotPath, this.statePath, this.patchesDir, this.state);
         }
       } finally {
+        const leaseSafe = this.stopLeaseHeartbeat();
         try {
-          if (this.lease) releaseLease(this.durableDir, this.lease);
+          if (this.lease && leaseSafe) releaseLease(this.durableDir, this.lease);
         } catch {
           // ignore release failure during close
         }

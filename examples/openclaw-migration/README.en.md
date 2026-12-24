@@ -10,7 +10,7 @@ This example shows how to move **OpenClaw 2.x (SQLite mode: shared state DB + on
 > - Operations: `openclaw doctor --fix` (offline migration, backs up first), `openclaw doctor --full-integrity-check`, `openclaw doctor --session-sqlite`; `busy_timeout` can be controlled with `OPENCLAW_SQLITE_BUSY_TIMEOUT_MS`.
 > - `OPENCLAW_SQLITE_JOURNAL_MODE` is only a proposal in issue #177287 (not implemented on main as of that date).
 >
-> SQLite/NFS numbers below come from a real NFSv4.2 loopback endpoint, a k3s NFS PVC run, and delay-injection benchmarks (same-host Docker/NFS, not an OpenClaw process run). OpenClaw binary-level H12 (`doctor` end-to-end on NFS) still needs validation in your version/environment. See `../../docs/validation-report.md`.
+> Baseline SQLite/NFS numbers come from a real NFSv4.2 loopback endpoint, a k3s NFS PVC run, and delay-injection benchmarks; OpenClaw-shaped throughput figures are driver-layer workload emulation. Real OpenClaw binary end-to-end (OpenClaw `2026.10.9 (8b18b55)`, local XFS and k3s NFSv4.2 PVC): Gateway WebSocket `health`/`sessions.list`/`chat.history`, cold-restart persistence, `openclaw doctor` (3 advisory warnings / 0 errors) and `--session-sqlite inspect` (421 MB agent DB `integrityCheck=ok`) all passed; see `results/openclaw-real-gateway-k3s-20261224.json` and `../../docs/validation-report.md` §18. Real Gateway integration through the netvfs SnapshotApply shim still fails under concurrent multi-handle opens (§18.3).
 
 ---
 
@@ -156,11 +156,11 @@ Takeaways:
 - Local hot (WAL+NORMAL) + 250 ms snapshot reaches a 2,102.2 median (~26×). The cumulative `1+1+1` stack (local-hot + group commit `windowMs=0` + `netvfs.so` + snapshot) reaches a 2,518.2 median (~31×, ~1.2× over local-hot alone). Its 5-DB snapshot cycle is 34.6–76.6 ms mean / 36.7–120.2 ms max (medians 50.8 / 54.7 ms), giving pod-loss RPO ≈ 250 ms + one cycle (median bound ~305 ms, worst observed bound ~370 ms). The local WAL reference without snapshot reaches 3,418.6 median (~43×) but has no PVC snapshot. `EXCLUSIVE` is incompatible with the snapshot sidecar reader, and `journal_cache` is inert under WAL.
 - Local storage uses `windowMs=0` for group commit; the default NFS-oriented 2 ms window made the same local stack slower than local-hot alone in a separate 8-run set (~1,585 vs ~2,105 median).
 - Run-to-run variance is large; use medians and ranges (stock baseline range 34.3–114.6). Container-loopback reference (same-host Docker NFSv4.2, 3 runs): stock 13.6–14.8 turns/s, direct-NFS full stack 245.0–261.6 (~17–19×), local-hot 1,817.8–1,975.5; the PERSIST read penalty was larger there, so those multipliers are environment-specific.
-- This is workload emulation, not the OpenClaw binary; the full `openclaw doctor` path remains H12. See `../../docs/adoption-guide.md` for layer-by-layer adoption and `../../docs/validation-report.md` §12 for the complete cross-node data.
+- These throughput figures are driver-layer emulation of the OpenClaw SQLite workload; real binary validation is in §6 (Gateway WS, session history, doctor, cold restart). See `../../docs/adoption-guide.md` for layer-by-layer adoption and `../../docs/validation-report.md` §12 for the complete cross-node data.
 
 ---
 
-## 4. Migration steps (new OpenClaw version → PVC)## 4. Migration steps (new OpenClaw version → PVC)## 4. Migration steps (new OpenClaw version → PVC)
+## 4. Migration steps (new OpenClaw version → PVC)
 
 ### Phase 0: preflight
 
@@ -192,6 +192,7 @@ Takeaways:
    - For each `*.db`: WAL checkpoint(TRUNCATE) → integrity check → SQLite backup API to a temp file on the target → clean single-file `journal_mode=DELETE` (no leftover `-wal/-shm`) → `fsync` + atomic rename + directory `fsync` → re-check and compare per-table row counts;
    - Writes `openclaw-migration-manifest.json` (sha256, page count, rows, per-table rows, target filesystem advice).
    - Important: never `cp` a DB with an unchecked WAL, and never copy `-wal/-shm` sidecars.
+   - **Real Gateway pitfall:** raw-copying a live local state/agent DB (`journal_mode=wal`, with `-wal/-shm`) onto an NFSv4.2 PVC made OpenClaw 2026.10.9 fail startup with `Startup failed: required secrets are unavailable. Error: database is locked`. After stopping writers, `PRAGMA journal_mode=DELETE` on the target DBs plus removing stale `-shm`/`-wal` let the Gateway start and persist across restarts on NFS. Before migrating, stop writers and produce the target file with the SQLite Online Backup API, `VACUUM INTO`, or `sqlite3_rsync`, or switch to `DELETE` offline and clean sidecars.
 3. Preflight the target again:
    ```bash
    python3 tools/openclaw_preflight.py /mnt/new-pvc/openclaw-data --full
@@ -231,4 +232,21 @@ Takeaways:
 | Snapshot restore drill (shape A) | restore newest `full-*.db` to a temp dir and run preflight | opens, `integrity_check=ok`, plausible row counts |
 | Rollback drill | restore the pre-migration backup in staging | `integrity_check=ok`, business smoke passes |
 
-**Scope:** validation covers process-level `kill -9` recovery, lock/crash tests on the real NFSv4.2 loopback, and backup/snapshot consistency. **Power loss, NFS server restart/network partitions, and the full OpenClaw binary path (H12) are not covered**; validate in your target environment before production. See `../../docs/data-guarantees.md` and `../../docs/validation-report.md`.
+**Scope:** validation covers process-level `kill -9` recovery, lock/crash tests on the real NFSv4.2 loopback, backup/snapshot consistency, and real OpenClaw 2026.10.9 Gateway WebSocket `health`/`sessions.list`/`chat.history`, cold-restart persistence, `doctor`, and `--session-sqlite inspect` on local XFS and an NFSv4.2 PVC (§6). **Power loss, NFS server restart/network partitions, sustained concurrent turn load on the real binary, and real-Gateway integration through the netvfs SnapshotApply shim (concurrent multi-handle opens fail with `disk I/O error`) are not covered**; validate in your target environment before production. See `../../docs/data-guarantees.md` and `../../docs/validation-report.md`.
+
+---
+
+## 6. Real OpenClaw binary end-to-end validation (2026-12-24)
+
+OpenClaw `2026.10.9 (8b18b55)` ran directly in k3s pod `openclaw-quarantine-lab` (Node `v24.22.2`, SQLite `3.53.4`), with the same state on pod-local XFS (`/hot/oc-stock-state`) and an NFSv4.2 PVC (`/pvc/oc-stock-nfs-state`). The reusable WS probe `tools/openclaw_gateway_ws_probe.mjs` (or `openclaw gateway call <method> --url ws://127.0.0.1:<port> --token <token> --json`) verified the Gateway:
+
+| Run (state / cold restart) | `health` | Plugins | `sessions.list` | `chat.history` |
+|---|---|---|---|---|
+| Local XFS initial | `ok=true`, 97 ms | 18 / 0 errors | `key=agent:main:main`, `displayName=Hi`, `sessionId=130d6316-c3f8-4352-a5e8-4d640e8eec3d` | `role=user`, `content="hi"`, matching `sessionId` |
+| Local XFS cold restart | `ok=true`, 1,690 ms | 18 / 0 errors | identical to initial | identical to initial |
+| NFSv4.2 PVC initial | `ok=true`, 96 ms | 18 / 0 errors | identical to initial | identical to initial |
+| NFSv4.2 PVC cold restart | `ok=true`, 110 ms | 18 / 0 errors | identical to initial | identical to initial |
+
+- `openclaw doctor --json` on both local and NFS returned `checksRun=36`, three advisory warnings (loopback-only bind, plaintext fields in `openclaw.json`, stale Control UI assets) and zero errors.
+- `openclaw doctor --session-sqlite inspect --session-sqlite-all-agents --json`: `integrityCheck=ok`, `dbSizeBytes=421224448`, `sqliteEntries=1`, `issues=[]`, matching `sessionId` (events=2).
+- Redacted evidence: `results/openclaw-real-gateway-k3s-20261224.json`; full lab record: `../../docs/validation-report.md` §18. Real Gateway integration through the netvfs SnapshotApply shim still fails under concurrent multi-handle opens (`disk I/O error`) and is not counted as validated.

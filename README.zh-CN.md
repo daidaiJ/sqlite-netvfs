@@ -10,8 +10,10 @@
 - **VFS 操作与字节计数**（`opens`、`deletes`、`reads`、`writes`、`write_bytes`、`syncs`、`fsync`、`syncfs`、`locks` 等），可通过 SQL 查询，用于量化每事务的 RPC 放大和写放大。
 - **可选的 `syncfs(2)` 组提交**（同一进程内的多个数据库；默认关闭，先在目标存储上评估）。
 - **可选的 `PERSIST` 冷 journal 缓存**（`journal_cache=1`，默认关闭）：在单写者假设下，VFS 观察到保留的 `-journal` 头已清零后，跳过重复的 NFS 热 journal 探测。
+- **页校验、故障注入与按 op 延迟直方图**（已实现 P0）：`page_checksum=1` 配合 `netvfs_reserve_bytes()` 设置 8 字节数据库保留区后，满页写在页尾写入 CRC32C + `NFCK`，满页读校验失败返回 `SQLITE_IOERR_DATA`；`netvfs_fault(op, after, kind[, count[, path_suffix]])` 注入 `eio`/`enospc`/`short_read`/`short_write`/`torn_write`；`timing=1` 记录 9 类 op 的 32 桶直方图（`netvfs_hist()`）。由 `tests/test_vfs_features.py`（9/9）验证并纳入 `make test`。
 - **DeltaStream 增量复制层**（`drivers/ts-sqlite/src/deltastream/`）：页级 WAL delta、增量组提交 + 定时 manifest 同步，替代定时全量快照；并提供统计表驱动的冷热虚拟分片、有界页缓存参考实现与增量 compaction。2026-12-22 基准负载下写入共享目录的字节比定时全量快照少 **63.96×**（写放大 154.26× → 2.41×）；详见 [`docs/zh-CN/deltastream.md`](docs/zh-CN/deltastream.md)。
-- **Snapshot-apply 策略 + 运行时 ops 慢根因统计表**（异步 `SnapshotApplyDatabase` 与面向 OpenClaw 同步 `DatabaseSync` 调用点的 `SnapshotApplySyncDatabase`）：本地热 WAL 库 + patch-ahead 日志 + 页级原地写入 PVC 上物化的 `snapshot.db`，幂等崩溃重放、单写者租约 fencing、零 compaction；跨节点 k3s NFS 的 OpenClaw 形态实测 948.1 turns/s（同次原版 68.4 的 13.9×），2.01 MB state 快照冷恢复 23.25 ms，5 个库 `integrity_check=ok` 且 725 会话 / 14,590 消息精确匹配。`runtime_ops` / `runtime_op_spans` / `cold_start_phases` / `query_plan_stats` 把冷启动、历史查询与 patch 应用归因到具体瓶颈；详见 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md) §15 与 [`docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md`](docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md)。
+- **Snapshot-apply 策略 + 运行时 ops 慢根因统计表**（异步 `SnapshotApplyDatabase` 与面向 OpenClaw 同步 `DatabaseSync` 调用点的 `SnapshotApplySyncDatabase`）：本地热 WAL 库 + patch-ahead 日志 + 页级原地写入 PVC 上物化的 `snapshot.db`，幂等崩溃重放、单写者租约 fencing、零 compaction；跨节点 k3s NFS 的 OpenClaw 形态实测 948.1 turns/s（同次原版 68.4 的 13.9×），2.01 MB state 快照冷恢复 23.25 ms，5 个库 `integrity_check=ok` 且 725 会话 / 14,590 消息精确匹配。`runtime_ops` / `runtime_op_spans` / `cold_start_phases` / `query_plan_stats` 把冷启动、历史查询与 patch 应用归因到具体瓶颈；详见 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md) §15 与 [`docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md`](docs/zh-CN/sqlite-netvfs-adoption-validation-v2.md)。snapshot-apply 路径下两个门面的 WAL 捕获与 patch 发布都由独立 worker 线程执行（`snapshot-publisher-host.ts` / `snapshot-publisher-worker.ts`），主线程被阻塞时已提交帧仍会继续发布；`DeltaStreamDatabase` 的 delta 上传仍在主线程。
+- **原生 Rust 发布 sidecar**（`sidecar/`，`netvfs-sidecar 0.1.0`）：面向“应用继续用普通 SQLite 写本地热库”的形态 B；sidecar 独占 PVC 租约、tail `<db>-wal`、把 patch-ahead 页增量应用到 `snapshot.db` 并推进 `state.json`，提供 `seed`/`run`/`restore`/`ctl`、TCP 或 Unix 控制面与 [`sidecar/Dockerfile`](sidecar/Dockerfile)，不依赖 Node.js 运行时。已在 k3s 上真实 OpenClaw 2026.10.9 验证（421 MB agent 库、WS health/history/`chat.send`、发布 8 个 patch、restore 后 SHA-256 一致、冷重启通过）。详见 [`sidecar/README.zh-CN.md`](sidecar/README.zh-CN.md) 与 [`docs/zh-CN/incremental-sync-pod-integration.md`](docs/zh-CN/incremental-sync-pod-integration.md) §1.3。
 
 仓库同时提供**实测验证结果**、崩溃/完整性测试、Kubernetes PVC 使用指南、迁移手册，以及 **OpenClaw 2.x SQLite 迁移示例**。
 
@@ -22,14 +24,16 @@
 ```
 sqlite-netvfs/
 ├─ README.md / README.zh-CN.md    # 英文 / 中文说明
-├─ netvfs.so                       # 预编译 x86_64 Linux .so（sha256 5908c528…d7fa3bca）
+├─ netvfs.so                       # 预编译 x86_64 Linux .so（sha256 6dda4664…d30ac991）
 ├─ src/netvfs.c                    # 扩展源码（C）
 ├─ Makefile                        # 构建 / 测试 / 压测目标
 ├─ python/sqlite_netvfs.py         # Python 加载器 + PRAGMA 预设
 ├─ tests/
 │  ├─ test_smoke.py                # 扩展加载、计数器、延迟注入、组提交
-│  └─ test_classic.py              # 经典 SQLite ACID/锁/备份/恢复测试套件
+│  ├─ test_classic.py              # 经典 SQLite ACID/锁/备份/恢复测试套件
+│  └─ test_vfs_features.py         # 页校验、故障注入、延迟直方图
 ├─ drivers/ts-sqlite/              # 可选 TS 驱动：OpenClaw 适配、组提交、内联 netvfs
+├─ sidecar/                        # 原生 Rust 发布 sidecar（形态 B；MSRV 1.71）+ Dockerfile
 ├─ scripts/                        # 基准、崩溃、快照与真实 NFS 测试脚本
 ├─ benchmarks/results/             # 原始 JSON 结果（模拟 + 真实 NFSv4.2）
 ├─ docs/
@@ -39,6 +43,8 @@ sqlite-netvfs/
 │  ├─ validation-report.md         # 实测结果与 H1-H14 覆盖情况
 │  ├─ deltastream.md               # 增量 delta 流、冷加载调研与扩展下推方案
 │  ├─ runtime-ops-and-index-layer.md # 运行时 ops 统计表、慢根因追溯与索引层方案
+│  ├─ extension-capabilities.md    # 社区扩展能力调研与 C 层/驱动层分层
+│  ├─ incremental-sync-pod-integration.md # Pod 前提（PID 1 单属主）、state/租约/配置 schema 与落地方案
 │  ├─ data-guarantees.md           # 已验证与未验证的数据保证
 │  ├─ nfs-lab.md                   # 用 Docker 复现 NFSv4.2 测试端点
 │  └─ zh-CN/                       # 以上文档的中文版（含 sqlite-netvfs-adoption-validation-v2.md）
@@ -52,6 +58,7 @@ sqlite-netvfs/
 
 ## 发布产物
 
+- [`v0.2.5`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.5)：`netvfs.so`（重新构建，含页校验、故障注入、按 op 直方图与 CRC32C/SSE4.2 热路径优化）、`sqlite-netvfs-driver-0.2.5.tgz`（SnapshotApply 发布 worker、租约心跳 worker、同步停滞看门狗、热路径优化、稳定性 harness）、`netvfs-sidecar-0.1.0-linux-x86_64`（原生 Rust 发布 sidecar 二进制；源码与 `sidecar/Dockerfile` 在仓库内）以及 `SHA256SUMS`。
 - [`v0.2.4`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.4)：`sqlite-netvfs-driver-0.2.4.tgz`（SnapshotApply 干净重开快速路径，跳过重复整库拷贝与全库 `quick_check`，本地/durable 变化或崩溃仍完整恢复，并包含 v0.2.3 全部自愈修复）、`netvfs.so`（与 v0.2.2 同一构建）与 `SHA256SUMS`。
 - [`v0.2.3`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.3)：`sqlite-netvfs-driver-0.2.3.tgz`（SnapshotApply 冷恢复保留本地热库文件身份；租约支持同机死进程立即接管、跨 Pod 在 `leaseWaitMs` 内等待到期，并对强删/损坏 owner 执行 fence）、`netvfs.so`（与 v0.2.2 同一构建）与 `SHA256SUMS`。
 - [`v0.2.2`](https://github.com/pandazhangS/sqlite-netvfs/releases/tag/v0.2.2)：`netvfs.so`（Linux x86_64，sha256 `5908c528…d7fa3bca`）、`sqlite-netvfs-driver-0.2.2.tgz`（编译后的 JS + `.d.ts`，SnapshotApply 在本地 POSIX 持久化路径默认直写，`fastLocalPath` 可开启优化）与 `SHA256SUMS`。
@@ -62,7 +69,7 @@ sqlite-netvfs/
 ```bash
 # 1) 使用预编译库（Ubuntu 24.04 / glibc；先校验 sha256）
 sha256sum netvfs.so
-# 5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca  netvfs.so
+# 6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991  netvfs.so
 
 # 2) 或从源码重建（会下载 SQLite 3.45.1 amalgamation 头文件）
 make
@@ -135,6 +142,7 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 - `openOpenClawDatabaseSync(path, opts)`：与 `DatabaseSync` 同形的同步门面，套用 OpenClaw 文件系统策略；可选内联 `netvfs.so`（`file:...?vfs=netvfs`、计数器、扩展 `group=1`、`journalCache`）与 `lockingMode: "EXCLUSIVE"` 选项，不读环境变量。
 - `openOpenClawGroupCommitDatabase(path, opts)`：`write(tx => ...)` 把并发回调合并为一个事务/一次 COMMIT，每个回调带独立 `SAVEPOINT` 做错误隔离。
 - `openOpenClawSnapshotApplyDatabaseSync(localPath, durableDir, opts)` / `openSnapshotApplyDatabase(opts)`：本地热 WAL 库 + 页级增量写入 PVC 上物化的 `snapshot.db`（零 compaction），可选运行时 ops 慢根因归因与轻量内存 `metrics`。
+- `LeaseHeartbeat` + `SyncWatchdog` + `PublisherWorkerHost`：租约续期与 SnapshotApply 的 WAL 捕获/patch 发布都运行在 `worker_threads` worker（写入口用 `SharedArrayBuffer`/`Atomics` 同步检查，被 fence 的写抛 `ERR_FENCED`）；看门狗在超过 `syncStallTimeoutMs` 后以 `ERR_SYNC_STALE` 拒绝写入。已在本地、k3s XFS 与 k3s NFSv4.2 PVC 上通过七场景稳定性验证（各 14/14），并通过两个 SnapshotApply 门面的 worker 测试（6/6，主线程阻塞期间仍发布）；驱动全量测试 72 项：68 通过、4 跳过（原生 `.so`）、0 失败。详见 [`docs/zh-CN/validation-report.md`](docs/zh-CN/validation-report.md) §19–§20。Pod 部署前提（单属主进程，通常为容器 PID 1）、文件/配置 schema、A/B/C 形态选型与最小落地清单见 [`docs/zh-CN/incremental-sync-pod-integration.md`](docs/zh-CN/incremental-sync-pod-integration.md)；热路径优化（SSE4.2/slice-by-8 CRC32C、写计数去锁、发布 gate 与 SQL 分类缓存）的实测见 §21。
 
 真实 NFSv4.2 回环实测（Node 24.14.0、SQLite 3.51.2、8 个异步写者、`windowMs=2`，`bench/results/nfs-v42.json`）：
 
@@ -202,6 +210,7 @@ OpenClaw 使用 Node 内置 `node:sqlite` 的 `DatabaseSync`。 [`drivers/ts-sql
 ## 数据保证与经典 SQLite 测试
 
 - `tests/test_classic.py`（`make test-classic`）通过 `netvfs` 验证：ACID 提交/回滚、savepoint、约束原子性、外键、DELETE/TRUNCATE/PERSIST/WAL 模式、WAL checkpoint、`integrity_check`/`quick_check`、损坏页检测、在线备份/恢复、并发备份快照、`VACUUM`/`VACUUM INTO`/8K 页、锁竞争 + `busy_timeout`、EXCLUSIVE 保护、多线程组提交，以及 DELETE/PERSIST/WAL/组提交模式下的 `kill -9` 恢复。
+- `tests/test_vfs_features.py`（`make test-vfs-features`）验证 P0 扩展能力：32 桶延迟直方图、配置键、全部故障注入类型（含 `after`/`count`/路径后缀过滤），以及 rollback 与 WAL 模式下的页校验和损坏检测（`SQLITE_IOERR_DATA`）。
 - 崩溃测试脚本：`scripts/crash.py`、`scripts/crash_multi.py`、`scripts/nfs_crash.py`；快照一致性原型：`scripts/snapshot.py`。
 - 已验证与未验证内容（进程崩溃 vs 断电、单写者、毫秒级 RPO）：[`docs/zh-CN/data-guarantees.md`](docs/zh-CN/data-guarantees.md)。
 
@@ -227,6 +236,7 @@ OpenClaw 新版 SQLite 模式（共享 state 库 + 每 agent 独立库）有自�
 - `examples/openclaw-migration/tools/openclaw_migrate.py` — 离线 backup-API 迁移，含 fsync/原子 rename/manifest/行数校验
 - `examples/openclaw-migration/k8s/` — RWO 块设备、RWX NFS 单写者、本地热库+快照清单
 - [`examples/openclaw-migration/results/openclaw-pvc-validation.md`](examples/openclaw-migration/results/openclaw-pvc-validation.md) —— 含 OpenClaw 风格端到端负载对比（启动、历史读取、turn、删除、快照 sidecar）（[English](examples/openclaw-migration/results/openclaw-pvc-validation.en.md)）
+- [`examples/openclaw-migration/results/openclaw-real-gateway-k3s-20261224.json`](examples/openclaw-migration/results/openclaw-real-gateway-k3s-20261224.json) —— 真实 OpenClaw 2026.10.9 二进制证据：本地 XFS 与 NFSv4.2 PVC 上的 Gateway WS `health`/`sessions.list`/`chat.history`、`doctor`、session SQLite inspect 与冷重启持久化（可复用探针 `examples/openclaw-migration/tools/openclaw_gateway_ws_probe.mjs`）
 
 ---
 
@@ -234,8 +244,8 @@ OpenClaw 新版 SQLite 模式（共享 state 库 + 每 agent 独立库）有自�
 
 - 预编译 `netvfs.so` 基于 Ubuntu 24.04 x86_64 上的 SQLite 3.45.1 头文件编译；上线前请用 `make test` 在你的运行环境验证 ABI。
 - 验证使用**同主机 Docker 回环 NFSv4.2** 端点，不是跨机网络；真实网络 RTT、服务端重启与网络分区下的延迟/吞吐和故障模式会不同。
-- 未验证：断电持久性、RWO 块设备（Ceph RBD/Longhorn）、跨主机故障切换/fencing、OpenClaw 二进制/doctor 在 NFS 上的端到端链路、`nolock`。
-- `group=1` 为实验项，取决于后端同步成本；默认 `group=0`。`journal_cache` 与 `lockingMode=EXCLUSIVE` 假设单写者（`EXCLUSIVE` 还要求每库单连接）；新进程在缓存生效前对每个库执行一次真实热 journal 探测。`netvfs_config` 为进程级全局配置；生产环境不要开启延迟注入。
+- 真实 OpenClaw 2026.10.9 二进制验证已覆盖本地 XFS 与 NFSv4.2 PVC 上的 Gateway WebSocket `health`/`sessions.list`/`chat.history`、冷重启持久化、`openclaw doctor` 与 `--session-sqlite inspect`（`docs/zh-CN/validation-report.md` §18）。未验证：断电持久性、RWO 块设备（Ceph RBD/Longhorn）、跨主机故障切换/fencing、真实二进制的持续并发 turn 写路径、真实 Gateway 接入 netvfs SnapshotApply shim（多句柄并发打开失败；Pod 部署前提为单属主进程、通常即容器 PID 1，见 [`docs/zh-CN/incremental-sync-pod-integration.md`](docs/zh-CN/incremental-sync-pod-integration.md)）、`nolock`。
+- `group=1` 为实验项，取决于后端同步成本；默认 `group=0`。`journal_cache` 与 `lockingMode=EXCLUSIVE` 假设单写者（`EXCLUSIVE` 还要求每库单连接）；新进程在缓存生效前对每个库执行一次真实热 journal 探测。`netvfs_config` 为进程级全局配置；生产环境不要开启延迟注入。`page_checksum` 仅对通过 `netvfs_reserve_bytes()` 显式设置 8 字节保留区的数据库生效（走 `sqlite3_file_control`；SQLite 3.45.1 无 `PRAGMA reserve_bytes`），故障注入与配置均为进程级全局状态，仅用于验证环境。
 
 ## 许可证
 

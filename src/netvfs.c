@@ -19,12 +19,24 @@
 **      per database before the cache is populated.
 **
 ** SQL functions registered on every connection that loads the extension:
-**   netvfs_stats()            -> JSON text with config + counters
-**   netvfs_reset()            -> zero counters, returns 1
+**   netvfs_stats()            -> JSON text with config + counters + fault
+**   netvfs_reset()            -> zero counters/histograms, disarm faults
 **   netvfs_config(key, val)   -> set config key, returns new value
 **   netvfs_config(key)        -> read config key
+**   netvfs_hist()             -> JSON per-op latency histogram (fixed buckets)
+**   netvfs_fault('off')       -> disarm fault injection
+**   netvfs_fault('status')    -> JSON fault-injection state
+**   netvfs_fault(op, after, kind [, count [, path_suffix]])
+**                             -> skip `after` matching ops, then inject `count`
+**   netvfs_reserve_bytes([schema]) -> set reserve_bytes=8 for page checksums
 ** Config keys: sync_us, meta_us, write_us, lock_us, window_us, group,
-**              serialize, journal_cache
+**              serialize, journal_cache, timing, page_checksum
+**
+** Page checksums: when a database has a reserve-bytes value of 8 (see
+** netvfs_reserve_bytes), every full page written stores a CRC32C + "NFCK"
+** magic in its last 8 bytes. Full-page reads verify it when page_checksum=1,
+** returning SQLITE_IOERR_DATA on mismatch. Non-checksum databases are
+** counted as skipped and unaffected.
 */
 #define _GNU_SOURCE
 #include "sqlite3.h"
@@ -33,7 +45,9 @@ SQLITE_EXTENSION_INIT1
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,9 +68,11 @@ typedef struct NetCfg {
   long long group;
   long long serialize;
   long long journal_cache;
+  long long timing;
+  long long page_checksum;
 } NetCfg;
 
-static NetCfg g_cfg = { 0, 0, 0, 0, 500, 0, 0, 0 };
+static NetCfg g_cfg = { 0, 0, 0, 0, 500, 0, 0, 0, 1, 1 };
 
 static struct {
   unsigned long long opens;
@@ -74,6 +90,10 @@ static struct {
   unsigned long long group_batches;
   unsigned long long journal_skips; /* cold-journal probes answered from cache */
   unsigned long long journal_marks; /* journal header state observations */
+  unsigned long long page_checks_written;
+  unsigned long long page_checks_verified;
+  unsigned long long page_checks_mismatch;
+  unsigned long long page_checks_skipped;
 } g_cnt;
 
 #define CNT_ADD(field, v) \
@@ -81,6 +101,416 @@ static struct {
 #define CNT_GET(field) __atomic_load_n(&g_cnt.field, __ATOMIC_RELAXED)
 #define CFG_GET(field) __atomic_load_n(&g_cfg.field, __ATOMIC_RELAXED)
 #define CFG_SET(field, v) __atomic_store_n(&g_cfg.field, (v), __ATOMIC_RELAXED)
+
+/* ---------------- fixed-bucket latency histograms ---------------- */
+
+typedef enum {
+  H_OPEN = 0,
+  H_READ,
+  H_WRITE,
+  H_SYNC,
+  H_LOCK,
+  H_UNLOCK,
+  H_TRUNCATE,
+  H_DELETE,
+  H_ACCESS,
+  H_NUM
+} HistOp;
+
+#define HIST_BUCKETS 32
+
+typedef struct HistStat {
+  unsigned long long count;
+  unsigned long long sum_ns;
+  unsigned long long min_ns; /* 0 means unset */
+  unsigned long long max_ns;
+  unsigned long long buckets[HIST_BUCKETS];
+} HistStat;
+
+static HistStat g_hist[H_NUM];
+
+static unsigned long long mono_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (unsigned long long)ts.tv_sec * 1000000000ULL +
+         (unsigned long long)ts.tv_nsec;
+}
+
+static void hist_record(HistOp op, unsigned long long ns) {
+  HistStat *h = &g_hist[op];
+  unsigned long long cur;
+  int b = 0;
+  __atomic_fetch_add(&h->count, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&h->sum_ns, ns, __ATOMIC_RELAXED);
+  cur = __atomic_load_n(&h->min_ns, __ATOMIC_RELAXED);
+  while (cur == 0 || ns < cur) {
+    if (__atomic_compare_exchange_n(&h->min_ns, &cur, ns, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+  }
+  cur = __atomic_load_n(&h->max_ns, __ATOMIC_RELAXED);
+  while (ns > cur) {
+    if (__atomic_compare_exchange_n(&h->max_ns, &cur, ns, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+  }
+  if (ns == 0) {
+    b = 0;
+  } else {
+#if defined(__GNUC__) || defined(__clang__)
+    {
+      int lg = 63 - __builtin_clzll(ns);
+      b = lg >= HIST_BUCKETS ? HIST_BUCKETS - 1 : lg;
+    }
+#else
+    while (b < HIST_BUCKETS - 1 && (ns >> (b + 1)) != 0) b++;
+#endif
+  }
+  __atomic_fetch_add(&h->buckets[b], 1, __ATOMIC_RELAXED);
+}
+
+static unsigned long long hist_percentile(const HistStat *h, unsigned pct) {
+  unsigned long long count = __atomic_load_n(&h->count, __ATOMIC_RELAXED);
+  unsigned long long rank, acc = 0;
+  int b;
+  if (count == 0) return 0;
+  rank = (count * (unsigned long long)pct + 99) / 100;
+  if (rank == 0) rank = 1;
+  for (b = 0; b < HIST_BUCKETS; b++) {
+    acc += __atomic_load_n(&h->buckets[b], __ATOMIC_RELAXED);
+    if (acc >= rank) return (1ULL << (b + 1)) - 1;
+  }
+  return __atomic_load_n(&h->max_ns, __ATOMIC_RELAXED);
+}
+
+static const char *hist_op_name(int op) {
+  switch (op) {
+    case H_OPEN: return "open";
+    case H_READ: return "read";
+    case H_WRITE: return "write";
+    case H_SYNC: return "sync";
+    case H_LOCK: return "lock";
+    case H_UNLOCK: return "unlock";
+    case H_TRUNCATE: return "truncate";
+    case H_DELETE: return "delete";
+    case H_ACCESS: return "access";
+    default: return "?";
+  }
+}
+
+/* Small growable JSON builder for SQL result text. */
+typedef struct JsonBuf {
+  char *p;
+  size_t len;
+  size_t cap;
+  int oom;
+} JsonBuf;
+
+static void jb_appendf(JsonBuf *jb, const char *fmt, ...) {
+  char tmp[512];
+  va_list ap;
+  int n;
+  if (jb->oom) return;
+  va_start(ap, fmt);
+  n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    jb->oom = 1;
+    return;
+  }
+  if ((size_t)n >= sizeof(tmp)) n = (int)sizeof(tmp) - 1;
+  if (jb->len + (size_t)n + 1 > jb->cap) {
+    size_t ncap = jb->cap ? jb->cap : 4096;
+    char *np;
+    while (ncap < jb->len + (size_t)n + 1) ncap *= 2;
+    np = (char *)realloc(jb->p, ncap);
+    if (!np) {
+      jb->oom = 1;
+      return;
+    }
+    jb->p = np;
+    jb->cap = ncap;
+  }
+  memcpy(jb->p + jb->len, tmp, (size_t)n);
+  jb->len += (size_t)n;
+  jb->p[jb->len] = 0;
+}
+
+/* ---------------- fault injection ---------------- */
+
+enum FaultOp {
+  FO_OPEN = 1,
+  FO_READ,
+  FO_WRITE,
+  FO_SYNC,
+  FO_LOCK,
+  FO_UNLOCK,
+  FO_TRUNCATE,
+  FO_DELETE,
+  FO_ACCESS
+};
+
+enum FaultKind {
+  FK_EIO = 1,
+  FK_ENOSPC,
+  FK_SHORT_READ,
+  FK_SHORT_WRITE,
+  FK_TORN_WRITE
+};
+
+typedef struct FaultState {
+  int enabled;
+  int op;
+  int kind;
+  long long after;
+  long long count;
+  long long seen;
+  long long injected;
+  char suffix[256];
+} FaultState;
+
+static FaultState g_fault;
+static pthread_mutex_t g_fmu = PTHREAD_MUTEX_INITIALIZER;
+
+static const char *fault_op_name(int op) {
+  switch (op) {
+    case FO_OPEN: return "open";
+    case FO_READ: return "read";
+    case FO_WRITE: return "write";
+    case FO_SYNC: return "sync";
+    case FO_LOCK: return "lock";
+    case FO_UNLOCK: return "unlock";
+    case FO_TRUNCATE: return "truncate";
+    case FO_DELETE: return "delete";
+    case FO_ACCESS: return "access";
+    default: return "";
+  }
+}
+
+static int fault_op_code(const char *name) {
+  int op;
+  for (op = FO_OPEN; op <= FO_ACCESS; op++) {
+    if (strcmp(name, fault_op_name(op)) == 0) return op;
+  }
+  return 0;
+}
+
+static const char *fault_kind_name(int kind) {
+  switch (kind) {
+    case FK_EIO: return "eio";
+    case FK_ENOSPC: return "enospc";
+    case FK_SHORT_READ: return "short_read";
+    case FK_SHORT_WRITE: return "short_write";
+    case FK_TORN_WRITE: return "torn_write";
+    default: return "";
+  }
+}
+
+static int fault_kind_code(const char *name) {
+  if (strcmp(name, "eio") == 0) return FK_EIO;
+  if (strcmp(name, "enospc") == 0) return FK_ENOSPC;
+  if (strcmp(name, "short_read") == 0) return FK_SHORT_READ;
+  if (strcmp(name, "short_write") == 0) return FK_SHORT_WRITE;
+  if (strcmp(name, "torn_write") == 0) return FK_TORN_WRITE;
+  return 0;
+}
+
+static int path_has_suffix(const char *path, const char *suffix) {
+  size_t np, ns;
+  if (!suffix || !suffix[0]) return 1;
+  if (!path) return 0;
+  np = strlen(path);
+  ns = strlen(suffix);
+  return np >= ns && strcmp(path + np - ns, suffix) == 0;
+}
+
+/* Called before each VFS operation; returns a non-zero FaultKind to inject. */
+static int fault_check(int op, const char *path) {
+  int kind = 0;
+  if (!__atomic_load_n(&g_fault.enabled, __ATOMIC_ACQUIRE)) return 0;
+  pthread_mutex_lock(&g_fmu);
+  if (g_fault.enabled && g_fault.op == op && path_has_suffix(path, g_fault.suffix)) {
+    long long idx = g_fault.seen++;
+    if (idx >= g_fault.after && idx < g_fault.after + g_fault.count) {
+      kind = g_fault.kind;
+      g_fault.injected++;
+    }
+  }
+  pthread_mutex_unlock(&g_fmu);
+  return kind;
+}
+
+static int fault_error_code(int op, int kind) {
+  if (kind == FK_ENOSPC) return SQLITE_FULL;
+  switch (op) {
+    case FO_OPEN: return SQLITE_CANTOPEN;
+    case FO_READ: return SQLITE_IOERR_READ;
+    case FO_WRITE: return SQLITE_IOERR_WRITE;
+    case FO_SYNC: return SQLITE_IOERR_FSYNC;
+    case FO_LOCK:
+    case FO_UNLOCK: return SQLITE_IOERR_LOCK;
+    case FO_TRUNCATE: return SQLITE_IOERR_TRUNCATE;
+    case FO_DELETE: return SQLITE_IOERR_DELETE;
+    case FO_ACCESS: return SQLITE_IOERR_ACCESS;
+    default: return SQLITE_IOERR;
+  }
+}
+
+static void format_fault_json(char *z, size_t n) {
+  char suffix[512];
+  size_t i, j = 0;
+  int enabled, op, kind;
+  long long after, count, seen, injected;
+  pthread_mutex_lock(&g_fmu);
+  enabled = g_fault.enabled;
+  op = g_fault.op;
+  kind = g_fault.kind;
+  after = g_fault.after;
+  count = g_fault.count;
+  seen = g_fault.seen;
+  injected = g_fault.injected;
+  for (i = 0; g_fault.suffix[i] && j + 2 < sizeof(suffix); i++) {
+    char c = g_fault.suffix[i];
+    if (c == '"' || c == '\\') suffix[j++] = '\\';
+    suffix[j++] = c;
+  }
+  suffix[j] = 0;
+  pthread_mutex_unlock(&g_fmu);
+  snprintf(z, n,
+           "{\"enabled\":%d,\"op\":\"%s\",\"kind\":\"%s\",\"after\":%lld,"
+           "\"count\":%lld,\"seen\":%lld,\"injected\":%lld,\"suffix\":\"%s\"}",
+           enabled, fault_op_name(op), fault_kind_name(kind), after, count,
+           seen, injected, suffix);
+}
+
+/* ---------------- page checksums (CRC32C + magic) ---------------- */
+
+#define PAGE_CKSUM_BYTES 8
+#define CRC32C_POLY 0x82F63B78u
+
+/* Slice-by-8 tables: eight independent lookups per 8 bytes shorten the serial
+** CRC dependency chain compared with the classic byte-at-a-time loop. */
+static uint32_t g_crc32c_table[8][256];
+static uint32_t (*g_crc32c_impl)(const unsigned char *p, size_t n);
+static pthread_once_t g_crc32c_once = PTHREAD_ONCE_INIT;
+
+static void crc32c_init_table(void) {
+  unsigned i;
+  int k;
+  for (i = 0; i < 256; i++) {
+    uint32_t c = i;
+    for (k = 0; k < 8; k++) {
+      c = (c & 1) ? (CRC32C_POLY ^ (c >> 1)) : (c >> 1);
+    }
+    g_crc32c_table[0][i] = c;
+  }
+  for (k = 1; k < 8; k++) {
+    for (i = 0; i < 256; i++) {
+      uint32_t c = g_crc32c_table[k - 1][i];
+      g_crc32c_table[k][i] = (c >> 8) ^ g_crc32c_table[0][c & 0xff];
+    }
+  }
+}
+
+static uint32_t crc32c_slice8(const unsigned char *p, size_t n) {
+  uint32_t crc = 0xffffffffu;
+  while (n >= 8) {
+    uint64_t v = (uint64_t)p[0] | ((uint64_t)p[1] << 8) |
+                 ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+                 ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+                 ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+    crc ^= (uint32_t)v;
+    crc = g_crc32c_table[7][crc & 0xff] ^
+          g_crc32c_table[6][(crc >> 8) & 0xff] ^
+          g_crc32c_table[5][(crc >> 16) & 0xff] ^
+          g_crc32c_table[4][(crc >> 24) & 0xff] ^
+          g_crc32c_table[3][(uint32_t)(v >> 32) & 0xff] ^
+          g_crc32c_table[2][(uint32_t)(v >> 40) & 0xff] ^
+          g_crc32c_table[1][(uint32_t)(v >> 48) & 0xff] ^
+          g_crc32c_table[0][(uint32_t)(v >> 56) & 0xff];
+    p += 8;
+    n -= 8;
+  }
+  while (n--) crc = g_crc32c_table[0][(crc ^ *p++) & 0xff] ^ (crc >> 8);
+  return crc ^ 0xffffffffu;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+/* SSE4.2 CRC32 instruction, selected at runtime so the extension still loads
+** on CPUs without the feature. */
+__attribute__((target("sse4.2")))
+static uint32_t crc32c_x86_sse42(const unsigned char *p, size_t n) {
+  uint64_t crc = 0xffffffffu;
+  while (n >= 8) {
+    uint64_t v = (uint64_t)p[0] | ((uint64_t)p[1] << 8) |
+                 ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+                 ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+                 ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+    __asm__("crc32q %1, %0" : "+r"(crc) : "r"(v));
+    p += 8;
+    n -= 8;
+  }
+  if (n >= 4) {
+    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    __asm__("crc32l %1, %k0" : "+r"(crc) : "r"(v));
+    p += 4;
+    n -= 4;
+  }
+  while (n--) {
+    unsigned char b = *p++;
+    __asm__("crc32b %b1, %k0" : "+r"(crc) : "r"(b));
+  }
+  return (uint32_t)crc ^ 0xffffffffu;
+}
+#endif
+
+static void crc32c_init_dispatch(void) {
+  crc32c_init_table();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (__builtin_cpu_supports("sse4.2")) {
+    g_crc32c_impl = crc32c_x86_sse42;
+    return;
+  }
+#endif
+  g_crc32c_impl = crc32c_slice8;
+}
+
+static uint32_t crc32c_bytes(const unsigned char *p, size_t n) {
+  pthread_once(&g_crc32c_once, crc32c_init_dispatch);
+  return g_crc32c_impl(p, n);
+}
+
+static int cksum_page_eligible(int iAmt) {
+  return iAmt >= 512 && iAmt <= 65536 && (iAmt & (iAmt - 1)) == 0;
+}
+
+static int is_sqlite_header_page(const void *zBuf, int iAmt, sqlite3_int64 iOfst) {
+  return iOfst == 0 && iAmt >= 100 &&
+         memcmp(zBuf, "SQLite format 3", 16) == 0;
+}
+
+static void page_checksum_store(unsigned char *page, int n) {
+  uint32_t crc = crc32c_bytes(page, (size_t)(n - PAGE_CKSUM_BYTES));
+  page[n - 8] = (unsigned char)(crc & 0xff);
+  page[n - 7] = (unsigned char)((crc >> 8) & 0xff);
+  page[n - 6] = (unsigned char)((crc >> 16) & 0xff);
+  page[n - 5] = (unsigned char)((crc >> 24) & 0xff);
+  page[n - 4] = 'N';
+  page[n - 3] = 'F';
+  page[n - 2] = 'C';
+  page[n - 1] = 'K';
+}
+
+static int page_checksum_verify(const unsigned char *page, int n) {
+  uint32_t stored, crc;
+  if (page[n - 4] != 'N' || page[n - 3] != 'F' ||
+      page[n - 2] != 'C' || page[n - 1] != 'K') {
+    return 0;
+  }
+  stored = (uint32_t)page[n - 8] | ((uint32_t)page[n - 7] << 8) |
+           ((uint32_t)page[n - 6] << 16) | ((uint32_t)page[n - 5] << 24);
+  crc = crc32c_bytes(page, (size_t)(n - PAGE_CKSUM_BYTES));
+  return crc == stored;
+}
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
@@ -201,6 +631,8 @@ struct NetFile {
   int sfd;
   dev_t dev;
   int have_dev;
+  int cksm; /* 1 when the database header reserves 8 checksum bytes/page */
+  int is_journal; /* cached basename suffix check for journal hot paths */
   NetFile *prev;
   NetFile *next;
 };
@@ -294,7 +726,8 @@ static void run_group_batch(NetFile *leader_nf) {
   }
 
   for (f = g_files; f; f = f->next) {
-    if (f->writes > f->durable && ensure_sfd(f) >= 0) {
+    unsigned long long fw = __atomic_load_n(&f->writes, __ATOMIC_ACQUIRE);
+    if (fw > f->durable && ensure_sfd(f) >= 0) {
       if (nt == cap) {
         int ncap = cap ? cap * 2 : 16;
         Target *ntg = realloc(tg, (size_t)ncap * sizeof(Target));
@@ -303,7 +736,7 @@ static void run_group_batch(NetFile *leader_nf) {
         cap = ncap;
       }
       tg[nt].nf = f;
-      tg[nt].target = f->writes;
+      tg[nt].target = fw;
       tg[nt].dev = f->dev;
       f->sync_ref++;
       nt++;
@@ -312,12 +745,15 @@ static void run_group_batch(NetFile *leader_nf) {
 
   /* If the leader's own file could not be captured (e.g. no path), fall back
   ** to a direct fsync for it so it never spins. */
-  if (nt == 0 && leader_nf && leader_nf->writes > leader_nf->durable) {
+  if (nt == 0 && leader_nf &&
+      __atomic_load_n(&leader_nf->writes, __ATOMIC_ACQUIRE) > leader_nf->durable) {
+    unsigned long long lw;
     pthread_mutex_unlock(&g_mu);
     i = real_sync(leader_nf, 0);
+    lw = __atomic_load_n(&leader_nf->writes, __ATOMIC_ACQUIRE);
     pthread_mutex_lock(&g_mu);
-    if (leader_nf->in_list && leader_nf->writes > leader_nf->durable) {
-      leader_nf->durable = leader_nf->writes;
+    if (leader_nf->in_list && lw > leader_nf->durable) {
+      leader_nf->durable = lw;
       leader_nf->last_rc = i;
     }
     g_leader = 0;
@@ -398,7 +834,7 @@ static int net_sync(NetFile *nf, int flags) {
     pthread_mutex_unlock(&g_mu);
     return real_sync(nf, flags);
   }
-  need = nf->writes;
+  need = __atomic_load_n(&nf->writes, __ATOMIC_ACQUIRE);
   if (need == 0 || need <= nf->durable) {
     rc = (need <= nf->durable && need != 0) ? nf->last_rc : SQLITE_OK;
     if (need == 0) {
@@ -455,58 +891,145 @@ static int nxClose(sqlite3_file *pFile) {
 static int nxRead(sqlite3_file *pFile, void *zBuf, int iAmt, sqlite3_int64 iOfst) {
   NetFile *nf = (NetFile *)pFile;
   int rc;
+  int timed = CFG_GET(timing) != 0;
+  unsigned long long t0 = timed ? mono_ns() : 0;
+  int kind;
   CNT_ADD(reads, 1);
-  rc = nf->real->pMethods->xRead(nf->real, zBuf, iAmt, iOfst);
-  if (is_journal_path(nf->path) && iOfst == 0 && iAmt >= 1) {
+  kind = fault_check(FO_READ, nf->path);
+  if (kind == FK_SHORT_READ) {
+    int half = iAmt / 2;
+    if (half < 1) half = 1;
+    rc = nf->real->pMethods->xRead(nf->real, zBuf, half, iOfst);
+    if (rc == SQLITE_OK || rc == SQLITE_IOERR_SHORT_READ) {
+      memset((char *)zBuf + half, 0, (size_t)(iAmt - half));
+      rc = SQLITE_IOERR_SHORT_READ;
+    }
+  } else if (kind) {
+    rc = fault_error_code(FO_READ, kind);
+  } else {
+    rc = nf->real->pMethods->xRead(nf->real, zBuf, iAmt, iOfst);
+  }
+  if (rc == SQLITE_OK) {
+    if (is_sqlite_header_page(zBuf, iAmt, iOfst)) {
+      nf->cksm = (((const unsigned char *)zBuf)[20] == PAGE_CKSUM_BYTES) ? 1 : 0;
+    }
+    if (cksum_page_eligible(iAmt)) {
+      if (nf->cksm) {
+        if (CFG_GET(page_checksum)) {
+          CNT_ADD(page_checks_verified, 1);
+          if (!page_checksum_verify((const unsigned char *)zBuf, iAmt)) {
+            CNT_ADD(page_checks_mismatch, 1);
+            sqlite3_log(SQLITE_IOERR_DATA,
+                        "netvfs checksum mismatch at offset %lld of \"%s\"",
+                        (long long)iOfst, nf->path ? nf->path : "?");
+            rc = SQLITE_IOERR_DATA;
+          }
+        }
+      } else {
+        CNT_ADD(page_checks_skipped, 1);
+      }
+    }
+  }
+  if (nf->is_journal && iOfst == 0 && iAmt >= 1) {
     if (rc == SQLITE_OK) {
       journal_note_state(nf->path, ((const unsigned char *)zBuf)[0] == 0);
     } else if (rc == SQLITE_IOERR_SHORT_READ) {
       journal_note_state(nf->path, 1);
     }
   }
+  if (timed) hist_record(H_READ, mono_ns() - t0);
   return rc;
+}
+
+static int raw_write(NetFile *nf, const void *zBuf, int iAmt, sqlite3_int64 iOfst) {
+  return nf->real->pMethods->xWrite(nf->real, zBuf, iAmt, iOfst);
 }
 
 static int nxWrite(sqlite3_file *pFile, const void *zBuf, int iAmt,
                    sqlite3_int64 iOfst) {
   NetFile *nf = (NetFile *)pFile;
   long long wu = CFG_GET(write_us);
+  int timed = CFG_GET(timing) != 0;
+  unsigned long long t0 = timed ? mono_ns() : 0;
+  int kind;
   int rc;
   if (wu > 0) sleep_us(wu);
-  rc = nf->real->pMethods->xWrite(nf->real, zBuf, iAmt, iOfst);
+  if (is_sqlite_header_page(zBuf, iAmt, iOfst)) {
+    nf->cksm = (((const unsigned char *)zBuf)[20] == PAGE_CKSUM_BYTES) ? 1 : 0;
+  }
+  if (nf->cksm && cksum_page_eligible(iAmt)) {
+    page_checksum_store((unsigned char *)zBuf, iAmt);
+    CNT_ADD(page_checks_written, 1);
+  }
+  kind = fault_check(FO_WRITE, nf->path);
+  if (kind == FK_SHORT_WRITE || kind == FK_TORN_WRITE) {
+    int half = iAmt / 2;
+    if (half < 1) half = 1;
+    rc = raw_write(nf, zBuf, half, iOfst);
+    if (rc == SQLITE_OK && kind == FK_TORN_WRITE) {
+      char *zeros = (char *)calloc(1, (size_t)(iAmt - half));
+      if (zeros) {
+        rc = raw_write(nf, zeros, iAmt - half, iOfst + half);
+        free(zeros);
+      } else {
+        rc = SQLITE_NOMEM;
+      }
+    }
+    if (rc == SQLITE_OK) rc = SQLITE_IOERR_WRITE;
+  } else if (kind) {
+    rc = fault_error_code(FO_WRITE, kind);
+  } else {
+    rc = raw_write(nf, zBuf, iAmt, iOfst);
+  }
   CNT_ADD(writes, 1);
   CNT_ADD(write_bytes, (unsigned long long)iAmt);
   if (rc == SQLITE_OK) {
-    pthread_mutex_lock(&g_mu);
-    nf->writes++;
-    pthread_mutex_unlock(&g_mu);
-    if (is_journal_path(nf->path)) {
+    __atomic_fetch_add(&nf->writes, 1, __ATOMIC_RELEASE);
+    if (nf->is_journal) {
       int cold = iOfst == 0 && iAmt >= 1 && ((const unsigned char *)zBuf)[0] == 0;
       journal_note_state(nf->path, cold);
     }
   }
+  if (timed) hist_record(H_WRITE, mono_ns() - t0);
   return rc;
 }
 
 static int nxTruncate(sqlite3_file *pFile, sqlite3_int64 size) {
   NetFile *nf = (NetFile *)pFile;
+  int timed = CFG_GET(timing) != 0;
+  unsigned long long t0 = timed ? mono_ns() : 0;
+  int kind;
   int rc;
   CNT_ADD(truncates, 1);
-  rc = nf->real->pMethods->xTruncate(nf->real, size);
+  kind = fault_check(FO_TRUNCATE, nf->path);
+  if (kind) rc = fault_error_code(FO_TRUNCATE, kind);
+  else rc = nf->real->pMethods->xTruncate(nf->real, size);
   if (rc == SQLITE_OK) {
-    pthread_mutex_lock(&g_mu);
-    nf->writes++;
-    pthread_mutex_unlock(&g_mu);
-    if (is_journal_path(nf->path)) {
+    __atomic_fetch_add(&nf->writes, 1, __ATOMIC_RELEASE);
+    if (size == 0) nf->cksm = 0;
+    if (nf->is_journal) {
       if (size == 0) journal_note_state(nf->path, 1);
       else journal_forget(nf->path);
     }
   }
+  if (timed) hist_record(H_TRUNCATE, mono_ns() - t0);
   return rc;
 }
 
 static int nxSync(sqlite3_file *pFile, int flags) {
-  return net_sync((NetFile *)pFile, flags);
+  NetFile *nf = (NetFile *)pFile;
+  int timed = CFG_GET(timing) != 0;
+  unsigned long long t0 = timed ? mono_ns() : 0;
+  int kind = fault_check(FO_SYNC, nf->path);
+  int rc;
+  if (kind) {
+    CNT_ADD(syncs, 1);
+    rc = fault_error_code(FO_SYNC, kind);
+  } else {
+    rc = net_sync(nf, flags);
+  }
+  if (timed) hist_record(H_SYNC, mono_ns() - t0);
+  return rc;
 }
 
 static int nxFileSize(sqlite3_file *pFile, sqlite3_int64 *pSize) {
@@ -517,17 +1040,33 @@ static int nxFileSize(sqlite3_file *pFile, sqlite3_int64 *pSize) {
 static int nxLock(sqlite3_file *pFile, int eLock) {
   NetFile *nf = (NetFile *)pFile;
   long long lu = CFG_GET(lock_us);
+  int timed = CFG_GET(timing) != 0;
+  unsigned long long t0 = timed ? mono_ns() : 0;
+  int kind;
+  int rc;
   CNT_ADD(locks, 1);
   if (lu > 0) sleep_us(lu);
-  return nf->real->pMethods->xLock(nf->real, eLock);
+  kind = fault_check(FO_LOCK, nf->path);
+  if (kind) rc = fault_error_code(FO_LOCK, kind);
+  else rc = nf->real->pMethods->xLock(nf->real, eLock);
+  if (timed) hist_record(H_LOCK, mono_ns() - t0);
+  return rc;
 }
 
 static int nxUnlock(sqlite3_file *pFile, int eLock) {
   NetFile *nf = (NetFile *)pFile;
   long long lu = CFG_GET(lock_us);
+  int timed = CFG_GET(timing) != 0;
+  unsigned long long t0 = timed ? mono_ns() : 0;
+  int kind;
+  int rc;
   CNT_ADD(unlocks, 1);
   if (lu > 0) sleep_us(lu);
-  return nf->real->pMethods->xUnlock(nf->real, eLock);
+  kind = fault_check(FO_UNLOCK, nf->path);
+  if (kind) rc = fault_error_code(FO_UNLOCK, kind);
+  else rc = nf->real->pMethods->xUnlock(nf->real, eLock);
+  if (timed) hist_record(H_UNLOCK, mono_ns() - t0);
+  return rc;
 }
 
 static int nxCheckReservedLock(sqlite3_file *pFile, int *pResOut) {
@@ -615,49 +1154,77 @@ static int nxOpen(sqlite3_vfs *pVfs, const char *zName, sqlite3_file *pFile,
                   int flags, int *pOutFlags) {
   sqlite3_vfs *realv = (sqlite3_vfs *)pVfs->pAppData;
   NetFile *nf = (NetFile *)pFile;
+  int timed = CFG_GET(timing) != 0;
+  unsigned long long t0 = timed ? mono_ns() : 0;
+  int kind;
   int rc;
   long long mu = CFG_GET(meta_us);
   CNT_ADD(opens, 1);
   if (mu > 0) sleep_us(mu);
-  memset(nf, 0, sizeof(NetFile));
-  nf->real = (sqlite3_file *)((char *)pFile + NET_OFFSET);
-  nf->sfd = -1;
-  nf->last_rc = SQLITE_OK;
-  rc = realv->xOpen(realv, zName, nf->real, flags, pOutFlags);
-  if (rc != SQLITE_OK) return rc;
-  nf->base.pMethods = &g_io_methods;
-  if (zName) nf->path = strdup(zName);
-  pthread_mutex_lock(&g_mu);
-  nf->in_list = 1;
-  nf->next = g_files;
-  nf->prev = NULL;
-  if (g_files) g_files->prev = nf;
-  g_files = nf;
-  pthread_mutex_unlock(&g_mu);
-  return SQLITE_OK;
+  kind = fault_check(FO_OPEN, zName);
+  if (kind) {
+    rc = fault_error_code(FO_OPEN, kind);
+  } else {
+    memset(nf, 0, sizeof(NetFile));
+    nf->real = (sqlite3_file *)((char *)pFile + NET_OFFSET);
+    nf->sfd = -1;
+    nf->last_rc = SQLITE_OK;
+    nf->is_journal = is_journal_path(zName);
+    rc = realv->xOpen(realv, zName, nf->real, flags, pOutFlags);
+    if (rc == SQLITE_OK) {
+      nf->base.pMethods = &g_io_methods;
+      if (zName) nf->path = strdup(zName);
+      pthread_mutex_lock(&g_mu);
+      nf->in_list = 1;
+      nf->next = g_files;
+      nf->prev = NULL;
+      if (g_files) g_files->prev = nf;
+      g_files = nf;
+      pthread_mutex_unlock(&g_mu);
+    }
+  }
+  if (timed) hist_record(H_OPEN, mono_ns() - t0);
+  return rc;
 }
 
 static int nxDelete(sqlite3_vfs *pVfs, const char *zName, int syncDir) {
   sqlite3_vfs *realv = (sqlite3_vfs *)pVfs->pAppData;
   long long mu = CFG_GET(meta_us);
+  int timed = CFG_GET(timing) != 0;
+  unsigned long long t0 = timed ? mono_ns() : 0;
+  int kind;
+  int rc;
   CNT_ADD(deletes, 1);
   if (mu > 0) sleep_us(mu);
   if (is_journal_path(zName)) journal_forget(zName);
-  return realv->xDelete(realv, zName, syncDir);
+  kind = fault_check(FO_DELETE, zName);
+  if (kind) rc = fault_error_code(FO_DELETE, kind);
+  else rc = realv->xDelete(realv, zName, syncDir);
+  if (timed) hist_record(H_DELETE, mono_ns() - t0);
+  return rc;
 }
 
 static int nxAccess(sqlite3_vfs *pVfs, const char *zName, int flags, int *pResOut) {
   sqlite3_vfs *realv = (sqlite3_vfs *)pVfs->pAppData;
   long long mu = CFG_GET(meta_us);
+  int timed = CFG_GET(timing) != 0;
+  unsigned long long t0 = timed ? mono_ns() : 0;
+  int kind;
+  int rc;
   CNT_ADD(accesses, 1);
   if (flags == SQLITE_ACCESS_EXISTS && is_journal_path(zName) &&
       journal_is_cached_cold(zName)) {
     CNT_ADD(journal_skips, 1);
     *pResOut = 0;
+    if (timed) hist_record(H_ACCESS, mono_ns() - t0);
     return SQLITE_OK;
   }
   if (mu > 0) sleep_us(mu);
-  return realv->xAccess(realv, zName, flags, pResOut);
+  kind = fault_check(FO_ACCESS, zName);
+  if (kind) rc = fault_error_code(FO_ACCESS, kind);
+  else rc = realv->xAccess(realv, zName, flags, pResOut);
+  if (timed) hist_record(H_ACCESS, mono_ns() - t0);
+  return rc;
 }
 
 static int nxFullPathname(sqlite3_vfs *pVfs, const char *zName, int nOut, char *zOut) {
@@ -777,30 +1344,36 @@ static void ensure_vfs(void) {
 
 static void fn_stats(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   char *z;
-  int n;
+  char faultJson[1024];
   (void)argc;
   (void)argv;
+  format_fault_json(faultJson, sizeof(faultJson));
   z = sqlite3_mprintf(
       "{\"cfg\":{\"sync_us\":%lld,\"meta_us\":%lld,\"write_us\":%lld,"
       "\"lock_us\":%lld,\"window_us\":%lld,\"group\":%lld,\"serialize\":%lld,"
-      "\"journal_cache\":%lld},"
+      "\"journal_cache\":%lld,\"timing\":%lld,\"page_checksum\":%lld},"
       "\"cnt\":{\"opens\":%llu,\"deletes\":%llu,\"accesses\":%llu,"
       "\"reads\":%llu,\"writes\":%llu,\"write_bytes\":%llu,"
       "\"truncates\":%llu,\"locks\":%llu,\"unlocks\":%llu,"
       "\"syncs\":%llu,\"sync_fsync\":%llu,\"sync_syncfs\":%llu,"
       "\"group_batches\":%llu,\"journal_skips\":%llu,"
-      "\"journal_marks\":%llu}}",
+      "\"journal_marks\":%llu,\"page_checks_written\":%llu,"
+      "\"page_checks_verified\":%llu,\"page_checks_mismatch\":%llu,"
+      "\"page_checks_skipped\":%llu},"
+      "\"fault\":%s}",
       CFG_GET(sync_us), CFG_GET(meta_us), CFG_GET(write_us),
       CFG_GET(lock_us), CFG_GET(window_us), CFG_GET(group),
-      CFG_GET(serialize), CFG_GET(journal_cache),
+      CFG_GET(serialize), CFG_GET(journal_cache), CFG_GET(timing),
+      CFG_GET(page_checksum),
       CNT_GET(opens), CNT_GET(deletes), CNT_GET(accesses),
       CNT_GET(reads), CNT_GET(writes), CNT_GET(write_bytes),
       CNT_GET(truncates), CNT_GET(locks), CNT_GET(unlocks),
       CNT_GET(syncs), CNT_GET(sync_fsync), CNT_GET(sync_syncfs),
       CNT_GET(group_batches), CNT_GET(journal_skips),
-      CNT_GET(journal_marks));
-  n = (int)strlen(z ? z : "");
-  sqlite3_result_text(ctx, z, n, sqlite3_free);
+      CNT_GET(journal_marks), CNT_GET(page_checks_written),
+      CNT_GET(page_checks_verified), CNT_GET(page_checks_mismatch),
+      CNT_GET(page_checks_skipped), faultJson);
+  sqlite3_result_text(ctx, z, -1, sqlite3_free);
 }
 
 static void fn_reset(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
@@ -821,7 +1394,157 @@ static void fn_reset(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   g_cnt.group_batches = 0;
   g_cnt.journal_skips = 0;
   g_cnt.journal_marks = 0;
+  g_cnt.page_checks_written = 0;
+  g_cnt.page_checks_verified = 0;
+  g_cnt.page_checks_mismatch = 0;
+  g_cnt.page_checks_skipped = 0;
+  memset(g_hist, 0, sizeof(g_hist));
+  pthread_mutex_lock(&g_fmu);
+  __atomic_store_n(&g_fault.enabled, 0, __ATOMIC_RELEASE);
+  g_fault.op = 0;
+  g_fault.kind = 0;
+  g_fault.after = 0;
+  g_fault.count = 0;
+  g_fault.seen = 0;
+  g_fault.injected = 0;
+  g_fault.suffix[0] = 0;
+  pthread_mutex_unlock(&g_fmu);
   sqlite3_result_int(ctx, 1);
+}
+
+static void fn_hist(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  JsonBuf jb = { NULL, 0, 0, 0 };
+  int op, b;
+  (void)argc;
+  (void)argv;
+  jb_appendf(&jb, "{\"ops\":{");
+  for (op = 0; op < H_NUM; op++) {
+    const HistStat *h = &g_hist[op];
+    unsigned long long count = __atomic_load_n(&h->count, __ATOMIC_RELAXED);
+    if (op) jb_appendf(&jb, ",");
+    jb_appendf(
+        &jb,
+        "\"%s\":{\"count\":%llu,\"min_ns\":%llu,\"max_ns\":%llu,"
+        "\"sum_ns\":%llu,\"p50_ns\":%llu,\"p90_ns\":%llu,\"p99_ns\":%llu,"
+        "\"buckets\":[",
+        hist_op_name(op), count,
+        count ? __atomic_load_n(&h->min_ns, __ATOMIC_RELAXED) : 0ULL,
+        count ? __atomic_load_n(&h->max_ns, __ATOMIC_RELAXED) : 0ULL,
+        __atomic_load_n(&h->sum_ns, __ATOMIC_RELAXED),
+        hist_percentile(h, 50), hist_percentile(h, 90),
+        hist_percentile(h, 99));
+    for (b = 0; b < HIST_BUCKETS; b++) {
+      jb_appendf(&jb, b ? ",%llu" : "%llu",
+                 __atomic_load_n(&h->buckets[b], __ATOMIC_RELAXED));
+    }
+    jb_appendf(&jb, "]}");
+  }
+  jb_appendf(&jb, "}}");
+  if (jb.oom || !jb.p) {
+    free(jb.p);
+    sqlite3_result_error_nomem(ctx);
+    return;
+  }
+  sqlite3_result_text(ctx, jb.p, (int)jb.len, SQLITE_TRANSIENT);
+  free(jb.p);
+}
+
+static void fn_fault(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  const char *cmd;
+  if (argc == 0) {
+    char z[1024];
+    format_fault_json(z, sizeof(z));
+    sqlite3_result_text(ctx, z, -1, SQLITE_TRANSIENT);
+    return;
+  }
+  cmd = sqlite3_value_type(argv[0]) == SQLITE_TEXT
+            ? (const char *)sqlite3_value_text(argv[0])
+            : NULL;
+  if (argc == 1 && cmd && strcmp(cmd, "status") == 0) {
+    char z[1024];
+    format_fault_json(z, sizeof(z));
+    sqlite3_result_text(ctx, z, -1, SQLITE_TRANSIENT);
+    return;
+  }
+  if (argc == 1 && cmd) {
+    if (strcmp(cmd, "off") == 0 || strcmp(cmd, "none") == 0 ||
+        strcmp(cmd, "reset") == 0) {
+      pthread_mutex_lock(&g_fmu);
+      __atomic_store_n(&g_fault.enabled, 0, __ATOMIC_RELEASE);
+      g_fault.op = 0;
+      g_fault.kind = 0;
+      g_fault.after = 0;
+      g_fault.count = 0;
+      g_fault.suffix[0] = 0;
+      pthread_mutex_unlock(&g_fmu);
+      sqlite3_result_int(ctx, 1);
+      return;
+    }
+    sqlite3_result_error(
+        ctx,
+        "usage: netvfs_fault(op, after, kind[, count[, path_suffix]]) | 'off' | 'status'",
+        -1);
+    return;
+  }
+  if (argc < 3 || argc > 5 || sqlite3_value_type(argv[0]) != SQLITE_TEXT ||
+      sqlite3_value_type(argv[2]) != SQLITE_TEXT) {
+    sqlite3_result_error(
+        ctx,
+        "usage: netvfs_fault(op, after, kind[, count[, path_suffix]])",
+        -1);
+    return;
+  }
+  {
+    int op = fault_op_code((const char *)sqlite3_value_text(argv[0]));
+    int kind = fault_kind_code((const char *)sqlite3_value_text(argv[2]));
+    long long after = sqlite3_value_int64(argv[1]);
+    long long count = argc >= 4 ? sqlite3_value_int64(argv[3]) : 1;
+    const char *suffix = NULL;
+    if (!op) {
+      sqlite3_result_error(ctx, "netvfs_fault: unknown op", -1);
+      return;
+    }
+    if (!kind) {
+      sqlite3_result_error(ctx, "netvfs_fault: unknown kind", -1);
+      return;
+    }
+    if (after < 0) after = 0;
+    if (count < 1) count = 1;
+    if (argc >= 5 && sqlite3_value_type(argv[4]) == SQLITE_TEXT) {
+      suffix = (const char *)sqlite3_value_text(argv[4]);
+    }
+    pthread_mutex_lock(&g_fmu);
+    g_fault.op = op;
+    g_fault.kind = kind;
+    g_fault.after = after;
+    g_fault.count = count;
+    g_fault.seen = 0;
+    g_fault.injected = 0;
+    if (suffix && suffix[0]) {
+      snprintf(g_fault.suffix, sizeof(g_fault.suffix), "%s", suffix);
+    } else {
+      g_fault.suffix[0] = 0;
+    }
+    __atomic_store_n(&g_fault.enabled, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_fmu);
+    sqlite3_result_int(ctx, 1);
+  }
+}
+
+static void fn_reserve_bytes(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  sqlite3 *db = sqlite3_context_db_handle(ctx);
+  const char *schema = "main";
+  int nByte = PAGE_CKSUM_BYTES;
+  int rc;
+  if (argc >= 1 && sqlite3_value_type(argv[0]) == SQLITE_TEXT) {
+    schema = (const char *)sqlite3_value_text(argv[0]);
+  }
+  rc = sqlite3_file_control(db, schema, SQLITE_FCNTL_RESERVE_BYTES, &nByte);
+  if (rc != SQLITE_OK) {
+    sqlite3_result_error_code(ctx, rc);
+    return;
+  }
+  sqlite3_result_int(ctx, PAGE_CKSUM_BYTES);
 }
 
 static void fn_config(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
@@ -842,6 +1565,8 @@ static void fn_config(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     else if (strcmp(k, "group") == 0) CFG_SET(group, v ? 1 : 0);
     else if (strcmp(k, "serialize") == 0) CFG_SET(serialize, v ? 1 : 0);
     else if (strcmp(k, "journal_cache") == 0) CFG_SET(journal_cache, v ? 1 : 0);
+    else if (strcmp(k, "timing") == 0) CFG_SET(timing, v ? 1 : 0);
+    else if (strcmp(k, "page_checksum") == 0) CFG_SET(page_checksum, v ? 1 : 0);
     else {
       sqlite3_result_error(ctx, "unknown netvfs config key", -1);
       return;
@@ -855,6 +1580,8 @@ static void fn_config(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   else if (strcmp(k, "group") == 0) v = CFG_GET(group);
   else if (strcmp(k, "serialize") == 0) v = CFG_GET(serialize);
   else if (strcmp(k, "journal_cache") == 0) v = CFG_GET(journal_cache);
+  else if (strcmp(k, "timing") == 0) v = CFG_GET(timing);
+  else if (strcmp(k, "page_checksum") == 0) v = CFG_GET(page_checksum);
   else {
     sqlite3_result_error(ctx, "unknown netvfs config key", -1);
     return;
@@ -881,6 +1608,18 @@ int sqlite3_netvfs_init(sqlite3 *db, char **pzErrMsg,
   if (rc == SQLITE_OK) {
     rc = sqlite3_create_function(db, "netvfs_config", -1, SQLITE_UTF8, 0,
                                  fn_config, 0, 0);
+  }
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_create_function(db, "netvfs_hist", 0, SQLITE_UTF8, 0,
+                                 fn_hist, 0, 0);
+  }
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_create_function(db, "netvfs_fault", -1, SQLITE_UTF8, 0,
+                                 fn_fault, 0, 0);
+  }
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_create_function(db, "netvfs_reserve_bytes", -1, SQLITE_UTF8, 0,
+                                 fn_reserve_bytes, 0, 0);
   }
   return rc;
 }

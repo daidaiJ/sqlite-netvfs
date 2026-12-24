@@ -1,0 +1,50 @@
+{
+  "env": {
+    "rows": 6000,
+    "rounds": 5,
+    "sqlite": "3.45.1",
+    "so": "/tmp/nvbuild/netvfs.so"
+  },
+  "modes": {
+    "plain_t1": {
+      "insert_ms": 55.73757365345955,
+      "insert_rows_per_sec": 107647.31233734981,
+      "checkpoint_ms": 17.09972880780697,
+      "scan_ms": 6.704907864332199,
+      "update_ms": 11.665578931570053,
+      "page_checks_written": 0,
+      "page_checks_verified": 0,
+      "page_checks_mismatch": 0
+    },
+    "checksum_t1": {
+      "insert_ms": 68.45561973750591,
+      "insert_rows_per_sec": 87648.02689694562,
+      "checkpoint_ms": 20.46511322259903,
+      "scan_ms": 52.811017259955406,
+      "update_ms": 27.065567672252655,
+      "page_checks_written": 1210,
+      "page_checks_verified": 3612,
+      "page_checks_mismatch": 0
+    },
+    "plain_t0": {
+      "insert_ms": 55.33805303275585,
+      "insert_rows_per_sec": 108424.48678937915,
+      "checkpoint_ms": 18.25719326734543,
+      "scan_ms": 7.290111854672432,
+      "update_ms": 13.37079145014286,
+      "page_checks_written": 0,
+      "page_checks_verified": 0,
+      "page_checks_mismatch": 0
+    },
+    "checksum_t0": {
+      "insert_ms": 69.06264834105968,
+      "insert_rows_per_sec": 86877.64144765401,
+      "checkpoint_ms": 25.170212611556053,
+      "scan_ms": 52.04683169722557,
+      "update_ms": 28.206152841448784,
+      "page_checks_written": 1210,
+      "page_checks_verified": 3612,
+      "page_checks_mismatch": 0
+    }
+  }
+}

@@ -45,7 +45,7 @@ df -h /data /backup
 1. 把生产快照复制到目标文件系统/配置（一致性副本的制作见阶段 2）。
 2. 在目标运行时验证扩展：
    ```bash
-   sha256sum netvfs.so   # 期望 5908c528b6854ca769ac15734f08b47b93521d9abcaef0617bdd8795d7fa3bca
+   sha256sum netvfs.so   # 期望 6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991（v0.2.5 仓库内构建；Release CI 构建可能仅 build-id 不同）
    make test
    ```
 3. 在目标存储上实测，不要只依赖注入延迟：
