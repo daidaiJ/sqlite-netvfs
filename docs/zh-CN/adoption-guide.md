@@ -44,11 +44,11 @@
 | 实现 | 位置 | 改变什么 | 已验证结果 |
 |---|---|---|---|
 | **TS `SnapshotApply`**（`SnapshotApplyDatabase`、`SnapshotApplySyncDatabase`、`openOpenClawSnapshotApplyDatabaseSync`） | 嵌入 L1/L2 驱动层，含 `PublisherWorkerHost` WAL 捕获/发布与 `LeaseHeartbeat` | 用页 patch 取代定时全量快照，仍保持单一属主门面 | 跨节点 k3s 48 轮：持久写入 7.33 MB vs 全量快照 309.51 MB（约少 42×），0 compaction，最终 3 文件 7.07 MB，冷恢复内部 28.48 ms；崩溃变体重放 1 个 pending patch（22 页）且 `integrity_check=ok`。7 场景同步门面：948.1 turns/s vs 原版 68.4（13.9×），历史读 p50 0.099 ms，state 冷恢复 23.25 ms；5 个 `snapshot.db` `integrity_check=ok`，725 会话 / 14,590 消息精确匹配 |
-| **Rust 发布 sidecar**（`sidecar/`，`netvfs-sidecar 0.1.0`，形态 B） | 独立进程；应用继续用普通 SQLite 写本地 `/hot`，sidecar 独占 PVC `durableDir` 写权限 | 把租约/发布/恢复与应用生命周期解耦，允许应用使用多线程/多进程/多句柄 | 真实 OpenClaw 2026.10.9 on k3s（421,224,448 B agent 库）：seed 1,599 ms，发布 8 个 patch，restore 1,699 ms 且 SHA-256 一致；v0.2.5 发布二进制复跑：12 次提交 → 9 patch / 128 页，`seq=10`，正常关闭后 `snapshot.db` 与本地库逐字节一致（102,842 页 0 页不同），restore 1,024 ms，WS 探针 5/5；确定性 Node 24 正常关闭 WAL-unlink 测试：2 次提交 → 2 patch，`seq=2`，restore 返回 `seed/row1/row2` 且 `integrity_check=ok` |
+| **Rust 发布 sidecar**（`sidecar/`，`netvfs-sidecar 0.1.0`，形态 B） | 独立进程；应用继续用普通 SQLite 写本地 `/hot`，sidecar 独占 PVC `durableDir` 写权限 | 把租约/发布/恢复与应用生命周期解耦，允许应用使用多线程/多进程/多句柄 | 真实 OpenClaw 2026.10.9 on k3s（421,224,448 B agent 库）：seed 1,599 ms，发布 8 个 patch，restore 1,699 ms 且 SHA-256 一致；v0.2.5 发布二进制复跑：12 次提交 → 9 patch / 128 页，`seq=10`，正常关闭后 `snapshot.db` 与本地库逐字节一致（102,842 页 0 页不同），restore 1,024 ms，WS 探针 5/5；确定性 Node 24 正常关闭 WAL-unlink 测试：2 次提交 → 2 patch，`seq=2`，restore 返回 `seed/row1/row2` 且 `integrity_check=ok`；Pod 删除 e2e：普通 `preStop: ctl stop` 丢 23/24 条 shutdown 行，原生 sidecar 与带预算 drain fallback 均持久化 24/24（§22.4） |
 
 约束与成本：
 
-- 每个 `durableDir` 只能有一个写者（租约 + fencing）。`replicas: 1` + `Recreate`；形态 B 应用不得挂载/写入 PVC，Kubernetes 应通过 `ctl stop` 停止发布者（形态 A 用 `close()`）。
+- 每个 `durableDir` 只能有一个写者（租约 + fencing）。`replicas: 1` + `Recreate`；形态 B 应用不得挂载/写入 PVC，Kubernetes 应使用 K8s 1.29+ 原生 sidecar（最后终止）或有界 `ctl drain`（配 `--drain-timeout-ms` / `--drain-quiet-ms` / `--finish-timeout-ms`；普通容器仅 `preStop: ctl stop` 可能在应用优雅关闭写入前退出）；`ctl stop` 同步 flush 并释放租约；形态 A 用 `close()`。
 - 形态 B 要求 SQLite checkpoint/截断或 unlink WAL 前 sidecar 已在运行；sidecar 停机期间被 checkpoint 移除的帧无法恢复。Unix 已实现正常关闭 `-wal` unlink 排空；其他平台每 tick 重开，可能漏帧。
 - 恢复（以及形态 B 冷启动）会拷贝整份 `snapshot.db`，冷启动成本为 O(库大小)；面向大库的按需页 VFS（`shardvfs`）仍未实现。
 - 嵌入式形态 A 仍假设所有数据库访问都经同一属主门面；真实 OpenClaw 会由多个 worker 线程/子进程同时打开 state 库，其嵌入式接入失败（验证报告 §18.3）。未修改的 Gateway 应使用已验证的形态 B。
@@ -75,7 +75,7 @@
 | RWX PVC，Pod 有本地存储，追求最简拓扑 | L4 本地热库 + 250 ms 快照 sidecar（L1 本地策略） | 相对原版中位约 26×；RPO ≈ 250 ms + 快照周期（中位约 305 ms；最坏观测约 370 ms）；需测试快照恢复与陈旧快照处理 |
 | 追求最高吞吐且接受快照式 RPO | L1 + L2（windowMs=0）+ L3 + L4 = `1+1+1` 全优化叠加 | 相对原版中位约 31×（2,518.2 turns/s）；RPO ≈ 250 ms + 单轮；需把写入改走 `write()` 并演练快照恢复 |
 | 本地热库，追求更低持久字节 / 更低 RPO | L4 + 增量发布：TS `SnapshotApply`（嵌入式）或形态 B `netvfs-sidecar`（普通 SQLite 应用） | 48 轮持久写入 7.33 MB vs 全量快照 309.51 MB（约少 42×）；state 冷恢复 23–28 ms；同步门面 948.1 turns/s（原版 13.9×）；形态 B 已完成真实 OpenClaw e2e。RPO = 最后已发布 patch + 最多一个 flush 窗口（默认 100 ms）+ pending 重放；单写者租约；恢复仍拷贝整份快照；断电未测 |
-| 真实 OpenClaw / 应用由多线程或多子进程打开 SQLite | 形态 B `netvfs-sidecar`（普通 SQLite 写本地 `/hot`）；嵌入式形态 A 需要进程级 handle broker（未实现） | 真实 OpenClaw 2026.10.9 Gateway 已端到端验证（§22.2–§22.3）；未覆盖 state 库同步（state 留在本地）；sidecar 必须在 WAL checkpoint/unlink 前运行 |
+| 真实 OpenClaw / 应用由多线程或多子进程打开 SQLite | 形态 B `netvfs-sidecar`（普通 SQLite 写本地 `/hot`）；嵌入式形态 A 需要进程级 handle broker（未实现） | 真实 OpenClaw 2026.10.9 Gateway 已端到端验证（§22.2–§22.3）；未覆盖 state 库同步（state 留在本地）；sidecar 必须在 WAL checkpoint/unlink 前运行；Pod 终止需用原生 sidecar 或有界 drain（§22.4） |
 | 数据库大于本地热盘或冷启动预算 | C `shardvfs` 按需页 VFS（未实现）；当前 SnapshotApply 恢复拷贝整份快照（O(库大小)） | 本仓库尚无实现；请控制库在本地预算内或按恢复耗时预留预算 |
 | RWO 块设备（Ceph RBD / Longhorn） | L1 + `WAL+FULL` 或 `WAL+NORMAL`，在目标块设备上压测 | 无 NFS 元数据开销；需单独验证 fsync/断电行为 |
 

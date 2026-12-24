@@ -1,0 +1,177 @@
+{
+  "ok": true,
+  "flow": "k8s-pod-termination-sidecar-ordering",
+  "date": "2026-12-24",
+  "cluster": {
+    "k3s_version": "v1.30.5+k3s1",
+    "node": "k3s-103",
+    "namespace": "sqlite-dsvfs-lab",
+    "pvc": "sqlite-dsvfs-pvc (RWX NFS)"
+  },
+  "binary": {
+    "path": "/usr/local/bin/netvfs-sidecar",
+    "version": "netvfs-sidecar 0.1.0 (working tree after v0.2.5, not a released asset)",
+    "sha256": "0933f4a314b3acf4bf4e92506386e2f5891333454c334862b917fd5ba8a95076",
+    "image": "netvfs-podterm-e2e:1 (node:24-bookworm + sidecar binary)"
+  },
+  "workload": {
+    "app": "node:sqlite DatabaseSync, WAL + synchronous=NORMAL on /hot emptyDir",
+    "seed": "1 seeded row in snapshot.db (seq=0); app inserts 3 start rows then waits",
+    "shutdown": "on SIGTERM app inserts 24 rows (one transaction every 200 ms, ~4.6 s) then DatabaseSync.close() removes -wal/-shm and exits 0",
+    "pod_delete": "kubectl delete pod --wait=true, terminationGracePeriodSeconds=30"
+  },
+  "cases": {
+    "baseline_regular_container_prestop_stop": {
+      "manifest": "ordinary containers; sidecar has preStop ctl stop (old v0.2.5 guidance)",
+      "delete_wall_ms": 5819,
+      "app_sigterm_at": "2026-12-24T16:51:58.187+08:00",
+      "app_closed_at": "2026-12-24T16:52:02.803+08:00",
+      "app_written_shutdown_rows": 24,
+      "app_write_span_ms": 4617,
+      "sidecar_stopped_at": "2026-12-24T16:51:58.215+08:00",
+      "sidecar_ended_before_app_close_ms": 4588,
+      "sidecar_stopped_event": {
+        "seq": 2,
+        "flushed": 1,
+        "final_flush_ok": true,
+        "fenced": false,
+        "released": true,
+        "patches_written": 2,
+        "captured_commits": 4
+      },
+      "durable_state": {
+        "seq": 2,
+        "updated_at": "2026-12-24T08:51:58.208Z"
+      },
+      "verify": {
+        "owner_absent_before_restore": true,
+        "integrity_check": "ok",
+        "snapshot_bytes": 12288,
+        "snapshot_sha256": "83c20fbee5c1968f23f600b351f6887ee8e56cbe69b488492167ecb2ebbae9b7",
+        "restore_matches_snapshot": true,
+        "total_rows": 5,
+        "seed_rows": 1,
+        "start_rows": 3,
+        "shutdown_rows_persisted": 1,
+        "shutdown_rows_written": 24,
+        "shutdown_rows_lost": 23,
+        "shutdown_min_seq": 1,
+        "shutdown_max_seq": 1,
+        "last_row": { "id": 5, "phase": "baseline-shutdown", "seq": 1, "note": "after SIGTERM", "created_ms": 1798102318187 }
+      },
+      "result": "reproduces the reported bug: sidecar ends 4.6 s before the app finishes writing; 23 of 24 shutdown writes are lost"
+    },
+    "native_sidecar": {
+      "manifest": "initContainers: seed (one-shot), netvfs-sidecar (restartPolicy: Always, startupProbe + readinessProbe); main container app; no preStop",
+      "sidecar_args": "run --durable-dir=/pvc/podterm-20261224-1655/native/durable --wal-path=/hot/db/app.db-wal --control=unix:/var/run/nv/sidecar.sock --ttl-ms=10000 --tick-interval-ms=10 --flush-interval-ms=20",
+      "delete_wall_ms": 5879,
+      "app_sigterm_at": "2026-12-24T16:51:23.073+08:00",
+      "app_closed_at": "2026-12-24T16:51:27.690+08:00",
+      "app_written_shutdown_rows": 24,
+      "app_write_span_ms": 4617,
+      "sidecar_signal_at": "2026-12-24T16:51:27.774+08:00",
+      "sidecar_stopped_at": "2026-12-24T16:51:27.775+08:00",
+      "sidecar_signaled_after_app_close_ms": 84,
+      "sidecar_stopped_event": {
+        "seq": 25,
+        "flushed": 0,
+        "final_flush_ok": true,
+        "fenced": false,
+        "released": true,
+        "patches_written": 25,
+        "captured_commits": 27,
+        "wal_frames": 54,
+        "pages_applied": 50,
+        "snapshot_apply_bytes": 204800,
+        "pruned_patches": 24
+      },
+      "durable_state": {
+        "seq": 25,
+        "updated_at": "2026-12-24T08:51:27.716Z"
+      },
+      "verify": {
+        "owner_absent_before_restore": true,
+        "integrity_check": "ok",
+        "snapshot_bytes": 12288,
+        "snapshot_sha256": "f23ebf63de16b691baaf747518083c1991955e61c55498b8d78f183df2ba9b12",
+        "restore_matches_snapshot": true,
+        "total_rows": 28,
+        "seed_rows": 1,
+        "start_rows": 3,
+        "shutdown_rows_persisted": 24,
+        "shutdown_rows_written": 24,
+        "shutdown_min_seq": 1,
+        "shutdown_max_seq": 24,
+        "shutdown_distinct_seq": 24,
+        "state_updated_after_last_shutdown_write": true,
+        "last_row": { "id": 28, "phase": "native-shutdown", "seq": 24, "note": "after SIGTERM", "created_ms": 1798102287685 }
+      },
+      "result": "fixed: main container ran its full SIGTERM shutdown before the sidecar was signaled; all 24 shutdown writes persisted and restored"
+    },
+    "fallback_regular_container_prestop_drain": {
+      "manifest": "ordinary containers; sidecar has --drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000; preStop ctl --drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000 --timeout-ms=20000 drain",
+      "sidecar_args": "run --durable-dir=/pvc/podterm-20261224-1655/fallback/durable --wal-path=/hot/db/app.db-wal --control=unix:/var/run/nv/sidecar.sock --ttl-ms=10000 --tick-interval-ms=10 --flush-interval-ms=20 --drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000",
+      "delete_wall_ms": 6419,
+      "app_sigterm_at": "2026-12-24T16:52:32.694+08:00",
+      "app_closed_at": "2026-12-24T16:52:37.310+08:00",
+      "app_written_shutdown_rows": 24,
+      "app_write_span_ms": 4616,
+      "sidecar_drain_complete_at": "2026-12-24T16:52:38.333+08:00",
+      "sidecar_stopped_at": "2026-12-24T16:52:38.335+08:00",
+      "sidecar_drain_event": {
+        "reason": "quiet",
+        "elapsed_ms": 5617,
+        "seq": 25,
+        "wal_bytes": 0
+      },
+      "sidecar_stopped_event": {
+        "seq": 25,
+        "flushed": 0,
+        "final_flush_ok": true,
+        "fenced": false,
+        "released": true,
+        "patches_written": 25,
+        "captured_commits": 27,
+        "wal_frames": 54,
+        "pages_applied": 50,
+        "snapshot_apply_bytes": 204800,
+        "pruned_patches": 24
+      },
+      "durable_state": {
+        "seq": 25,
+        "updated_at": "2026-12-24T08:52:37.326Z"
+      },
+      "verify": {
+        "owner_absent_before_restore": true,
+        "integrity_check": "ok",
+        "snapshot_bytes": 12288,
+        "snapshot_sha256": "64cd5ed9a0404586db514e4c808686ee1f132b72246ad1b6e6f759d26b00506c",
+        "restore_matches_snapshot": true,
+        "total_rows": 28,
+        "seed_rows": 1,
+        "start_rows": 3,
+        "shutdown_rows_persisted": 24,
+        "shutdown_rows_written": 24,
+        "shutdown_min_seq": 1,
+        "shutdown_max_seq": 24,
+        "shutdown_distinct_seq": 24,
+        "state_updated_after_last_shutdown_write": true,
+        "last_row": { "id": 28, "phase": "fallback-shutdown", "seq": 24, "note": "after SIGTERM", "created_ms": 1798102357304 }
+      },
+      "result": "fallback works with configured budgets: drain kept publishing through the app shutdown and exited 1.0 s after WAL close (quiet window), all 24 rows persisted"
+    }
+  },
+  "rust_tests": {
+    "ubuntu_24_04_rustc_1_98_0": "51/51 passed",
+    "ubuntu_24_04_msrv_1_71_0": "51/51 passed",
+    "windows_rustc_1_94_0": "40/40 passed (5 cfg(unix) shutdown tests skipped)",
+    "new_shutdown_suite": "5/5 passed (ctl stop final flush, SIGTERM final flush, SIGTERM + drain-timeout with post-signal writes, ctl drain quiet completion, ctl drain timeout)"
+  },
+  "scope_notes": [
+    "The synthetic app writes each shutdown row as its own transaction over ~4.6 s, mirroring OpenClaw's observed ~10.5 s graceful Gateway shutdown window.",
+    "The baseline case used the same fixed sidecar binary with the old regular-container + preStop ctl stop manifest, proving the failure is termination ordering rather than missing final flush.",
+    "The native sidecar case relies on Kubernetes 1.29+ native sidecar ordering: main containers terminate before the sidecar receives SIGTERM; the sidecar then does its final drain/flush and releases the lease.",
+    "The fallback ordinary-container case uses the bounded drain (quiet window or timeout) plus finish budget in preStop.",
+    "Not covered: SIGKILL/power loss, OpenClaw itself in this run (the earlier OpenClaw sidecar runs remain in openclaw-sidecar-k3s-20261224*.json), sustained load, and multi-replica writes."
+  ]
+}

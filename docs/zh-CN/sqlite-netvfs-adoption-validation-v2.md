@@ -209,7 +209,7 @@ db.close(); // flush patch -> 释放租约 -> 关闭
 
 ## 8. 复现与文件清单
 
-> 以下命令与文件清单对应 v2.1（2026-12-23）快照；当前仓库测试数已变化（驱动 72 项：68 通过 / 4 跳过，Rust sidecar `cargo test` Ubuntu 45/45、Windows 39/39，`tests/test_vfs_features.py` 9/9，增量稳定性 harness 14/14），最新复现步骤见 `docs/zh-CN/migration-runbook.md` 与 `docs/zh-CN/validation-report.md` §19–§22。
+> 以下命令与文件清单对应 v2.1（2026-12-23）快照；当前仓库测试数已变化（驱动 72 项：68 通过 / 4 跳过，Rust sidecar `cargo test` Ubuntu 51/51、Windows 40/40，`tests/test_vfs_features.py` 9/9，增量稳定性 harness 14/14），最新复现步骤见 `docs/zh-CN/migration-runbook.md` 与 `docs/zh-CN/validation-report.md` §19–§22。
 
 本地（`D:\pro\sqlite-netvfs\drivers\ts-sqlite`）：
 

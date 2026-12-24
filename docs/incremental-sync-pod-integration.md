@@ -28,7 +28,7 @@ This page documents the deployment preconditions for incremental sync (`Snapshot
 
 **Decision order**: if all DB access can go through one in-process facade, choose A. If lifecycle decoupling is needed, or the app must keep stock SQLite with multiple handles/threads (real OpenClaw), choose B (`sidecar/`, verified in §1.3). Shape C and the in-process handle broker remain future work; benefit claims for C still require implementation and measurement with the same stability harness.
 
-**Shape B implementation**: Rust (`sidecar/`, `netvfs-sidecar 0.1.0`), edition 2021, `rust-version = "1.71"` (`serde_json` → `zmij` requires 1.71; `Cargo.lock` format v3), dependencies `serde` + `serde_json` only; verified with rustc 1.71.0 (MSRV), 1.94.0 (local Windows) and 1.98.0 (Ubuntu 24.04). It writes the same on-disk protocol as the TS driver: `.dsp` (`DSDELTA1` + IEEE CRC-32 trailer, layout in `drivers/ts-sqlite/src/deltastream/wal.ts`; IEEE CRC-32 is distinct from the CRC32C page checksum in `netvfs.so`), `state.json`, `owner.json`/`leases/`, `policy.json`, and atomic write + fsync + rename semantics. A `sidecar/Dockerfile` builds the release binary in `rust:1.98-slim-bookworm` (`--locked`) and ships it on `debian:bookworm-slim` with `ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`. Control plane: newline-delimited JSON over `tcp:127.0.0.1:<port>` or `unix:/path` (`status|ping|flush|pause|resume|stop`), with a `netvfs-sidecar ctl` client for probes and `preStop`. In shape B the app write path never crosses this control plane.
+**Shape B implementation**: Rust (`sidecar/`, `netvfs-sidecar 0.1.0`), edition 2021, `rust-version = "1.71"` (`serde_json` → `zmij` requires 1.71; `Cargo.lock` format v3), dependencies `serde` + `serde_json` only; verified with rustc 1.71.0 (MSRV), 1.94.0 (local Windows) and 1.98.0 (Ubuntu 24.04). It writes the same on-disk protocol as the TS driver: `.dsp` (`DSDELTA1` + IEEE CRC-32 trailer, layout in `drivers/ts-sqlite/src/deltastream/wal.ts`; IEEE CRC-32 is distinct from the CRC32C page checksum in `netvfs.so`), `state.json`, `owner.json`/`leases/`, `policy.json`, and atomic write + fsync + rename semantics. A `sidecar/Dockerfile` builds the release binary in `rust:1.98-slim-bookworm` (`--locked`) and ships it on `debian:bookworm-slim` with `ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`. Control plane: newline-delimited JSON over `tcp:127.0.0.1:<port>` or `unix:/path` (`status|ping|flush|pause|resume|stop|drain`). On Unix, SIGTERM/SIGINT run a final WAL drain/flush and lease release; `--drain-timeout-ms`, `--drain-quiet-ms`, and `--finish-timeout-ms` bound the post-signal drain window and finalize/reply tail. `stop` and `drain` reply only after final flush and lease release; `drain` keeps publishing until the timeout or a quiet WAL window. A `netvfs-sidecar ctl` client serves probes and `preStop`. In shape B the app write path never crosses this control plane.
 
 ### 1.2 Minimal landing path and verification checklist (shape A)
 
@@ -52,7 +52,8 @@ Pod (replicas=1, strategy=Recreate)
 ├─ netvfs-sidecar container (container PID 1, Rust, only PVC writer)
 │   ├─ lease owner (owner.json + leases/claim-<epoch>), renews every max(200, ttl/3) ms
 │   ├─ ticks every 20 ms by default: WAL capture → staged pages → patch journal → snapshot.db → state.json → prune
-│   └─ control plane: unix:/var/run/nv/sidecar.sock (or tcp:127.0.0.1:<port>) — status/flush/pause/resume/stop
+│   ├─ control plane: unix:/var/run/nv/sidecar.sock (or tcp:127.0.0.1:<port>) — status/flush/pause/resume/stop/drain
+│   └─ Unix SIGTERM/SIGINT: bounded drain (`--drain-timeout-ms`, `--drain-quiet-ms`) → final WAL flush → lease release (reply/finalize budget `--finish-timeout-ms`)
 ├─ /hot     (emptyDir, shared by app + sidecar) : local hot DB + -wal/-shm, control socket dir
 └─ /pvc     (PVC/NFS, mounted in sidecar only)  : durableDir (snapshot.db, patches/, state.json, policy.json, owner.json, leases/)
 ```
@@ -60,10 +61,10 @@ Pod (replicas=1, strategy=Recreate)
 Minimal landing sequence:
 
 1. **Checkpoint and seed** while the app is stopped: `netvfs-sidecar seed --snapshot /hot/state/agents/main/agent/openclaw-agent.sqlite --durable-dir /pvc/agent-durable --page-size 4096`. `seed` copies the DB into `snapshot.db`, writes `state.json` (`seq=0`) and `policy.json`, and warns if the source has a non-empty `-wal`.
-2. **Start the sidecar** (before the app, or accept that app writes before it starts are captured when it starts): `netvfs-sidecar run --durable-dir /pvc/agent-durable --wal-path /hot/state/agents/main/agent/openclaw-agent.sqlite-wal --control unix:/var/run/nv/sidecar.sock --ttl-ms 10000 --tick-interval-ms 20 --flush-interval-ms 100`. The sidecar recovers any pending patches, acquires the lease, starts the control listener, prints `control_listening <endpoint>` on stdout, and emits JSON events on stderr.
+2. **Start the sidecar** (before the app, or accept that app writes before it starts are captured when it starts): `netvfs-sidecar run --durable-dir /pvc/agent-durable --wal-path /hot/state/agents/main/agent/openclaw-agent.sqlite-wal --control unix:/var/run/nv/sidecar.sock --ttl-ms 10000 --tick-interval-ms 20 --flush-interval-ms 100`. The sidecar recovers any pending patches, acquires the lease, starts the control listener, prints `control_listening <endpoint>` on stdout, and emits JSON events on stderr. With a K8s 1.29+ native sidecar the default `--drain-timeout-ms=0` suffices because main containers terminate before the sidecar; for ordinary containers add `--drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000` and stop it via `preStop: ctl drain` (below).
 3. **Run the app** against the local hot DB with stock SQLite; it never opens the PVC files.
-4. **Operate/probe**: `netvfs-sidecar ctl --control unix:/var/run/nv/sidecar.sock --expect-unfenced status` (exit 0 only when `ok=true` and `fenced!=true`), `... flush` for an explicit barrier, `... stop` to flush and release the lease. `status` reports `state.seq/db_size`, `fenced`/`fenced_reason`, `staged_*`, `counters`, `policy`, `wal_bytes`, `lease.epoch/expires_at_ms`.
-5. **Cold recovery**: stop the app → `netvfs-sidecar ctl ... stop` (or confirm the sidecar is stopped) → `netvfs-sidecar restore --durable-dir /pvc/agent-durable --target /hot/state/agents/main/agent/openclaw-agent.sqlite` (recovers pending patches, validates size/header, atomically copies `snapshot.db`, removes stale `-wal`/`-shm`, releases the lease) → start the app. After an emptyDir is recreated, alternatively `seed` from a trusted snapshot (resets `seq=0`).
+4. **Operate/probe**: `netvfs-sidecar ctl --control unix:/var/run/nv/sidecar.sock --expect-unfenced status` (exit 0 only when `ok=true` and `fenced!=true`; includes `draining`), `... flush` for an explicit barrier, `... stop` for a synchronous final drain/flush + lease release, and `... --drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000 drain` to keep publishing while the app shuts down (ends on timeout or after the quiet window, replies with `final_flush_ok`/`released`). `status` reports `state.seq/db_size`, `fenced`/`fenced_reason`, `staged_*`, `counters`, `policy`, `wal_bytes`, `lease.epoch/expires_at_ms`.
+5. **Cold recovery**: stop the app → confirm the sidecar is stopped or call `netvfs-sidecar ctl ... stop` (synchronous final drain/flush + lease release) → `netvfs-sidecar restore --durable-dir /pvc/agent-durable --target /hot/state/agents/main/agent/openclaw-agent.sqlite` (recovers pending patches, validates size/header, atomically copies `snapshot.db`, removes stale `-wal`/`-shm`, releases the lease) → start the app. After an emptyDir is recreated, alternatively `seed` from a trusted snapshot (resets `seq=0`).
 
 Kubernetes sketch (full manifest and probe variants in [`sidecar/README.md`](../sidecar/README.md)):
 
@@ -74,10 +75,10 @@ spec:
   template:
     spec:
       terminationGracePeriodSeconds: 30          # >= lease ttl (10s) + flush margin
-      containers:
-        - name: app                              # stock SQLite on /hot, no PVC mount
-          volumeMounts: [{ name: hot, mountPath: /hot }]
-        - name: netvfs-sidecar                   # or a K8s 1.29+ native sidecar (initContainer, restartPolicy: Always)
+      initContainers:
+        - name: netvfs-sidecar                   # K8s 1.29+ native sidecar: terminates after app containers
+          image: registry.example/netvfs-sidecar:0.1.0
+          restartPolicy: Always
           args:
             - run
             - --durable-dir=/pvc/agent-durable
@@ -91,13 +92,21 @@ spec:
             - { name: hot, mountPath: /hot }
             - { name: hot-ctl, mountPath: /var/run/nv }   # emptyDir medium: Memory, sizeLimit 4Mi (socket)
             - { name: durable, mountPath: /pvc }
+          startupProbe:
+            exec: { command: ["/usr/local/bin/netvfs-sidecar", "ctl", "--control=unix:/var/run/nv/sidecar.sock", "--expect-unfenced", "--timeout-ms=2000", "status"] }
+            periodSeconds: 1
+            failureThreshold: 30
+          readinessProbe:
+            exec: { command: ["/usr/local/bin/netvfs-sidecar", "ctl", "--control=unix:/var/run/nv/sidecar.sock", "--expect-unfenced", "--timeout-ms=2000", "status"] }
+            periodSeconds: 2
+            failureThreshold: 3
           livenessProbe:
             exec: { command: ["/usr/local/bin/netvfs-sidecar", "ctl", "--control=unix:/var/run/nv/sidecar.sock", "--expect-unfenced", "--timeout-ms=2000", "status"] }
             periodSeconds: 10
             failureThreshold: 3
-          lifecycle:
-            preStop:
-              exec: { command: ["/usr/local/bin/netvfs-sidecar", "ctl", "--control=unix:/var/run/nv/sidecar.sock", "stop"] }
+      containers:
+        - name: app                              # stock SQLite on /hot, no PVC mount
+          volumeMounts: [{ name: hot, mountPath: /hot }]
       volumes:
         - name: hot
           emptyDir: { sizeLimit: 512Mi }          # >= local DB + WAL headroom
@@ -105,6 +114,29 @@ spec:
           emptyDir: { medium: Memory, sizeLimit: 4Mi }
         - name: durable
           persistentVolumeClaim: { claimName: openclaw-durable-pvc }
+```
+
+Ordinary-container fallback (all containers receive SIGTERM concurrently; without bounded drain a `preStop: ctl stop` can finish while the app is still writing, §22.4):
+
+```yaml
+      terminationGracePeriodSeconds: 30          # > drain-timeout + finish budget + margin
+      containers:
+        - name: app
+          # ...
+        - name: netvfs-sidecar
+          args:
+            - run
+            - --durable-dir=/pvc/agent-durable
+            - --wal-path=/hot/state/agents/main/agent/openclaw-agent.sqlite-wal
+            - --control=unix:/var/run/nv/sidecar.sock
+            - --ttl-ms=10000 --tick-interval-ms=20 --flush-interval-ms=100
+            - --drain-timeout-ms=12000           # > observed OpenClaw shutdown window (~10.5 s)
+            - --drain-quiet-ms=1000
+            - --finish-timeout-ms=5000
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/usr/local/bin/netvfs-sidecar", "ctl", "--control=unix:/var/run/nv/sidecar.sock", "--drain-timeout-ms=12000", "--drain-quiet-ms=1000", "--finish-timeout-ms=5000", "--timeout-ms=20000", "drain"]
 ```
 
 Typical sidecar resource declarations (starting values for default policy `max_delta_bytes=1 MiB`, `max_delta_pages=256`):
@@ -120,10 +152,10 @@ Shape-B specifics and limits:
 
 - Only the sidecar writes `durableDir`; the app must not mount or write the PVC in this shape. `replicas: 1` + `Recreate` still applies to the pod.
 - The sidecar needs no `shareProcessNamespace`; it is its own PID 1. The app does not receive fence/stall exceptions; use `ctl status`, alerts (`fenced`, `wal_bytes`, counters), and liveness/readiness probes. `local_storage_limit_bytes` is recorded but not enforced by the sidecar; cap the app `emptyDir` instead.
-- Sidecar shutdown: no SIGTERM handler, so use `ctl stop` in `preStop`; without it the lease expires after `ttl` (10 s) and a new sidecar waits `ttl + 2000 ms`. Across container restarts `pid_ns` changes, so the old lease is not reclaimed immediately.
+- Sidecar shutdown: on Unix, SIGTERM/SIGINT and `ctl stop`/`ctl drain` drain committed WAL frames, flush and release the lease before exit/replying. `--drain-timeout-ms` (default 0 on `run`, 15000 on `ctl drain`), `--drain-quiet-ms` (default 1000) and `--finish-timeout-ms` (default 5000) bound the post-signal drain window and finalize/reply wait; the final flush runs to completion and `terminationGracePeriodSeconds` is the hard bound. Use a K8s 1.29+ native sidecar (terminates last), or for ordinary containers set those budgets and `preStop: ctl drain`; plain `preStop: ctl stop` in ordinary containers can exit before the app finishes graceful writes (§22.4). Without a stop call the lease expires after `ttl` (10 s) and a new sidecar waits `ttl + 2000 ms`; across container restarts `pid_ns` changes, so the old lease is not reclaimed immediately.
 - WAL capture requires the sidecar to be running before SQLite checkpoints/truncates WAL frames. Its WAL cursor is in memory; a restart rescans the current WAL, but WAL resets while the sidecar was down lose frames already checkpointed away. On Unix the sidecar keeps the `-wal` file descriptor open between ticks: when the last SQLite connection closes, checkpoints and unlinks `-wal` (the Node exit path), the sidecar drains remaining committed frames from the unlinked inode before switching to a new WAL; a recreated WAL with a new salt is a chain reset. Non-Unix platforms re-open per tick and can miss frames deleted between ticks.
 - `restore` must run with the app stopped; never run it against a live DB.
-- Validation: Rust suite 45/45 on Ubuntu 24.04 (rustc 1.98.0), MSRV 1.71.0 built and tested with vendored deps, 39/39 on Windows (rustc 1.94.0); `sidecar/Dockerfile` built and `--version` smoke-tested on Ubuntu Docker 29.6.1 (image 115 MB); Node 24 interop (`sidecar/test/node-interop.ts`) verified 5 commits / `patch-00000005.dsp` / lease release; real OpenClaw 2026.10.9 on k3s (agent DB 421,224,448 B) seeded in 1.6 s, served WS `health`/`sessions.list`/`chat.history`, persisted a `chat.send` follow-up, published 8 patches (`seq=8`), restored in 1.7 s with matching SHA-256, and passed the WS probe after restarting the Gateway from the restored local DB ([`validation-report.md`](validation-report.md) §22, `examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`). The e2e covered the agent DB only; the state DB stayed local; no model-provider creds were present in the lab (user message persisted, no assistant reply); sustained turn load and power loss were not exercised. A rerun with the published `v0.2.5` release binary additionally verified a byte-identical durable snapshot after Gateway clean close and a deterministic Node 24 `DatabaseSync.close()` WAL-unlink drain ([`validation-report.md`](validation-report.md) §22.3, `examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json`).
+- Validation: Rust suite 51/51 on Ubuntu 24.04 (rustc 1.98.0), MSRV 1.71.0 built and tested 51/51 with vendored deps, 40/40 on Windows (rustc 1.94.0; 5 Unix-only shutdown tests skipped); `sidecar/Dockerfile` built and `--version` smoke-tested on Ubuntu Docker 29.6.1 (image 115 MB); Node 24 interop (`sidecar/test/node-interop.ts`) verified 5 commits / `patch-00000005.dsp` / lease release; real OpenClaw 2026.10.9 on k3s (agent DB 421,224,448 B) seeded in 1.6 s, served WS `health`/`sessions.list`/`chat.history`, persisted a `chat.send` follow-up, published 8 patches (`seq=8`), restored in 1.7 s with matching SHA-256, and passed the WS probe after restarting the Gateway from the restored local DB ([`validation-report.md`](validation-report.md) §22, `examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`). The e2e covered the agent DB only; the state DB stayed local; no model-provider creds were present in the lab (user message persisted, no assistant reply); sustained turn load and power loss were not exercised. A rerun with the published `v0.2.5` release binary additionally verified a byte-identical durable snapshot after Gateway clean close and a deterministic Node 24 `DatabaseSync.close()` WAL-unlink drain ([`validation-report.md`](validation-report.md) §22.3, `examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json`). The pod-termination ordering e2e ([`validation-report.md`](validation-report.md) §22.4, `examples/openclaw-migration/results/pod-termination-sidecar-k3s-20261224.json`) reproduced 23/24 lost shutdown rows for ordinary containers with `preStop: ctl stop`, and persisted 24/24 with a K8s 1.29+ native sidecar and with the bounded-drain fallback (`--drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000`); it used a synthetic Node 24 app.
 
 ## 2. Preconditions (verify before deployment)
 
@@ -132,7 +164,7 @@ The table is written for shape A (the app process owns the lease). Shape-B mappi
 - **#1** applies to `durableDir`: only the sidecar writes the PVC; `replicas: 1` + `Recreate` still applies to the pod.
 - **#2** applies to the sidecar container's main process (`owner.json` records PID 1 inside the sidecar container); the app is not the lease owner.
 - **#3** applies to shape A facades only. In shape B the app uses stock SQLite on the local volume; the sidecar never opens the local DB while the app runs (only `restore` does, with the app stopped).
-- **#4** applies to the app (graceful stop of its own local DB) and to the sidecar (`ctl stop` in `preStop`, or wait for lease expiry).
+- **#4** applies to the app (graceful stop of its own local DB) and to the sidecar (Unix SIGTERM/SIGINT or `ctl stop`/`ctl drain` performs final WAL drain/flush and lease release; use native sidecar ordering or bounded drain budgets for ordinary containers).
 - **#5** and **#6** apply to the sidecar process and lease unchanged.
 - **#7**: the local storage budget is enforced by the shape-A driver. The shape-B sidecar only records `local_storage_limit_bytes` and reports `staged_bytes`/`wal_bytes`, so cap the app `emptyDir` and alert on those counters.
 - **#8** (write gate/watchdog) applies to shape A; shape B has no in-process write gate — monitor `ctl status` (`fenced`, counters) and use the probes in §1.3.
@@ -142,12 +174,12 @@ The table is written for shape A (the app process owns the lease). Shape-B mappi
 | 1 | Single-writer pod | `replicas: 1` + `strategy: Recreate`; no CronJob, doctor, CLI, sidecar, or other container writing the same `durableDir`/`localPath`. A second writer gets `ERR_LEASE_HELD` (same process domain and live PID) or waits for the old lease to expire before takeover. |
 | 2 | Owner process is the container main process (PID 1) | Start the service itself as the main process (exec-form entrypoint; do not let a shell wrapper swallow SIGTERM). Inside the container `owner.json` records `pid: 1`. |
 | 3 | One in-process instance + handle reuse | Create one facade instance per `(localPath, durableDir)`; route reads, writes, read-only handles, worker threads, and child processes through it (`prepare/exec` or IPC/RPC). Opening `new DatabaseSync(localPath)` directly in another thread/process races with restore and triggers `quick_check`/`disk I/O error` (the real OpenClaw root cause). Read-only connections must also be allowed to hold a non-empty WAL, otherwise the clean-close alignment marker is invalidated and every open performs a full restore. |
-| 4 | Process lifecycle and graceful shutdown | PID 1 traps SIGTERM/SIGINT: stop accepting writes, wait for in-flight transactions, `flush()` + `close()` (publish pending patches, release `owner.json`, stop heartbeat and publisher workers), then exit. Use `terminationGracePeriodSeconds ≥ 30` (default lease TTL 10 s plus publication margin). |
+| 4 | Process lifecycle and graceful shutdown | PID 1 traps SIGTERM/SIGINT: stop accepting writes, wait for in-flight transactions, `flush()` + `close()` (publish pending patches, release `owner.json`, stop heartbeat and publisher workers), then exit. Use `terminationGracePeriodSeconds ≥ 30` (default lease TTL 10 s plus publication margin). The shape-B sidecar's Unix SIGTERM/SIGINT handler likewise performs the final WAL drain/flush and lease release; its drain/finish budgets plus `terminationGracePeriodSeconds` bound the tail. |
 | 5 | Blocking boundary | If an NFS syscall blocks uninterruptibly inside PID 1, the main thread, heartbeat worker, and publisher worker cannot renew or publish; after lease expiry write entry rejects with `ERR_FENCED`. Pair this with a liveness probe restart and bounded NFS mount options such as `hard,timeo=600,retrans=2`. |
 | 6 | Lease reclaim semantics | `owner.json` records `hostname`/`pid`/`boot_id`/`pid_ns`. Within one process domain only PID 1 itself holds the lease and container PID 1 is never reused. After a pod/container restart `hostname` or `pid_ns` changes, so a new process does not reclaim the old lease immediately; it waits for expiry (`leaseWaitMs` defaults to `leaseTtlMs + 2000`) or takes over with `takeover: true` after an operator confirms the old pod is gone. Do not mix in a writer sidecar when using `shareProcessNamespace: true`. |
 | 7 | Local volume and budget | Put `localPath` on pod-local storage (`emptyDir`) and `durableDir` on the PVC/NFS. Default `local_storage_limit_bytes=64 MiB`; high water triggers checkpoint/backpressure, exhaustion throws `ERR_LOCAL_STORAGE_LIMIT`. Raise the policy or batch commits for large DBs/transactions. |
 | 8 | Fail-closed and recovery | Default `syncStallTimeoutMs=30000`: past the threshold write entry throws `ERR_SYNC_STALE` and fires `onSyncError` once; reads remain available. Once the target recovers, a successful `flush()` clears the stall. `ERR_FENCED` cannot be retried in place — restart the owner process/instance to reacquire a lease. |
-| 9 | Not implemented yet | Shape C (SQLite owner/broker sidecar); a cross-thread/cross-process handle broker for shape A (P0, see [`extension-capabilities.md`](extension-capabilities.md) §3); multiple writers; moving `DeltaStreamDatabase` uploads off the main thread (its delta uploads still depend on main-thread metrics/manifest); shape-B automatic SIGTERM handling and app-side fence feedback. |
+| 9 | Not implemented yet | Shape C (SQLite owner/broker sidecar); a cross-thread/cross-process handle broker for shape A (P0, see [`extension-capabilities.md`](extension-capabilities.md) §3); multiple writers; moving `DeltaStreamDatabase` uploads off the main thread (its delta uploads still depend on main-thread metrics/manifest); shape-B app-side fence feedback. |
 
 ## 3. Topology and file schema
 

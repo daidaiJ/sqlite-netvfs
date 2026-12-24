@@ -39,7 +39,7 @@ Record:
 - Storage kind and mount options (`vers`, `hard/soft`, `timeo/retrans`, caching, `noac`, `nolock`).
 - Single-writer proof: K8s `replicas: 1` + `strategy: Recreate`; no CronJob/doctor/CLI writes at runtime; drain old pod before new one starts.
 - Baseline metrics: commit p50/p95/p99, TPS, busy/IO errors, sidecar/journals peak, disk bytes; `netvfs_stats()` per-transaction `syncs`/`opens`/`deletes`/`write_bytes` if instrumented.
-- Incremental sync plan: shape A embedded facade (single owner facade) or shape B Rust sidecar + stock SQLite app; `localPath` on `emptyDir`, `durableDir` on the PVC, lease TTL / tick / flush interval, sidecar `ctl stop` preStop, restore order (stop app → stop publisher → restore → start app), RPO target.
+- Incremental sync plan: shape A embedded facade (single owner facade) or shape B Rust sidecar + stock SQLite app; `localPath` on `emptyDir`, `durableDir` on the PVC, lease TTL / tick / flush interval, sidecar termination mode (K8s 1.29+ native sidecar, or ordinary container with `--drain-timeout-ms` / `--drain-quiet-ms` / `--finish-timeout-ms` + `preStop: ctl drain`), restore order (stop app → confirm sidecar stopped or `ctl stop` → `restore` → start app), RPO target.
 - Rollback plan: backup path, sha256, restore commands, allowed maintenance window, acceptance thresholds.
 
 Note: for the 250 ms full-snapshot local-hot pattern, size RPO as snapshot interval + snapshot copy time (measured 250 ms + 43.5 ms mean / 56.6 ms max, ≤307 ms worst observed). For incremental publishing (SnapshotApply / Rust sidecar), RPO = last published patch + at most one flush window (default 100 ms) + tick, plus pending-patch replay; frames checkpointed/unlinked from the WAL while the sidecar is down are not recoverable.
@@ -56,6 +56,7 @@ Note: for the 250 ms full-snapshot local-hot pattern, size RPO as snapshot inter
    sha256sum sidecar/netvfs-sidecar
    # shape B v0.2.5 release asset netvfs-sidecar-0.1.0-linux-x86_64:
    # c0f629876841562516d3a5b721992acf4d287a007f177ad07e30d83e86379781
+   # v0.2.6 and later: use the SHA256SUMS attached to each release
    make test && make test-vfs-features
    ```
 3. Measure on the target storage, not just with injected latency:
@@ -102,7 +103,7 @@ Note: for the 250 ms full-snapshot local-hot pattern, size RPO as snapshot inter
 6. **Incremental publisher onboarding (shape A / shape B)**:
    - **Shape B (recommended for stock SQLite apps such as real OpenClaw)**: stop the app and checkpoint; on the PVC create `durableDir` and seed from a consistent snapshot:
      `netvfs-sidecar seed --snapshot /hot/.../db --durable-dir /pvc/.../durable --page-size 4096`
-     (`seed` needs ~2× DB size transient space and warns if the source `-wal` is non-empty, so checkpoint first). Deploy the app (mounts `/hot` only, never the PVC) and the sidecar container (mounts `/pvc`, runs `netvfs-sidecar run --durable-dir /pvc/.../durable --wal-path /hot/.../db-wal --control unix:/var/run/nv/sidecar.sock --ttl-ms 10000 --tick-interval-ms 20 --flush-interval-ms 100`). Wait for `netvfs-sidecar ctl --control unix:/var/run/nv/sidecar.sock --expect-unfenced status` to succeed before starting the app; the sidecar must be running before SQLite checkpoints or unlinks the WAL. Use `ctl stop` in `preStop`; restore order is app stopped → `ctl stop` → `restore` → start app.
+     (`seed` needs ~2× DB size transient space and warns if the source `-wal` is non-empty, so checkpoint first). Deploy the app (mounts `/hot` only, never the PVC) and the sidecar (mounts `/pvc`, runs `netvfs-sidecar run --durable-dir /pvc/.../durable --wal-path /hot/.../db-wal --control unix:/var/run/nv/sidecar.sock --ttl-ms 10000 --tick-interval-ms 20 --flush-interval-ms 100`). Wait for `netvfs-sidecar ctl --control unix:/var/run/nv/sidecar.sock --expect-unfenced status` to succeed before starting the app; the sidecar must be running before SQLite checkpoints or unlinks the WAL. Prefer a K8s 1.29+ native sidecar (terminates after the app); for ordinary containers configure `run --drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000` and `preStop: ctl ... drain` with matching budgets, with `terminationGracePeriodSeconds` above drain + finish + margin. `ctl stop` synchronously performs the final drain/flush and lease release; restore order is app stopped → confirm sidecar stopped or `ctl stop` → `restore` → start app.
    - **Shape A (embedded TS facade)**: open the local hot DB with `openOpenClawSnapshotApplyDatabaseSync` / `SnapshotApplyDatabase` against an empty `durableDir` (bootstrap writes `snapshot.db` and `state.json{seq:0}`), or seed durable via the driver then reopen. All DB access must go through the single owner facade; real OpenClaw opens from multiple worker threads/child processes, so use shape B there (embedded shape A fails validation report §18.3).
    - Deploy `replicas: 1` + `strategy: Recreate`, single lease owner per `durableDir`. After the first publish, verify `state.json.seq` advances, `patches/` keeps the latest patch, and `PRAGMA integrity_check` on `snapshot.db` returns `ok`.
 7. **Validate target**:
@@ -127,7 +128,7 @@ Note: for the 250 ms full-snapshot local-hot pattern, size RPO as snapshot inter
 3. Rollout rules:
    - RWX/NFS: never scale replicas >1 or use RollingUpdate against the same DB.
    - RWO: fence/stop the old node fully before the new one mounts; verify volume detach.
-   - Incremental sync: never run two publishers (facade + sidecar, or two pods) against the same `durableDir`; a shape B app must not mount the PVC; set `terminationGracePeriodSeconds` ≥ lease TTL + flush margin and call `ctl stop` in `preStop`.
+   - Incremental sync: never run two publishers (facade + sidecar, or two pods) against the same `durableDir`; a shape B app must not mount the PVC; set `terminationGracePeriodSeconds` above drain timeout + finish budget + margin; use K8s 1.29+ native sidecar ordering, or for ordinary containers `preStop: ctl drain` with `--drain-timeout-ms` / `--drain-quiet-ms` / `--finish-timeout-ms` (plain `ctl stop` can race app shutdown writes).
    - If any acceptance threshold fails (integrity error, error rate increase, p99 regression, snapshot failure) → rollback.
 
 ## Stage 4 — Rollback
@@ -136,7 +137,7 @@ Note: for the 250 ms full-snapshot local-hot pattern, size RPO as snapshot inter
 2. Restore from the Stage 0/2 backup to the original location using temp + `fsync` + atomic `rename` + directory `fsync`; remove stale sidecars if restoring a single-file snapshot.
    - For **configuration-only** switches, revert pragmas/config/extension loading and restart.
    - For **storage migrations**, restore target data entered since the cutover if it must be kept, or accept data loss within the migration window.
-   - **Incremental publisher rollback**: stop the app, then stop the publisher (`ctl stop` in shape B; `close()` in shape A) so no publish is racing. Replay pending patches and restore/validate `snapshot.db` (`netvfs-sidecar restore --durable-dir /pvc/.../durable --target /hot/.../db` in shape B, then `PRAGMA integrity_check`). `snapshot.db` is a normal SQLite file: after writers are stopped and pending patches replayed, it can be adopted as the rollback database. Remove stale `-wal`/`-shm`; if reverting to direct NFS live SQLite, convert to `journal_mode=DELETE` and remove stale `-shm` (see validation report §18.2). Any writes not yet published into durable are lost (flush window).
+   - **Incremental publisher rollback**: stop the app, then stop the publisher (`ctl stop` in shape B, which synchronously drains/flushes and releases the lease; `close()` in shape A) so no publish is racing. Replay pending patches and restore/validate `snapshot.db` (`netvfs-sidecar restore --durable-dir /pvc/.../durable --target /hot/.../db` in shape B, then `PRAGMA integrity_check`). `snapshot.db` is a normal SQLite file: after writers are stopped and pending patches replayed, it can be adopted as the rollback database. Remove stale `-wal`/`-shm`; if reverting to direct NFS live SQLite, convert to `journal_mode=DELETE` and remove stale `-shm` (see validation report §18.2). Any writes not yet published into durable are lost (flush window).
 3. Start old configuration, run `PRAGMA integrity_check`, row counts/aggregates, business smoke test.
 4. Record RPO/RTO actually observed and why rollback happened.
 

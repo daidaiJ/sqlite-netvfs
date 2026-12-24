@@ -78,6 +78,41 @@ fn ctl_error_reply_exits_one() {
 }
 
 #[test]
+fn ctl_drain_forwards_drain_options() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock tcp");
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept mock");
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read request");
+        let request: serde_json::Value =
+            serde_json::from_str(line.trim()).expect("request json");
+        assert_eq!(request["cmd"], "drain");
+        assert_eq!(request["timeout_ms"], 1234);
+        assert_eq!(request["quiet_ms"], 500);
+        stream
+            .write_all(b"{\"ok\":true,\"cmd\":\"drain\",\"released\":true}\n")
+            .unwrap();
+        stream.flush().unwrap();
+    });
+    let control = format!("tcp:{}", addr);
+    let (code, out, err) = run_ctl(
+        &control,
+        &[
+            "--drain-timeout-ms",
+            "1234",
+            "--drain-quiet-ms",
+            "500",
+            "drain",
+        ],
+    );
+    handle.join().unwrap();
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("\"released\":true"), "stdout={out}");
+}
+
+#[test]
 fn ctl_rejects_unknown_command() {
     let (code, _, err) = run_ctl("tcp:127.0.0.1:1", &["bogus"]);
     assert_eq!(code, 2);

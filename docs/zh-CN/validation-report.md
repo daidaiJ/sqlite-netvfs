@@ -677,15 +677,16 @@ Pod 中嵌入属主进程（通常为容器 PID 1）的部署前提、Kubernetes
 | lib 单元测试 | 3 / 3 | 3 / 3 | CRC-32 标准向量、时间/格式辅助 |
 | `control_tcp` | 2 / 2 | 2 / 2 | TCP 控制面生命周期与错误回复 |
 | `control_unix` | 0（cfg unix） | 2 / 2 | Unix socket 生命周期、不支持的 `tcp:` 前缀拒绝 |
-| `ctl_cli` | 4 / 4 | 5 / 5 | `ctl` status/flush/错误/未知命令 + unix 往返 |
+| `ctl_cli` | 5 / 5 | 6 / 6 | `ctl` status/flush/错误/未知命令、drain 参数转发 + unix 往返 |
 | `golden` | 7 / 7 | 7 / 7 | TS 实现生成的 17 个 WAL fixture 与 delta/state/owner/policy fixture |
 | `lease` | 7 / 7 | 8 / 8 | 获取/续期/接管、epoch 递增、同进程域死 PID 回收、fence 原因 |
 | `publisher` | 14 / 14 | 14 / 14 | 捕获/flush、恢复、清理、fencing、扩缩、暂停/恢复、损坏 patch 拒绝 |
 | `restore` | 2 / 2 | 2 / 2 | 重放未完成 patch + 替换目标并删除 `-wal`/`-shm`；大小不匹配时目标不被改动 |
+| `shutdown` | 0（cfg unix） | 5 / 5 | `ctl stop`/SIGTERM 最终排空 + 释放租约、SIGTERM 后 drain 超时继续发布、`ctl drain` quiet/timeout |
 | `wal_unlink` | 0（cfg unix） | 2 / 2 | 排空已 unlink 的 WAL fd；SQLite 正常关闭前最后提交仍被发布 |
-| **合计** | **39** | **45** | 全部通过，0 失败 |
+| **合计** | **40** | **51** | 全部通过，0 失败 |
 
-- **MSRV**：`rustc 1.65.0` 无法构建当前依赖树（`serde_json` → `zmij` 要求 1.71）；`Cargo.toml` 设为 `rust-version = "1.71"`，`Cargo.lock` 改为 v3 格式以被旧 Cargo 解析。用 `cargo vendor` + 目录源覆盖后，`rustc 1.71.0` 完成 release 构建并通过全部 45 项 Ubuntu 测试。
+- **MSRV**：`rustc 1.65.0` 无法构建当前依赖树（`serde_json` → `zmij` 要求 1.71）；`Cargo.toml` 设为 `rust-version = "1.71"`，`Cargo.lock` 改为 v3 格式以被旧 Cargo 解析。用 `cargo vendor` + 目录源覆盖后，`rustc 1.71.0` 完成 release 构建并通过全部 51 项 Ubuntu 测试。
 - **Node 24 互通**（`cargo build` 后运行 `node sidecar/test/node-interop.ts`）：`{"ok":true,"flow":"sidecar-node-interop","seq":5,"db_size":16384,"page_size":4096,"patch_files":["patch-00000005.dsp"],"lease_released":true,"checkpoints_verified":5}`。
 - **正常关闭时 WAL 被删除**：Unix 上 sidecar 在 tick 之间保持 `-wal` 文件描述符打开。SQLite 在最后一个连接关闭时 checkpoint 并 unlink `-wal`，follower 发现路径消失后从已 unlink 的 inode 读完剩余已提交帧再释放描述符；新建 WAL 的 salt 不同会触发 chain reset。路径被换成不同 inode（例如测试里的原子 rename）时直接切换到新文件。`tests/wal_unlink.rs` 同时覆盖 follower 与 publisher 回归：`-wal` 被 unlink 前追加的最后一次提交仍发布为 `seq=2`。同一条路径已在 §22.3 的 k3s Pod 内做了端到端验证。
 - **Dockerfile**：`sidecar/Dockerfile`（构建阶段 `rust:1.98-slim-bookworm` + `cargo build --release --locked`，运行阶段 `debian:bookworm-slim`，`ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`）在 Ubuntu Docker 29.6.1 构建成功；镜像 115 MB；`docker run --rm netvfs-sidecar:0.1.0-test --version` 输出 `netvfs-sidecar 0.1.0`。
@@ -716,11 +717,27 @@ Pod `sqlite-dsvfs-lab/openclaw-quarantine-lab`（node `v24.22.2`，OpenClaw `202
 
 归档：[`../../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json`](../../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json)。本次复跑替代了前一次“WAL unlink 未在真实运行中验证”的限制；剩余限制为单个 agent 库、无持续模型负载、无并发会话、无掉电验证、未同步 state 库。
 
+### 22.4 Pod 删除终止顺序：sidecar 退出后主容器仍在写（已修复并验证，2026-12-24）
+
+**复现的故障。** Kubernetes 普通容器会并发收到 SIGTERM。按此前推荐的清单（sidecar `preStop: ctl stop`），sidecar 可能在主容器仍处于优雅关闭写入期时退出；这些已提交 WAL 帧随后随 Pod 的 `emptyDir` 一起丢失。旧 `ctl stop` 也会在排空/flush pending WAL 之前返回。下面基线特意用已修复的二进制搭配旧普通容器清单，以把终止顺序问题与最终 flush 修复隔离开。
+
+**修复。** Unix SIGTERM/SIGINT 退出前执行最终 `drain_all_and_flush` + 租约释放；`--drain-timeout-ms`（默认 0，仅最终 flush）、`--drain-quiet-ms`（默认 1000，WAL 缺失/0 字节且无变化后提前结束）、`--finish-timeout-ms`（默认 5000，收尾/回复等待）约束收尾时间。`ctl stop` 与 `ctl drain` 只在最终排空/flush 且释放租约后回复；`ctl drain` 在应用关闭期间持续发布，直到超时或静默窗口（`ctl` 默认 15000/1000 ms）。`status` 含 `draining`；`stopped` 含 `flushed`、`final_flush_ok`、`released`；`drain_complete` 报告 `reason`（`quiet`/`timeout`）、`elapsed_ms`、`seq`、`wal_bytes`。主循环退出前等待最终回复刷新；最终 flush 不会被中途截断，硬边界是 `terminationGracePeriodSeconds`。部署建议：K8s 1.29+ 原生 sidecar（`initContainers` + `restartPolicy: Always`，最后终止）只需默认 drain 超时；普通容器使用 `run --drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000` 并用相同预算的 `preStop: ctl ... drain`，同时 `terminationGracePeriodSeconds` 大于 drain + finish + 余量。普通容器不再推荐仅 `preStop: ctl stop`。
+
+**验证。** k3s `v1.30.5+k3s1`（`k3s-103`，namespace `sqlite-dsvfs-lab`，RWX NFS PVC `sqlite-dsvfs-pvc`），`terminationGracePeriodSeconds=30`，`kubectl delete pod --wait=true`。合成 Node 24 应用在 `/hot`（`emptyDir`，`WAL` + `synchronous=NORMAL`）上使用 `node:sqlite` `DatabaseSync`：seed 建 1 行；应用插入 3 条 start 行，收到 SIGTERM 后每 200 ms 写 1 条 shutdown 行、共 24 条（约 4.6 s），再 `DatabaseSync.close()` 删除 `-wal`/`-shm` 并退出 0。sidecar 为 `v0.2.5` 之后工作树的本地 release 构建（SHA-256 `0933f4a314b3acf4bf4e92506386e2f5891333454c334862b917fd5ba8a95076`，非已发布资产）。校验 Pod 在 restore 前确认没有 `owner.json`，将 `snapshot.db` 恢复到独立路径，执行 `PRAGMA integrity_check`，统计行数并比较快照与恢复库 SHA-256。
+
+| 场景 | sidecar 与应用关闭时序 | durable 状态 / 恢复行数 | 快照与恢复校验 | `delete pod` 耗时 |
+|---|---|---|---|---:|
+| 基线：普通容器 + `preStop: ctl stop` | 应用 SIGTERM `16:51:58.187+08:00`，关闭 `16:52:02.803`；sidecar 于 `16:51:58.215` 停止（早 4,588 ms） | `seq=2`、`flushed=1`、`updated_at=08:51:58.208Z`；24 条 shutdown 行仅持久化 1 条（丢 23 条；总计 5 行 = seed 1 + start 3 + shutdown 1） | 12,288 B，SHA-256 `83c20fbe…b9b7`，`integrity_check=ok`，快照与恢复库一致，恢复前 owner 不存在 | 5,819 ms |
+| K8s 1.29+ 原生 sidecar（`initContainers`、`restartPolicy: Always`，无 `preStop`） | 应用 SIGTERM `16:51:23.073+08:00`，关闭 `16:51:27.690`；sidecar 于 `16:51:27.774` 收到信号，`16:51:27.775` 停止（应用关闭后 84 ms） | `seq=25`、`final_flush_ok=true`、`released=true`、`updated_at=08:51:27.716Z`；24/24 条 shutdown 行持久化（总计 28 行，24 个不同 seq） | 12,288 B，SHA-256 `f23ebf63…b12`，`integrity_check=ok`，快照与恢复库一致，恢复前 owner 不存在 | 5,879 ms |
+| 普通容器 + 预算 `12000`/`1000`/`5000` ms + `preStop: ctl drain` | 应用 SIGTERM `16:52:32.694+08:00`，关闭 `16:52:37.310`；`drain_complete` `16:52:38.333`（`reason=quiet`、`elapsed_ms=5617`、`wal_bytes=0`），`16:52:38.335` 停止 | `seq=25`、`final_flush_ok=true`、`released=true`、`updated_at=08:52:37.326Z`；24/24 条 shutdown 行持久化（总计 28 行，24 个不同 seq） | 12,288 B，SHA-256 `64cd5ed9…506c`，`integrity_check=ok`，快照与恢复库一致，恢复前 owner 不存在 | 6,419 ms |
+
+Rust 验证：Ubuntu 24.04（rustc 1.98.0）51/51、MSRV 1.71.0 + vendored 依赖 51/51、Windows（rustc 1.94.0）40/40（跳过 5 项仅 Unix 测试）。新增 `sidecar/tests/shutdown.rs`（5/5）覆盖 `ctl stop` 最终 flush/租约释放、SIGTERM 最终 flush、SIGTERM + `--drain-timeout-ms` 在信号后继续写入、`ctl drain` quiet 完成与 `ctl drain` 超时。归档：[`../../examples/openclaw-migration/results/pod-termination-sidecar-k3s-20261224.json`](../../examples/openclaw-migration/results/pod-termination-sidecar-k3s-20261224.json)。范围：使用合成 Node 24 应用而非 OpenClaw（OpenClaw sidecar 运行见 §22.2–§22.3）；未覆盖 SIGKILL、宽限期到期、断电、持续负载与多副本写入。
+
 ## 限制
 
 - 真实 NFSv4.2 回环实验（§1–§11）使用同主机 Docker 容器；覆盖内核 NFS 服务端/客户端与真实协议路径，但没有物理网络 RTT、服务端重启或网络分区。
 - 未做断电注入（`dm-flakey`、虚拟机断电）；`synchronous=NORMAL` 的断电持久性与组提交在断电下的顺序仍未验证。
 - 未压测 RWO 块设备（Ceph RBD / Longhorn）；未压测 Litestream sidecar。真实 OpenClaw 二进制验证（§18）覆盖 Gateway WebSocket 的 `health`/`sessions.list`/`chat.history`、`doctor`/`session-sqlite inspect` 与冷重启持久性（本地 XFS 与 NFSv4.2 PVC），未覆盖模型生成写路径的持续并发 turn、断电或故障注入；真实 Gateway 通过 netvfs SnapshotApply shim 的多句柄并发接入仍失败（§18.3）。
 - k3s 验证（§12）是跨节点的：NFSv4.2 服务端运行在 Ubuntu server 节点 `10.254.254.105` 的特权容器中，PV 由 CentOS Stream 9 worker `10.254.254.103` 挂载，Pod 固定调度在该 worker，流量经过物理 `10.254.254.0/24` 网络。覆盖 PV/PVC 与 Pod 挂载路径、内核 NFS 客户端、单容器 NFS 服务端与固定单写者 Pod；服务端重启、网络分区、断电与外部存储仍未验证。
-- 形态 B sidecar e2e（§22.2–§22.3）覆盖单个 agent 库（421 MB）、WS health/sessions/chat.history、`chat.send` 追加 user 消息、发布 patch 到 NFS、Gateway 正常关闭后的逐字节一致 durable 快照、restore、Gateway 冷重启，以及确定性的 Node 24 正常关闭 WAL unlink 排空；未覆盖 state 库、持续模型 turn、多用户并发、掉电，以及应用侧 fence/就绪集成。Docker 镜像只做了构建与 `--version` 冒烟，未部署到集群。
+- 形态 B sidecar e2e（§22.2–§22.3）覆盖单个 agent 库（421 MB）、WS health/sessions/chat.history、`chat.send` 追加 user 消息、发布 patch 到 NFS、Gateway 正常关闭后的逐字节一致 durable 快照、restore、Gateway 冷重启，以及确定性的 Node 24 正常关闭 WAL unlink 排空；未覆盖 state 库、持续模型 turn、多用户并发、掉电，以及应用侧 fence/就绪集成。Pod 删除 e2e（§22.4）使用合成 Node 24 应用，覆盖普通容器基线、K8s 1.29+ 原生 sidecar 与有界 drain fallback；SIGKILL/宽限期到期、掉电与持续负载仍未验证。Docker 镜像只做了构建与 `--version` 冒烟，未部署到集群。
 - 所有绝对吞吐数字都依赖本主机/磁盘，不能直接当作生产存储的容量规划数据。

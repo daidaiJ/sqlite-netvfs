@@ -70,7 +70,7 @@ pub struct Counters {
     pub recovered_bytes: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct FlushOutcome {
     pub seq: u64,
     pub pages: usize,

@@ -153,10 +153,15 @@ fn control_tcp_lifecycle_status_flush_pause_resume_stop() {
     assert_eq!(st2["fenced"], true);
     assert_eq!(st2["fenced_reason"], "owner_missing");
 
-    // Stop acknowledges first, then flips the shared stop flag.
+    // Stop finalizes through the fenced publisher: the lease is released but
+    // the final flush reports the fence error instead of hanging.
     let stop = c.cmd("stop");
     assert_eq!(stop["ok"], true);
     assert_eq!(stop["cmd"], "stop");
+    assert_eq!(stop["final_flush_ok"], false);
+    assert_eq!(stop["error"]["code"], "ERR_FENCED");
+    assert_eq!(stop["error"]["reason"], "owner_missing");
+    assert_eq!(stop["released"], true);
     assert!(shared.wait_for_stop(200));
     assert!(shared.wait_for_stop(10));
 }
