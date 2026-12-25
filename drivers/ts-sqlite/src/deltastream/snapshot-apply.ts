@@ -5,7 +5,7 @@
  * Durable layout:
  *   snapshot.db                 latest valid SQLite snapshot (single file)
  *   patches/patch-NNNNNNNN.dsp  patch-ahead journal (DSDELTA1 page images + CRC)
- *   state.json                  { seq, db_size, page_size, updated_at }
+ *   state.json                  { seq, db_size, page_size, updated_at, snapshot }
  *   policy.json / owner.json / leases/  policy + single-writer lease
  *
  * Write path:
@@ -20,6 +20,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
 
 import { GroupCommitDatabase, type GroupCommitStats, type GroupPragmas } from "../group-commit.ts";
@@ -37,6 +38,7 @@ import {
   atomicWriteFile,
   fsyncDir,
   readJsonFile,
+  readOwner,
   releaseLease,
   renewLease,
   verifyFence,
@@ -75,6 +77,12 @@ export interface SnapshotApplyOptions {
   localPath: string;
   /** Shared durable directory on the NFS/PVC mount. */
   durableDir: string;
+  /**
+   * Durable SQLite snapshot path. Defaults to <durableDir>/snapshot.db.
+   * Relative paths resolve against durableDir; point this at the native DB
+   * (for example "state.db" or an absolute path) to adopt/switch in place.
+   */
+  durableDbPath?: string;
   /**
    * Keep the local-hot snapshot-apply optimization when durableDir is on a
    * local POSIX filesystem. Default false: write directly to
@@ -135,11 +143,25 @@ interface ColdPhaseRec {
   note?: string;
 }
 
+export interface SnapshotFileIdentity {
+  dev: string;
+  ino: string;
+  size: number;
+  mtime_ns: string;
+  ctime_ns: string;
+  /** SQLite header change counter (offset 24), increments on native commits. */
+  change_counter: number;
+  /** SHA-256 of the first 100 SQLite header bytes. */
+  header_sha256: string;
+}
+
 export interface SnapshotApplyState {
   seq: number;
   db_size: number;
   page_size: number;
   updated_at: string;
+  /** Identity of the durable snapshot at the moment this state was published. */
+  snapshot?: SnapshotFileIdentity;
 }
 
 export interface SnapshotApplyRestoreInfo {
@@ -249,6 +271,490 @@ function copyFileAtomic(src: string, dest: string): void {
   fsyncDir(path.dirname(dest));
 }
 
+export function resolveSnapshotDbPath(durableDir: string, durableDbPath?: string): string {
+  return durableDbPath ? path.resolve(durableDir, durableDbPath) : path.join(durableDir, "snapshot.db");
+}
+
+export interface DurableSnapshotInspection {
+  page_size: number;
+  db_size: number;
+  had_wal: boolean;
+  had_shm: boolean;
+  had_journal: boolean;
+  checkpointed_wal: boolean;
+  files_cleaned: number;
+  note: string;
+}
+
+export interface DurableSnapshotStartup {
+  has_durable: boolean;
+  adopted: boolean;
+  sidecars_recovered: boolean;
+  state?: SnapshotApplyState;
+  state_text?: string;
+  inspection?: DurableSnapshotInspection;
+  identity?: SnapshotFileIdentity;
+}
+
+function snapshotSidecarPaths(snapshotPath: string): { wal: string; shm: string; journal: string } {
+  return {
+    wal: `${snapshotPath}-wal`,
+    shm: `${snapshotPath}-shm`,
+    journal: `${snapshotPath}-journal`,
+  };
+}
+
+export function hasDurableSnapshotSidecars(snapshotPath: string): boolean {
+  const { wal, shm, journal } = snapshotSidecarPaths(snapshotPath);
+  return fs.existsSync(wal) || fs.existsSync(shm) || fs.existsSync(journal);
+}
+
+export interface SnapshotHeaderIdentity {
+  change_counter: number;
+  header_sha256: string;
+}
+
+export interface SqliteHeaderInfo extends SnapshotHeaderIdentity {
+  page_size: number;
+}
+
+export function snapshotHeaderIdentityFromBytes(bytes: Buffer): SnapshotHeaderIdentity {
+  if (bytes.length < 100) throw new Error("SQLite header buffer must contain at least 100 bytes");
+  return {
+    change_counter: bytes.readUInt32BE(24),
+    header_sha256: crypto.createHash("sha256").update(bytes.subarray(0, 100)).digest("hex"),
+  };
+}
+
+export function readSqliteHeaderInfo(snapshotPath: string): SqliteHeaderInfo {
+  const header = Buffer.alloc(100);
+  let fd: number;
+  try {
+    fd = fs.openSync(snapshotPath, "r");
+  } catch (e: any) {
+    throw new Error(`durable snapshot ${snapshotPath} is unreadable: ${e?.message ?? e}`);
+  }
+  try {
+    const n = fs.readSync(fd, header, 0, header.length, 0);
+    if (n < 100) throw new Error(`durable snapshot ${snapshotPath} is too small to be a SQLite database`);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (header.subarray(0, 16).toString("latin1") !== "SQLite format 3\u0000") {
+    throw new Error(`durable snapshot ${snapshotPath} is not a SQLite database`);
+  }
+  const raw = header.readUInt16BE(16);
+  const pageSize = raw === 1 ? 65536 : raw;
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) {
+    throw new Error(`durable snapshot ${snapshotPath} has invalid SQLite page size ${pageSize}`);
+  }
+  return { page_size: pageSize, ...snapshotHeaderIdentityFromBytes(header) };
+}
+
+/** Build a snapshot identity from a fresh stat plus an optional cached header identity. */
+export function snapshotIdentityForPath(
+  snapshotPath: string,
+  header?: SnapshotHeaderIdentity,
+): SnapshotFileIdentity {
+  const st = statIdentity(snapshotPath);
+  if (!st) throw new Error(`durable snapshot ${snapshotPath} is missing or not a regular file`);
+  const hdr = header ?? readSqliteHeaderInfo(snapshotPath);
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    size: Number(st.size),
+    mtime_ns: st.mtime_ns,
+    ctime_ns: st.ctime_ns,
+    change_counter: hdr.change_counter,
+    header_sha256: hdr.header_sha256,
+  };
+}
+
+export function readSnapshotFileIdentity(snapshotPath: string): SnapshotFileIdentity {
+  const header = readSqliteHeaderInfo(snapshotPath);
+  return snapshotIdentityForPath(snapshotPath, header);
+}
+
+export function sameSnapshotContentIdentity(
+  a: SnapshotFileIdentity | null | undefined,
+  b: SnapshotFileIdentity | null | undefined,
+): boolean {
+  return (
+    !!a &&
+    !!b &&
+    a.size === b.size &&
+    a.change_counter === b.change_counter &&
+    a.header_sha256 === b.header_sha256
+  );
+}
+
+function recoverDurableSnapshotSidecars(snapshotPath: string): {
+  checkpointed_wal: boolean;
+  files_cleaned: number;
+  note: string;
+  had_wal: boolean;
+  had_shm: boolean;
+  had_journal: boolean;
+  recovered: boolean;
+} {
+  const { wal, shm, journal } = snapshotSidecarPaths(snapshotPath);
+  const hadWal = fs.existsSync(wal);
+  const hadShm = fs.existsSync(shm);
+  const hadJournal = fs.existsSync(journal);
+  if (!hadWal && !hadShm && !hadJournal) {
+    return {
+      checkpointed_wal: false,
+      files_cleaned: 0,
+      note: "",
+      had_wal: false,
+      had_shm: false,
+      had_journal: false,
+      recovered: false,
+    };
+  }
+  let mode = "";
+  let checkpointed = false;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(snapshotPath);
+    const modeRow = db.prepare("PRAGMA journal_mode").get() as any;
+    mode = String(modeRow?.journal_mode ?? Object.values(modeRow ?? {})[0] ?? "").toLowerCase();
+    if (hadJournal) {
+      // A hot rollback journal is rolled back on the first schema read.
+      db.prepare("SELECT count(*) AS n FROM sqlite_schema").get();
+    }
+    if (fileSize(wal) > 0 && mode === "wal") {
+      const row = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as any;
+      const busy = Number(row?.busy ?? Object.values(row ?? {})[0] ?? 0);
+      if (Number.isFinite(busy) && busy !== 0) {
+        const err = new Error(`durable snapshot WAL checkpoint is busy (${busy}) for ${snapshotPath}`);
+        (err as any).code = "ERR_DURABLE_SNAPSHOT_BUSY";
+        throw err;
+      }
+      checkpointed = true;
+    }
+  } catch (e: any) {
+    if (e?.code === "ERR_DURABLE_SNAPSHOT_BUSY") throw e;
+    throw new Error(`failed to recover durable snapshot sidecar files for ${snapshotPath}: ${e?.message ?? e}`);
+  } finally {
+    try {
+      if (db) db.close();
+    } catch {
+      // best effort close before validating cleanup below
+    }
+  }
+  if (fileSize(wal) > 0 && mode === "wal") {
+    throw new Error(`durable snapshot WAL remains after checkpoint: ${wal}`);
+  }
+  let cleaned = 0;
+  for (const p of [wal, shm, journal]) {
+    if (fs.existsSync(p)) {
+      unlinkQuiet(p);
+      cleaned++;
+    }
+  }
+  if (cleaned > 0) {
+    try {
+      fsyncDir(path.dirname(snapshotPath));
+    } catch {
+      // directory fsync is best effort after removing SQLite sidecars
+    }
+  }
+  const notes: string[] = [];
+  if (hadWal) notes.push(checkpointed ? "checkpointed durable snapshot WAL" : "removed stray durable snapshot WAL");
+  if (hadShm) notes.push("removed durable snapshot SHM");
+  if (hadJournal) notes.push("recovered/removed durable snapshot journal");
+  return {
+    checkpointed_wal: checkpointed,
+    files_cleaned: cleaned,
+    note: notes.join("; "),
+    had_wal: hadWal,
+    had_shm: hadShm,
+    had_journal: hadJournal,
+    recovered: true,
+  };
+}
+
+function parseSnapshotFileIdentity(raw: any): SnapshotFileIdentity | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const stringField = (value: any): value is string => typeof value === "string" && value.length > 0;
+  if (
+    !stringField(raw.dev) ||
+    !stringField(raw.ino) ||
+    !stringField(raw.mtime_ns) ||
+    !stringField(raw.ctime_ns) ||
+    typeof raw.size !== "number" ||
+    !Number.isFinite(raw.size) ||
+    raw.size < 0 ||
+    typeof raw.change_counter !== "number" ||
+    !Number.isInteger(raw.change_counter) ||
+    raw.change_counter < 0 ||
+    typeof raw.header_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(raw.header_sha256)
+  ) {
+    return undefined;
+  }
+  return {
+    dev: raw.dev,
+    ino: raw.ino,
+    size: raw.size,
+    mtime_ns: raw.mtime_ns,
+    ctime_ns: raw.ctime_ns,
+    change_counter: raw.change_counter,
+    header_sha256: raw.header_sha256,
+  };
+}
+
+export function readValidSnapshotApplyState(statePath: string): SnapshotApplyState | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    if (!raw || typeof raw !== "object") return null;
+    const seq = Number((raw as any).seq);
+    const dbSize = Number((raw as any).db_size);
+    const pageSize = Number((raw as any).page_size);
+    if (!Number.isFinite(seq) || seq < 0) return null;
+    if (!Number.isFinite(dbSize) || dbSize < 0) return null;
+    if (!Number.isFinite(pageSize) || pageSize <= 0) return null;
+    const snapshot = parseSnapshotFileIdentity((raw as any).snapshot);
+    return {
+      seq,
+      db_size: dbSize,
+      page_size: pageSize,
+      updated_at: typeof (raw as any).updated_at === "string" ? (raw as any).updated_at : new Date().toISOString(),
+      ...(snapshot ? { snapshot } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reconcile durable startup state against an existing bare SQLite database.
+ * When state.json is absent/invalid (first SnapshotApply deployment over a
+ * native DB), derive a seq-0 state from the SQLite file instead of letting
+ * bootstrap overwrite it. SQLite WAL/SHM/journal sidecars left by native
+ * writers are recovered or cleaned before the snapshot is restored.
+ */
+export function resolveDurableSnapshotStartup(
+  snapshotPath: string,
+  statePath: string,
+  patchesDir: string,
+): DurableSnapshotStartup {
+  if (fileSize(snapshotPath) <= 0) {
+    return { has_durable: false, adopted: false, sidecars_recovered: false };
+  }
+  const recovery = recoverDurableSnapshotSidecars(snapshotPath);
+  const header = readSqliteHeaderInfo(snapshotPath);
+  const identity = snapshotIdentityForPath(snapshotPath, header);
+  const pageSize = header.page_size;
+  const dbSize = identity.size;
+  const inspection: DurableSnapshotInspection = {
+    page_size: pageSize,
+    db_size: dbSize,
+    had_wal: recovery.had_wal,
+    had_shm: recovery.had_shm,
+    had_journal: recovery.had_journal,
+    checkpointed_wal: recovery.checkpointed_wal,
+    files_cleaned: recovery.files_cleaned,
+    note: recovery.note,
+  };
+  const existing = readValidSnapshotApplyState(statePath);
+  if (!existing) {
+    const pending = listPatchFiles(patchesDir);
+    if (pending.length > 0) {
+      const err = new Error(
+        `durable snapshot ${snapshotPath} exists without a valid state.json but ${pending.length} patch file(s) remain in ${patchesDir}; refusing automatic adoption`,
+      );
+      (err as any).code = "ERR_DURABLE_ORPHAN_PATCHES";
+      throw err;
+    }
+    const state: SnapshotApplyState = {
+      seq: 0,
+      db_size: dbSize,
+      page_size: pageSize,
+      updated_at: new Date().toISOString(),
+      snapshot: identity,
+    };
+    const stateText = JSON.stringify(state, null, 2) + "\n";
+    atomicWriteFile(statePath, stateText);
+    return {
+      has_durable: true,
+      adopted: true,
+      sidecars_recovered: recovery.recovered,
+      state,
+      state_text: stateText,
+      inspection,
+      identity,
+    };
+  }
+  const pendingAhead = listPatchFiles(patchesDir).filter((p) => p.seq > existing.seq);
+  if (pendingAhead.length > 0) {
+    if (!existing.snapshot) {
+      const err = new Error(
+        `durable snapshot ${snapshotPath} has ${pendingAhead.length} pending patch(es) but state.json seq ${existing.seq} records no snapshot identity; refusing automatic replay`,
+      );
+      (err as any).code = "ERR_DURABLE_SNAPSHOT_IDENTITY_MISSING";
+      (err as any).pending_patches = pendingAhead.length;
+      throw err;
+    }
+    if (!sameSnapshotContentIdentity(existing.snapshot, identity) || recovery.recovered) {
+      const err = new Error(
+        `durable snapshot ${snapshotPath} changed since state.json seq ${existing.seq} was published while ${pendingAhead.length} patch(es) are pending; refusing to replay patches over external modifications`,
+      );
+      (err as any).code = "ERR_DURABLE_SNAPSHOT_MODIFIED";
+      (err as any).pending_patches = pendingAhead.length;
+      (err as any).recorded_identity = existing.snapshot;
+      (err as any).current_identity = identity;
+      throw err;
+    }
+  }
+  let state = existing;
+  let stateText: string | undefined;
+  const contentChanged = !sameSnapshotContentIdentity(existing.snapshot, identity);
+  const statChanged =
+    !existing.snapshot ||
+    existing.snapshot.dev !== identity.dev ||
+    existing.snapshot.ino !== identity.ino ||
+    existing.snapshot.mtime_ns !== identity.mtime_ns ||
+    existing.snapshot.ctime_ns !== identity.ctime_ns;
+  if (
+    pendingAhead.length === 0 &&
+    (contentChanged ||
+      statChanged ||
+      existing.db_size !== dbSize ||
+      existing.page_size !== pageSize)
+  ) {
+    state = {
+      ...existing,
+      db_size: dbSize,
+      page_size: pageSize,
+      updated_at: new Date().toISOString(),
+      snapshot: identity,
+    };
+    stateText = JSON.stringify(state, null, 2) + "\n";
+    atomicWriteFile(statePath, stateText);
+  }
+  return {
+    has_durable: true,
+    adopted: false,
+    sidecars_recovered: recovery.recovered,
+    state,
+    state_text: stateText,
+    inspection,
+    identity,
+  };
+}
+
+export interface SnapshotApplyHandoffOptions {
+  durableDir: string;
+  durableDbPath?: string;
+  statePath?: string;
+  patchesDir?: string;
+}
+
+export interface SnapshotApplyHandoffStatus {
+  ok: boolean;
+  code?: string;
+  reason: string;
+  pending_patches: number;
+  state?: SnapshotApplyState;
+  snapshot_identity?: SnapshotFileIdentity | null;
+  lease_active?: boolean;
+}
+
+/**
+ * Validate that the durable directory is in a clean state for switching from
+ * SnapshotApply back to a native SQLite writer. Pending patches, an active
+ * lease, SQLite sidecar files, or a snapshot whose content differs from the
+ * identity recorded in state.json all reject the handoff.
+ */
+export function inspectSnapshotApplyHandoff(options: SnapshotApplyHandoffOptions): SnapshotApplyHandoffStatus {
+  const durableDir = path.resolve(options.durableDir);
+  const snapshotPath = resolveSnapshotDbPath(durableDir, options.durableDbPath);
+  const statePath = options.statePath ? path.resolve(options.statePath) : path.join(durableDir, "state.json");
+  const patchesDir = options.patchesDir ? path.resolve(options.patchesDir) : path.join(durableDir, "patches");
+  const patches = listPatchFiles(patchesDir);
+  let state: SnapshotApplyState | undefined;
+  let identity: SnapshotFileIdentity | null = null;
+  const pendingAheadCount = () => (state ? patches.filter((p) => p.seq > state!.seq).length : patches.length);
+  const base = () => ({
+    pending_patches: pendingAheadCount(),
+    ...(state ? { state } : {}),
+    snapshot_identity: identity,
+  });
+  const fail = (code: string, reason: string, extra: Record<string, any> = {}): SnapshotApplyHandoffStatus => ({
+    ok: false,
+    code,
+    reason,
+    ...base(),
+    ...extra,
+  });
+  const ok = (reason: string, extra: Record<string, any> = {}): SnapshotApplyHandoffStatus => ({
+    ok: true,
+    reason,
+    ...base(),
+    ...extra,
+  });
+  if (fileSize(snapshotPath) <= 0) {
+    if (patches.length > 0) {
+      return fail("ERR_DURABLE_ORPHAN_PATCHES", `durable snapshot is missing or empty while ${patches.length} patch file(s) exist`);
+    }
+    return ok("no durable snapshot");
+  }
+  state = readValidSnapshotApplyState(statePath) ?? undefined;
+  const owner = readOwner(durableDir);
+  if (owner && owner.expires_at_ms > Date.now()) {
+    return fail("ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF", "SnapshotApply lease is still active; stop the sidecar before switching to native", {
+      lease_active: true,
+    });
+  }
+  if (!state) {
+    if (patches.length > 0) {
+      return fail("ERR_DURABLE_ORPHAN_PATCHES", `durable snapshot has ${patches.length} patch file(s) but no valid state.json`);
+    }
+    return ok("native database without SnapshotApply state");
+  }
+  try {
+    identity = readSnapshotFileIdentity(snapshotPath);
+  } catch (e: any) {
+    return fail("ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF", `durable snapshot is not a valid SQLite database: ${e?.message ?? e}`);
+  }
+  if (hasDurableSnapshotSidecars(snapshotPath)) {
+    return fail("ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF", "durable snapshot has SQLite sidecar files (-wal/-shm/-journal)");
+  }
+  const ahead = patches.filter((p) => p.seq > state!.seq);
+  if (ahead.length > 0) {
+    return fail(
+      "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF",
+      `${ahead.length} pending patch(es) with seq > ${state.seq}; start SnapshotApply to replay them before switching to native`,
+    );
+  }
+  if (!state.snapshot) {
+    return fail(
+      "ERR_DURABLE_SNAPSHOT_IDENTITY_MISSING",
+      `state.json seq ${state.seq} has no snapshot identity; cannot verify durable snapshot consistency`,
+    );
+  }
+  if (!sameSnapshotContentIdentity(state.snapshot, identity)) {
+    return fail(
+      "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF",
+      "durable snapshot content differs from the identity recorded in state.json; refusing native handoff",
+    );
+  }
+  return ok("clean SnapshotApply handoff state", { lease_active: false });
+}
+
+export function assertCleanSnapshotApplyHandoff(options: SnapshotApplyHandoffOptions): SnapshotApplyHandoffStatus {
+  const status = inspectSnapshotApplyHandoff(options);
+  if (!status.ok) {
+    const err = new Error(`unclean SnapshotApply handoff: ${status.reason}`) as any;
+    err.code = status.code ?? "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF";
+    err.handoff = status;
+    throw err;
+  }
+  return status;
+}
+
 /**
  * Restore the local hot copy from the durable snapshot. When localPath already
  * exists as a regular file, overwrite it in place so its dev/ino stay stable;
@@ -290,7 +796,7 @@ export function restoreSnapshotFilePreservingIdentity(
   return { preserved_identity: false };
 }
 
-const LOCAL_ALIGN_SCHEMA = 1;
+const LOCAL_ALIGN_SCHEMA = 2;
 
 interface FileStatIdentity {
   dev: string;
@@ -308,8 +814,12 @@ interface LocalAlignMarker {
     db_size: number;
     page_size: number;
     snapshot: FileStatIdentity;
+    snapshot_change_counter: number;
+    snapshot_header_sha256: string;
   };
   local: FileStatIdentity;
+  local_change_counter: number;
+  local_header_sha256: string;
   recorded_at: string;
 }
 
@@ -382,6 +892,16 @@ export function writeLocalAlignMarker(
     const local = statIdentity(localPath);
     const snapshot = statIdentity(snapshotPath);
     if (!local || !snapshot) return false;
+    const header = readSqliteHeaderInfo(snapshotPath);
+    const localHeader = readSqliteHeaderInfo(localPath);
+    if (
+      state.snapshot &&
+      (state.snapshot.size !== Number(snapshot.size) ||
+        state.snapshot.change_counter !== header.change_counter ||
+        state.snapshot.header_sha256 !== header.header_sha256)
+    ) {
+      return false;
+    }
     const marker: LocalAlignMarker = {
       schema: LOCAL_ALIGN_SCHEMA,
       durable: {
@@ -390,8 +910,12 @@ export function writeLocalAlignMarker(
         db_size: state.db_size,
         page_size: state.page_size,
         snapshot,
+        snapshot_change_counter: header.change_counter,
+        snapshot_header_sha256: header.header_sha256,
       },
       local,
+      local_change_counter: localHeader.change_counter,
+      local_header_sha256: localHeader.header_sha256,
       recorded_at: new Date().toISOString(),
     };
     fs.writeFileSync(localAlignMarkerPath(localPath), JSON.stringify(marker, null, 2) + "\n");
@@ -423,23 +947,55 @@ export function inspectLocalAlignMarker(
   } catch {
     return { aligned: false, reason: "durable state unreadable" };
   }
+  if (!state || !state.snapshot) {
+    return { aligned: false, reason: "durable state identity missing" };
+  }
   if (
-    !state ||
     marker.durable.seq !== state.seq ||
     marker.durable.db_size !== state.db_size ||
     marker.durable.page_size !== state.page_size ||
-    marker.durable.state_updated_at !== String(state.updated_at ?? "")
+    marker.durable.state_updated_at !== String(state.updated_at ?? "") ||
+    marker.durable.snapshot_change_counter !== state.snapshot.change_counter ||
+    marker.durable.snapshot_header_sha256 !== state.snapshot.header_sha256 ||
+    marker.durable.snapshot.size !== String(state.snapshot.size)
   ) {
     return { aligned: false, reason: "durable state changed" };
   }
   if (listPatchFiles(patchesDir).some((p) => p.seq > state.seq)) {
     return { aligned: false, reason: "pending durable patches" };
   }
+  if (hasDurableSnapshotSidecars(snapshotPath)) {
+    return { aligned: false, reason: "durable snapshot sidecar files present" };
+  }
   if (!sameStatIdentity(statIdentity(localPath), marker.local)) {
     return { aligned: false, reason: "local DB changed" };
   }
+  let localHeader: SqliteHeaderInfo;
+  try {
+    localHeader = readSqliteHeaderInfo(localPath);
+  } catch {
+    return { aligned: false, reason: "local DB unreadable" };
+  }
+  if (
+    localHeader.change_counter !== marker.local_change_counter ||
+    localHeader.header_sha256 !== marker.local_header_sha256
+  ) {
+    return { aligned: false, reason: "local DB content changed" };
+  }
   if (!sameStatIdentity(statIdentity(snapshotPath), marker.durable.snapshot)) {
     return { aligned: false, reason: "durable snapshot changed" };
+  }
+  let header: SqliteHeaderInfo;
+  try {
+    header = readSqliteHeaderInfo(snapshotPath);
+  } catch {
+    return { aligned: false, reason: "durable snapshot unreadable" };
+  }
+  if (
+    header.change_counter !== marker.durable.snapshot_change_counter ||
+    header.header_sha256 !== marker.durable.snapshot_header_sha256
+  ) {
+    return { aligned: false, reason: "durable snapshot content changed" };
   }
   if (fileSize(`${localPath}-wal`) > 0 || fileSize(`${localPath}-journal`) > 0) {
     return { aligned: false, reason: "local wal/journal pending" };
@@ -510,6 +1066,7 @@ export class SnapshotApplyDatabase {
   private lastLeaseRenewAt = 0;
   private leaseTtlMs: number;
   private walState: WalCaptureState = emptyWalState();
+  private snapshotHeader: SnapshotHeaderIdentity | null = null;
   private stagedPages = new Map<number, Buffer>();
   private stagedCommits = 0;
   private stagedDbSize = 0;
@@ -526,7 +1083,7 @@ export class SnapshotApplyDatabase {
     this.durableDir = path.resolve(opts.durableDir);
     this.fastLocalPath = !!opts.fastLocalPath;
     this.mode = resolveSnapshotApplyMode(this.durableDir, this.fastLocalPath);
-    this.snapshotPath = path.join(this.durableDir, "snapshot.db");
+    this.snapshotPath = resolveSnapshotDbPath(this.durableDir, opts.durableDbPath);
     this.patchesDir = path.join(this.durableDir, "patches");
     this.statePath = path.join(this.durableDir, "state.json");
     this.walPath = this.mode === "direct" ? `${this.snapshotPath}-wal` : `${this.localPath}-wal`;
@@ -600,8 +1157,35 @@ export class SnapshotApplyDatabase {
         note: durablePolicy ? "policy.json loaded" : "policy.json absent, defaults used",
       });
 
+      const tDurable = performance.now();
+      const durable = resolveDurableSnapshotStartup(this.snapshotPath, this.statePath, this.patchesDir);
+      if (durable.identity) {
+        this.snapshotHeader = {
+          change_counter: durable.identity.change_counter,
+          header_sha256: durable.identity.header_sha256,
+        };
+      }
+      if (durable.state_text) {
+        this.statsCounter.metadataBytes += Buffer.byteLength(durable.state_text);
+      }
+      if (durable.adopted) {
+        this.coldPhase(phases, "adopt_durable", tDurable, {
+          bottleneck: "metadata_rpc",
+          bytes: durable.state?.db_size,
+          files: 1 + (durable.inspection?.files_cleaned ?? 0),
+          note: "adopted existing durable SQLite snapshot without state.json",
+        });
+      } else if (durable.sidecars_recovered && durable.inspection) {
+        this.coldPhase(phases, "recover_durable_sidecars", tDurable, {
+          bottleneck: "metadata_rpc",
+          bytes: durable.inspection.db_size,
+          files: durable.inspection.files_cleaned,
+          note: durable.inspection.note || "recovered durable snapshot sidecar files",
+        });
+      }
+
       const t0 = performance.now();
-      const hasDurable = fs.existsSync(this.statePath) && fs.existsSync(this.snapshotPath);
+      const hasDurable = durable.has_durable;
       let coldBytes = 0;
       if (hasDurable) {
         this.restoreLocalFromDurable(t0, phases);
@@ -651,11 +1235,17 @@ export class SnapshotApplyDatabase {
           files: 1,
           note: hadLocal ? "local DB -> durable snapshot.db" : "empty DB -> durable snapshot.db",
         });
+        const identity = readSnapshotFileIdentity(this.snapshotPath);
+        this.snapshotHeader = {
+          change_counter: identity.change_counter,
+          header_sha256: identity.header_sha256,
+        };
         this.state = {
           seq: 0,
-          db_size: fileSize(this.snapshotPath),
+          db_size: identity.size,
           page_size: this.pageSize,
           updated_at: new Date().toISOString(),
+          snapshot: identity,
         };
         const tState = performance.now();
         const stateText = JSON.stringify(this.state, null, 2) + "\n";
@@ -971,6 +1561,12 @@ export class SnapshotApplyDatabase {
     const tRecover = performance.now();
     const recovered = this.recoverDurablePatches();
     this.state = recovered.state;
+    if (this.state.snapshot) {
+      this.snapshotHeader = {
+        change_counter: this.state.snapshot.change_counter,
+        header_sha256: this.state.snapshot.header_sha256,
+      };
+    }
     const snapshotBytes = fileSize(this.snapshotPath);
     this.coldPhase(phases, "recover_patches", tRecover, {
       bottleneck: recovered.recovered_patches > 0 ? "nfs_read" : "metadata_rpc",
@@ -1033,13 +1629,18 @@ export class SnapshotApplyDatabase {
       );
       recoveredPages += decoded.meta.pageCount;
       recoveredPatches++;
+      const identity = readSnapshotFileIdentity(this.snapshotPath);
       state = {
         seq: patch.seq,
         db_size: decoded.meta.dbSize,
         page_size: decoded.meta.pageSize,
         updated_at: new Date().toISOString(),
+        snapshot: identity,
       };
       atomicWriteFile(this.statePath, JSON.stringify(state, null, 2) + "\n");
+    }
+    if (!state.snapshot) {
+      state = { ...state, snapshot: readSnapshotFileIdentity(this.snapshotPath) };
     }
     this.statsCounter.recoveredPatches += recoveredPatches;
     this.statsCounter.recoveredPages += recoveredPages;
@@ -1275,11 +1876,21 @@ export class SnapshotApplyDatabase {
     const applyBytes = applyPagesToSnapshot(this.snapshotPath, dbSize, pages, this.pageSize);
     const applyMs = performance.now() - tApply;
     this.statsCounter.snapshotApplyBytes += applyBytes;
+    const page1 = pages.get(1);
+    if (page1 && page1.length >= 100) {
+      this.snapshotHeader = snapshotHeaderIdentityFromBytes(page1);
+    }
+    const identity = snapshotIdentityForPath(this.snapshotPath, this.snapshotHeader ?? undefined);
+    this.snapshotHeader = {
+      change_counter: identity.change_counter,
+      header_sha256: identity.header_sha256,
+    };
     const nextState: SnapshotApplyState = {
       seq,
       db_size: dbSize,
       page_size: this.pageSize,
       updated_at: new Date().toISOString(),
+      snapshot: identity,
     };
     const stateText = JSON.stringify(nextState, null, 2) + "\n";
     const tState = performance.now();

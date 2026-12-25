@@ -43,8 +43,13 @@ import {
   listPatchFiles,
   localAlignMarkerPath,
   pruneAppliedPatches,
+  readSnapshotFileIdentity,
+  resolveDurableSnapshotStartup,
   resolveSnapshotApplyMode,
+  resolveSnapshotDbPath,
   restoreSnapshotFilePreservingIdentity,
+  snapshotHeaderIdentityFromBytes,
+  snapshotIdentityForPath,
   writeLocalAlignMarker,
   type SnapshotApplyMode,
   type SnapshotApplyOpMeta,
@@ -52,6 +57,7 @@ import {
   type SnapshotApplyRestoreInfo,
   type SnapshotApplyState,
   type SnapshotApplyUsage,
+  type SnapshotHeaderIdentity,
 } from "./snapshot-apply.ts";
 import { DEFAULT_POLICY, type Lease, type PolicyConfig } from "./types.ts";
 import {
@@ -62,7 +68,79 @@ import {
   type WalCaptureState,
 } from "./wal.ts";
 
-export type SnapshotApplySyncOptions = SnapshotApplyOptions;
+export type SnapshotApplySyncOptions = SnapshotApplyOptions & {
+  /**
+   * Automatically close this database when the process receives a signal.
+   * `true` uses SIGTERM + SIGINT; an array selects signals. Default off here;
+   * the OpenClaw adapter enables it by default.
+   */
+  shutdownSignals?: boolean | readonly string[];
+};
+
+type ShutdownClosable = { close(): void };
+interface ShutdownRegistryEntry {
+  closables: Set<ShutdownClosable>;
+  handler: () => void;
+  reemit: boolean;
+}
+const shutdownRegistry = new Map<string, ShutdownRegistryEntry>();
+
+/**
+ * Close one or more SnapshotApply databases on process signals so a pod
+ * removal flushes pending patches before the process exits. The handler
+ * re-emits the signal to preserve the default exit behavior when no other
+ * listener owns the signal. Returns a disposer.
+ */
+export function installSnapshotApplyShutdownHandlers(
+  db: ShutdownClosable,
+  options: { signals?: readonly string[]; reemit?: boolean } = {},
+): () => void {
+  const signals = options.signals ?? ["SIGTERM", "SIGINT"];
+  const reemit = options.reemit !== false;
+  const disposers: Array<() => void> = [];
+  for (const signal of signals) {
+    let entry = shutdownRegistry.get(signal);
+    if (!entry) {
+      const closables = new Set<ShutdownClosable>();
+      const handler = () => {
+        const current = shutdownRegistry.get(signal);
+        if (!current) return;
+        shutdownRegistry.delete(signal);
+        process.removeListener(signal as any, current.handler);
+        for (const target of [...current.closables]) {
+          try {
+            target.close();
+          } catch {
+            // shutdown must still release the signal path
+          }
+        }
+        if (current.reemit && process.listenerCount(signal) === 0) {
+          try {
+            process.kill(process.pid, signal as any);
+          } catch {
+            // ignore re-emit failures
+          }
+        }
+      };
+      entry = { closables, handler, reemit };
+      shutdownRegistry.set(signal, entry);
+      process.on(signal as any, handler as any);
+    }
+    entry.closables.add(db);
+    disposers.push(() => {
+      const current = shutdownRegistry.get(signal);
+      if (!current) return;
+      current.closables.delete(db);
+      if (current.closables.size === 0) {
+        shutdownRegistry.delete(signal);
+        process.removeListener(signal as any, current.handler);
+      }
+    });
+  }
+  return () => {
+    for (const dispose of disposers) dispose();
+  };
+}
 
 const PATCH_HEADER_BYTES = 32;
 const CRC_BYTES = 4;
@@ -284,6 +362,8 @@ export class SnapshotApplySyncDatabase {
   private lastLeaseRenewAt = 0;
   private leaseTtlMs: number;
   private walState: WalCaptureState = emptyWalState();
+  private snapshotHeader: SnapshotHeaderIdentity | null = null;
+  private disposeShutdownHandlers: (() => void) | null = null;
   private stagedPages = new Map<number, Buffer>();
   private stagedCommits = 0;
   private stagedDbSize = 0;
@@ -301,7 +381,7 @@ export class SnapshotApplySyncDatabase {
     this.durableDir = path.resolve(opts.durableDir);
     this.fastLocalPath = !!opts.fastLocalPath;
     this.mode = resolveSnapshotApplyMode(this.durableDir, this.fastLocalPath);
-    this.snapshotPath = path.join(this.durableDir, "snapshot.db");
+    this.snapshotPath = resolveSnapshotDbPath(this.durableDir, opts.durableDbPath);
     this.patchesDir = path.join(this.durableDir, "patches");
     this.statePath = path.join(this.durableDir, "state.json");
     this.walPath = this.mode === "direct" ? `${this.snapshotPath}-wal` : `${this.localPath}-wal`;
@@ -387,8 +467,35 @@ export class SnapshotApplySyncDatabase {
         note: durablePolicy ? "policy.json loaded" : "policy.json absent, defaults used",
       });
 
+      const tDurable = performance.now();
+      const durable = resolveDurableSnapshotStartup(this.snapshotPath, this.statePath, this.patchesDir);
+      if (durable.identity) {
+        this.snapshotHeader = {
+          change_counter: durable.identity.change_counter,
+          header_sha256: durable.identity.header_sha256,
+        };
+      }
+      if (durable.state_text) {
+        this.statsCounter.metadataBytes += Buffer.byteLength(durable.state_text);
+      }
+      if (durable.adopted) {
+        this.coldPhase(phases, "adopt_durable", tDurable, {
+          bottleneck: "metadata_rpc",
+          bytes: durable.state?.db_size,
+          files: 1 + (durable.inspection?.files_cleaned ?? 0),
+          note: "adopted existing durable SQLite snapshot without state.json",
+        });
+      } else if (durable.sidecars_recovered && durable.inspection) {
+        this.coldPhase(phases, "recover_durable_sidecars", tDurable, {
+          bottleneck: "metadata_rpc",
+          bytes: durable.inspection.db_size,
+          files: durable.inspection.files_cleaned,
+          note: durable.inspection.note || "recovered durable snapshot sidecar files",
+        });
+      }
+
       const t0 = performance.now();
-      const hasDurable = fs.existsSync(this.statePath) && fs.existsSync(this.snapshotPath);
+      const hasDurable = durable.has_durable;
       let coldBytes = 0;
       if (hasDurable) {
         this.restoreLocalFromDurable(t0, phases);
@@ -437,11 +544,17 @@ export class SnapshotApplySyncDatabase {
           files: 1,
           note: hadLocal ? "local DB -> durable snapshot.db" : "empty DB -> durable snapshot.db",
         });
+        const identity = readSnapshotFileIdentity(this.snapshotPath);
+        this.snapshotHeader = {
+          change_counter: identity.change_counter,
+          header_sha256: identity.header_sha256,
+        };
         this.state = {
           seq: 0,
-          db_size: fileSize(this.snapshotPath),
+          db_size: identity.size,
           page_size: this.pageSize,
           updated_at: new Date().toISOString(),
+          snapshot: identity,
         };
         const tState = performance.now();
         const stateText = JSON.stringify(this.state, null, 2) + "\n";
@@ -514,6 +627,7 @@ export class SnapshotApplySyncDatabase {
       }
       this.walState = emptyWalState();
       this.updateLocalUsage();
+      this.installShutdownHandlersIfConfigured();
       if (this.opts.autoStart !== false) {
         const interval = Math.max(5, this.opts.tickIntervalMs ?? 20);
         this.timer = setInterval(() => {
@@ -641,6 +755,7 @@ export class SnapshotApplySyncDatabase {
       }
       this.walState = emptyWalState();
       this.updateLocalUsage();
+      this.installShutdownHandlersIfConfigured();
     } catch (e: any) {
       if (this.metrics) {
         const phaseMap: Record<string, number> = {};
@@ -663,6 +778,14 @@ export class SnapshotApplySyncDatabase {
       }
       throw e;
     }
+  }
+
+  private installShutdownHandlersIfConfigured(): void {
+    const opt = this.opts.shutdownSignals;
+    if (!opt) return;
+    const signals = Array.isArray(opt) ? [...opt] : ["SIGTERM", "SIGINT"];
+    if (signals.length === 0) return;
+    this.disposeShutdownHandlers = installSnapshotApplyShutdownHandlers(this, { signals });
   }
 
   private coldPhase(
@@ -782,6 +905,12 @@ export class SnapshotApplySyncDatabase {
     const tRecover = performance.now();
     const recovered = this.recoverDurablePatches();
     this.state = recovered.state;
+    if (this.state.snapshot) {
+      this.snapshotHeader = {
+        change_counter: this.state.snapshot.change_counter,
+        header_sha256: this.state.snapshot.header_sha256,
+      };
+    }
     const snapshotBytes = fileSize(this.snapshotPath);
     this.coldPhase(phases, "recover_patches", tRecover, {
       bottleneck: recovered.recovered_patches > 0 ? "nfs_read" : "metadata_rpc",
@@ -844,13 +973,18 @@ export class SnapshotApplySyncDatabase {
       );
       recoveredPages += decoded.meta.pageCount;
       recoveredPatches++;
+      const identity = readSnapshotFileIdentity(this.snapshotPath);
       state = {
         seq: patch.seq,
         db_size: decoded.meta.dbSize,
         page_size: decoded.meta.pageSize,
         updated_at: new Date().toISOString(),
+        snapshot: identity,
       };
       atomicWriteFile(this.statePath, JSON.stringify(state, null, 2) + "\n");
+    }
+    if (!state.snapshot) {
+      state = { ...state, snapshot: readSnapshotFileIdentity(this.snapshotPath) };
     }
     this.statsCounter.recoveredPatches += recoveredPatches;
     this.statsCounter.recoveredPages += recoveredPages;
@@ -941,11 +1075,21 @@ export class SnapshotApplySyncDatabase {
     const applyBytes = applyPagesToSnapshot(this.snapshotPath, dbSize, pages, this.pageSize);
     const applyMs = performance.now() - tApply;
     this.statsCounter.snapshotApplyBytes += applyBytes;
+    const page1 = pages.get(1);
+    if (page1 && page1.length >= 100) {
+      this.snapshotHeader = snapshotHeaderIdentityFromBytes(page1);
+    }
+    const identity = snapshotIdentityForPath(this.snapshotPath, this.snapshotHeader ?? undefined);
+    this.snapshotHeader = {
+      change_counter: identity.change_counter,
+      header_sha256: identity.header_sha256,
+    };
     const nextState: SnapshotApplyState = {
       seq,
       db_size: dbSize,
       page_size: this.pageSize,
       updated_at: new Date().toISOString(),
+      snapshot: identity,
     };
     const stateText = JSON.stringify(nextState, null, 2) + "\n";
     const tState = performance.now();
@@ -1437,6 +1581,14 @@ export class SnapshotApplySyncDatabase {
     if (this.closing) return;
     this.closing = true;
     const tClose = performance.now();
+    if (this.disposeShutdownHandlers) {
+      try {
+        this.disposeShutdownHandlers();
+      } catch {
+        // ignore
+      }
+      this.disposeShutdownHandlers = null;
+    }
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;

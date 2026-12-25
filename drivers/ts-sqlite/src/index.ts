@@ -25,10 +25,16 @@ export {
 export {
   SnapshotApplyDatabase,
   openSnapshotApplyDatabase,
+  assertCleanSnapshotApplyHandoff,
+  inspectSnapshotApplyHandoff,
   listPatchFiles,
   localAlignMarkerPath,
   pruneAppliedPatches,
+  readSnapshotFileIdentity,
   resolveSnapshotApplyMode,
+  sameSnapshotContentIdentity,
+  type SnapshotApplyHandoffOptions,
+  type SnapshotApplyHandoffStatus,
   type SnapshotApplyMode,
   type SnapshotApplyOptions,
   type SnapshotApplyOpMeta,
@@ -36,9 +42,11 @@ export {
   type SnapshotApplyState,
   type SnapshotApplyRestoreInfo,
   type SnapshotApplyUsage,
+  type SnapshotFileIdentity,
 } from "./deltastream/snapshot-apply.ts";
 export {
   SnapshotApplySyncDatabase,
+  installSnapshotApplyShutdownHandlers,
   openSnapshotApplyDatabaseSync,
   type SnapshotApplySyncOptions,
 } from "./deltastream/snapshot-apply-sync.ts";
