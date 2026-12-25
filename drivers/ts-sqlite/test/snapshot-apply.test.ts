@@ -370,7 +370,7 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
     localPath: path.join(dir, "lease-local-1", "hot.db"),
     fastLocalPath: true,
     durableDir,
-    leaseTtlMs: 5000,
+    leaseTtlMs: 300000,
     autoStart: false,
   });
   let second: SnapshotApplyDatabase | null = null;
@@ -382,7 +382,8 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
         localPath: path.join(dir, "lease-local-2", "hot.db"),
         fastLocalPath: true,
         durableDir,
-        leaseTtlMs: 5000,
+        leaseTtlMs: 300000,
+        leaseWaitMs: 0,
         autoStart: false,
       }),
       (e: any) => e?.code === "ERR_LEASE_HELD",
@@ -395,7 +396,7 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
     localPath: path.join(dir, "lease-local-2", "hot.db"),
     fastLocalPath: true,
     durableDir,
-    leaseTtlMs: 5000,
+    leaseTtlMs: 300000,
     autoStart: false,
   });
   try {

@@ -1250,6 +1250,9 @@ setTimeout(() => process.exit(4), 2000);
   const child = spawn(process.execPath, [childScript, localPath, durableDir, readyPath], {
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const exitPromise = new Promise<number | null>((resolve) => {
+    child.once("exit", (code) => resolve(code));
+  });
   let stderr = "";
   child.stderr.on("data", (chunk) => {
     stderr += String(chunk);
@@ -1267,7 +1270,7 @@ setTimeout(() => process.exit(4), 2000);
       child.kill();
       reject(new Error(`child did not exit after SIGTERM: ${stderr}`));
     }, 10000);
-    child.once("exit", (code) => {
+    exitPromise.then((code) => {
       clearTimeout(timer);
       resolve(code);
     });
