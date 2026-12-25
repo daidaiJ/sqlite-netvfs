@@ -677,16 +677,18 @@ Pod 中嵌入属主进程（通常为容器 PID 1）的部署前提、Kubernetes
 | lib 单元测试 | 3 / 3 | 3 / 3 | CRC-32 标准向量、时间/格式辅助 |
 | `control_tcp` | 2 / 2 | 2 / 2 | TCP 控制面生命周期与错误回复 |
 | `control_unix` | 0（cfg unix） | 2 / 2 | Unix socket 生命周期、不支持的 `tcp:` 前缀拒绝 |
-| `ctl_cli` | 5 / 5 | 6 / 6 | `ctl` status/flush/错误/未知命令、drain 参数转发 + unix 往返 |
+| `ctl_cli` | 6 / 6 | 7 / 7 | `ctl` status/ping/gate/flush/错误/未知命令、`--require-gate`、drain 参数转发 + unix 往返 |
+| `dynamic_agents` | 2 / 2 | 2 / 2 | 多 agent 模式动态发现 subagent 库、缺失本地库自动恢复、仅嵌套 codex-home 库 |
+| `gate` | 7 / 7 | 7 / 7 | 零库/零写入保持 open、未读 WAL 超窗与 flush 恢复、staged 停滞、多库聚合、stale WAL 尾帧与复用帧槽、fence、ping/live 锁隔离 |
 | `golden` | 7 / 7 | 7 / 7 | TS 实现生成的 17 个 WAL fixture 与 delta/state/owner/policy fixture |
 | `lease` | 7 / 7 | 8 / 8 | 获取/续期/接管、epoch 递增、同进程域死 PID 回收、fence 原因 |
 | `publisher` | 14 / 14 | 14 / 14 | 捕获/flush、恢复、清理、fencing、扩缩、暂停/恢复、损坏 patch 拒绝 |
 | `restore` | 2 / 2 | 2 / 2 | 重放未完成 patch + 替换目标并删除 `-wal`/`-shm`；大小不匹配时目标不被改动 |
 | `shutdown` | 0（cfg unix） | 5 / 5 | `ctl stop`/SIGTERM 最终排空 + 释放租约、SIGTERM 后 drain 超时继续发布、`ctl drain` quiet/timeout |
 | `wal_unlink` | 0（cfg unix） | 2 / 2 | 排空已 unlink 的 WAL fd；SQLite 正常关闭前最后提交仍被发布 |
-| **合计** | **40** | **51** | 全部通过，0 失败 |
+| **合计** | **50** | **61** | 全部通过，0 失败 |
 
-- **MSRV**：`rustc 1.65.0` 无法构建当前依赖树（`serde_json` → `zmij` 要求 1.71）；`Cargo.toml` 设为 `rust-version = "1.71"`，`Cargo.lock` 改为 v3 格式以被旧 Cargo 解析。用 `cargo vendor` + 目录源覆盖后，`rustc 1.71.0` 完成 release 构建并通过全部 51 项 Ubuntu 测试。
+- **MSRV**：`rustc 1.65.0` 无法构建当前依赖树（`serde_json` → `zmij` 要求 1.71）；`Cargo.toml` 设为 `rust-version = "1.71"`，`Cargo.lock` 改为 v3 格式以被旧 Cargo 解析。上一版 51 项测试用 `cargo vendor` + 目录源覆盖在 `rustc 1.71.0` 完成 release 构建并通过；本轮新增的 gate/dynamic_agents 测试未在 MSRV 1.71.0 重跑。
 - **Node 24 互通**（`cargo build` 后运行 `node sidecar/test/node-interop.ts`）：`{"ok":true,"flow":"sidecar-node-interop","seq":5,"db_size":16384,"page_size":4096,"patch_files":["patch-00000005.dsp"],"lease_released":true,"checkpoints_verified":5}`。
 - **正常关闭时 WAL 被删除**：Unix 上 sidecar 在 tick 之间保持 `-wal` 文件描述符打开。SQLite 在最后一个连接关闭时 checkpoint 并 unlink `-wal`，follower 发现路径消失后从已 unlink 的 inode 读完剩余已提交帧再释放描述符；新建 WAL 的 salt 不同会触发 chain reset。路径被换成不同 inode（例如测试里的原子 rename）时直接切换到新文件。`tests/wal_unlink.rs` 同时覆盖 follower 与 publisher 回归：`-wal` 被 unlink 前追加的最后一次提交仍发布为 `seq=2`。同一条路径已在 §22.3 的 k3s Pod 内做了端到端验证。
 - **Dockerfile**：`sidecar/Dockerfile`（构建阶段 `rust:1.98-slim-bookworm` + `cargo build --release --locked`，运行阶段 `debian:bookworm-slim`，`ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`）在 Ubuntu Docker 29.6.1 构建成功；镜像 115 MB；`docker run --rm netvfs-sidecar:0.1.0-test --version` 输出 `netvfs-sidecar 0.1.0`。
@@ -733,11 +735,47 @@ Pod `sqlite-dsvfs-lab/openclaw-quarantine-lab`（node `v24.22.2`，OpenClaw `202
 
 Rust 验证：Ubuntu 24.04（rustc 1.98.0）51/51、MSRV 1.71.0 + vendored 依赖 51/51、Windows（rustc 1.94.0）40/40（跳过 5 项仅 Unix 测试）。新增 `sidecar/tests/shutdown.rs`（5/5）覆盖 `ctl stop` 最终 flush/租约释放、SIGTERM 最终 flush、SIGTERM + `--drain-timeout-ms` 在信号后继续写入、`ctl drain` quiet 完成与 `ctl drain` 超时。归档：[`../../examples/openclaw-migration/results/pod-termination-sidecar-k3s-20261224.json`](../../examples/openclaw-migration/results/pod-termination-sidecar-k3s-20261224.json)。范围：使用合成 Node 24 应用而非 OpenClaw（OpenClaw sidecar 运行见 §22.2–§22.3）；未覆盖 SIGKILL、宽限期到期、断电、持续负载与多副本写入。
 
+### 22.5 同步门禁、动态多 agent 库与 stale WAL 尾帧修复（2026-12-25）
+
+**背景与实现。** OpenClaw `2026.10.9` 的 `agents/<id>/agent/codex-home/` 下会按 agent 动态创建 `state_5/logs_2/goals_1/memories_1/queue_1/thread_history_1.sqlite`，`openclaw agents add <id>` 在 Gateway 运行期间热加载并创建新 agent 的库，首次 `chat.send` 才创建 legacy `openclaw-agent.sqlite` 与 `thread_history_1.sqlite`。只盯固定 `--wal-path` 会漏掉这些库，因此 sidecar 增加多 agent 模式（`run --agents-root DIR --durable-root DIR`）：
+
+- 启动时与每 `--discover-interval-ms`（默认 100，最小 5）递归扫描 `agents/` 下深度 ≤ 8 的 `*.sqlite`/`*.db`，校验 SQLite 文件头后纳入管理；运行期新库在下一次扫描时自动 seed（`seeded_new_agent_db`）并加入聚合门禁。
+- legacy `agents/<id>/agent/openclaw-agent.sqlite` → id `<id>`、durable `<durable-root>/<id>`；其它嵌套路径 → id 为相对路径、durable `<durable-root>/.dbs/<relative-path>`。
+- 启动时遍历 durable 顶层 legacy 目录与 `.dbs` 递归项，本地缺失的库自动恢复（`restored_missing_local`）。
+- `--gate-listen ADDR` 提供 `GET /ready`（门禁开启 200 / 关闭 503，JSON 含 `gate`）与 `GET /live`（始终 200）。每库 `pending_bytes = max(实时未读 WAL 字节, 最近捕获提示) + staged 估算字节`；`pending_bytes>0` 持续超过 `--sync-stall-timeout-ms`（默认 30000）或 `fenced`/`stopping` 时门禁关闭；零库/零写入保持 open。聚合 `reason` 优先级 `stopping` > `fenced` > `sync_stalled` > `pending` > `ok`。`ping`、`gate` 与 HTTP 探针读取无锁快照，不取 publisher 锁；`status` 取 `Shared.dbs` 锁，不用于 liveness。`ctl` 新增 `gate` 命令与 `--require-gate` 断言。
+- 门禁是 readiness/Service 信号（主容器 NotReady、从 Service 摘流量），不阻塞未修改应用进程内的本地写入。
+
+**真实 OpenClaw stale WAL 尾帧缺陷与修复。** SQLite 的 `PASSIVE`/`RESTART` checkpoint 不截断 WAL，新 generation 只覆盖前 N 帧，尾部残留旧 salt 的 stale frames（本次真实样本 WAL 1.37 MB，仅 5 帧有效）。旧实现按 `wal_size - cursor` 计算 pending，publisher 捕获到最后一个有效帧后仍把 stale 尾部计为未读，空闲 3 s 后误报 `sync_stalled` 并使主容器 NotReady。修复：`sidecar/src/wal.rs` 新增 `unread_wal_bytes`（解析 WAL 头与游标处 24 字节帧头；`pgno==0` 或帧 salt 与 WAL 头 salt 不一致时返回 0）与 `WalFollower::unread_bytes`（Unix 优先用 held fd，路径被替换时重开）；`publisher.rs` 的 `pending_wal_bytes` 与 `control.rs` 的 `DbGate::live_wal_unread` 改为使用该逻辑，并与 `pending_wal_hint` 取最大值。`tests/gate.rs` 新增 `gate_ignores_stale_wal_tail_and_detects_reused_frame_slots` 回归。
+
+**k3s 实测。** Pod `sqlite-dsvfs-lab/openclaw-sidecar-gate-lab`（node `k3s-103`，IP `10.42.1.11`，`startedAt=2026-12-25T03:10:41Z`，k3s `v1.30.5+k3s1`），OpenClaw `2026.10.9 (8b18b55)`，Node `v24.22.2`。sidecar 为 `v0.2.6` 之后工作树构建（SHA-256 `37d678e74ba234efea87276c9dbaef74ee32da7e55cd7ef3101c71730705b900`，1,352,384 B，rustc 1.98.0），多 agent 模式 `--agents-root=/hot/oc-gate-lab/state/agents --durable-root=/pvc/sidecar-gate-lab/durable --control=tcp:0.0.0.0:19091 --gate-listen=0.0.0.0:19090 --sync-stall-timeout-ms=3000 --ttl-ms=30000 --discover-interval-ms=200 --flush-interval-ms=100`；主容器 readiness 指向 `/ready:19090`，sidecar readiness/liveness 指向 `/live:19090`。
+
+| 场景 | 操作 | 观测结果 |
+|---|---|---|
+| 1. 库未创建 | agents 目录与 DB 均不存在，等待 4.5 s（> 3 s 窗口） | `/ready` 200、`/live` 200；`ctl --require-gate ping` pid=1 `gate_open=true` pending 0、`heartbeat_age_ms=16`、`db_count=0`；Pod Ready，restarts=0 |
+| 2. 主容器暂无写入 | 启动 Gateway，生成 main/helper 各 5 个 codex-home DB；空闲 4.5 s | 发现 10 库并全部 seed（`seq=1`），`pending=0`、gate open；空闲后 `/ready` 200、Pod Ready |
+| 3. 动态 subagent 建库 | `openclaw agents add sub2`，再对 main/helper/sub2 执行 `chat.send` | 3 s 内发现 sub2 的 5 个 codex-home DB（共 15）；2 s 内新增 3 个 legacy `openclaw-agent.sqlite`（id `main`/`helper`/`sub2`）与 3 个 `thread_history_1.sqlite`（共 21，加样本库共 22）；durable 映射为顶层 `<id>` 与 `.dbs/<relative>`；gate open、pending 0、`/ready` 200 |
+| 4. 正常写入 | 对 main `chat.send`，对 `gate-lab` 样本写 2 行 | main `seq` 8→16（`db_size` 684,032→708,608），`gate-lab` `seq` 1→2（2 次提交合并为 1 个 patch）；gate open、pending 0、`/ready` 200 |
+| 5. 发布停滞 | 将 `durable/gate-lab/patches` 改名并 `touch patches`，写 `pubstall-1` | 2 s 内 `/ready` 503、Pod Ready False、主容器 ready=false、sidecar ready=true restarts=0、`/live` 200；`ping` `heartbeat_age_ms=12`、`gate_open=false`；`gate-lab` `pending=4136`（`wal_unread=0`、`staged=4136`）、`unsynced_ms=4084`、`reason=sync_stalled`、`seq` 停在 2；日志 `publish_failed ERR_PATCH_WRITE`（`File exists (os error 17)`）；恢复目录后 1 s 内 `/ready` 200、Pod Ready、`seq=3`、pending 0 |
+| 6. 捕获停摆 | `ctl pause` 后写 `capstall-1` | 2 s 内 `/ready` 503、Pod Ready False、主容器 ready=false、sidecar ready=true restarts=0、`/live` 200；`ping` `heartbeat_age_ms=8`、`gate_open=false`；`gate-lab` `pending=4120`（`wal_unread=4120`、`staged=0`）、`unsynced_ms=4113`、`paused=true`、`seq` 停在 3；`ctl resume` 后 1 s 内 `/ready` 200、Pod Ready、`seq=4`、pending 0（resume 同步回复仍可能带 pre-resume pending 快照，下一 tick 恢复） |
+
+结束状态：`status` 22 个库全部 `reason=ok`、`gate_open=true`、pending 0；Pod Ready 2/2、restarts=0、`startedAt` 全程未变；`ctl stop` 返回 `ok=true`、`flushed=0`、`final_flush_ok=true`、`released=true`，22 个库全部释放。
+
+**恢复校验。** 删除 lab Pod 后，在 `openclaw-quarantine-lab` 用同一二进制对 4 个 durable 样本执行 `restore`（`recovered_patches=0`，无残留 sidecar），比较快照与恢复库 SHA-256 并执行 `PRAGMA integrity_check`。样本取自 Pod 删除后的最终 durable：`ctl stop` 后 lab Pod 仍在运行，sidecar 容器按 `restartPolicy: Always` 重启并继续发布 OpenClaw 的后续写入（含重启后重扫 WAL），因此样本 `seq`/大小略高于 stop 时刻（例如 `main` 17→18、`helper/logs_2` 18→20、`gate-lab` 4→5）：
+
+| durable | 恢复目标 | bytes | seq | SHA-256（快照=恢复库） | `integrity_check` |
+|---|---|---:|---:|---|---|
+| `gate-lab` | `/hot/restore-check-20261225/gate-lab/agent/openclaw-agent.sqlite` | 8,192 | 5 | `6c37ad50…28a61a7` | ok；`notes` 5 行：`seed`、`normal-2`、`normal-1`、`pubstall-1`、`capstall-1` |
+| `main` | `/hot/restore-check-20261225/main/agent/openclaw-agent.sqlite` | 708,608 | 18 | `7e15ec66…27827d5` | ok |
+| `.dbs/sub2/agent/codex-home/state_5.sqlite` | `/hot/restore-check-20261225/sub2/agent/codex-home/state_5.sqlite` | 278,528 | 5 | `662e9796…d553247` | ok |
+| `.dbs/helper/agent/codex-home/logs_2.sqlite` | `/hot/restore-check-20261225/helper/agent/codex-home/logs_2.sqlite` | 581,632 | 20 | `9e70a3e8…db1407de` | ok |
+
+Rust 验证：Ubuntu 24.04（rustc 1.98.0）61/61、Windows（rustc 1.94.0）50/50。新增 `sidecar/tests/gate.rs`（7）与 `sidecar/tests/dynamic_agents.rs`（2），覆盖零库/零写入、未读 WAL 超窗与 flush 恢复、staged 停滞、多库聚合、stale WAL 尾帧与复用帧槽、fence、ping/live 锁隔离，以及动态 subagent 库发现/缺失本地恢复和仅嵌套 codex-home 场景。归档：[`../../examples/openclaw-migration/results/openclaw-sidecar-gate-k3s-20261225.json`](../../examples/openclaw-migration/results/openclaw-sidecar-gate-k3s-20261225.json)；清单：[`../../examples/openclaw-migration/k8s/openclaw-sidecar-gate.yaml`](../../examples/openclaw-migration/k8s/openclaw-sidecar-gate.yaml)。范围：未管理全局 `state/openclaw.sqlite`；未覆盖持续模型 turn 负载、SIGKILL/宽限期到期、掉电与多副本写入；运行后已删除 lab Pod 与测试状态。
+
 ## 限制
 
 - 真实 NFSv4.2 回环实验（§1–§11）使用同主机 Docker 容器；覆盖内核 NFS 服务端/客户端与真实协议路径，但没有物理网络 RTT、服务端重启或网络分区。
 - 未做断电注入（`dm-flakey`、虚拟机断电）；`synchronous=NORMAL` 的断电持久性与组提交在断电下的顺序仍未验证。
 - 未压测 RWO 块设备（Ceph RBD / Longhorn）；未压测 Litestream sidecar。真实 OpenClaw 二进制验证（§18）覆盖 Gateway WebSocket 的 `health`/`sessions.list`/`chat.history`、`doctor`/`session-sqlite inspect` 与冷重启持久性（本地 XFS 与 NFSv4.2 PVC），未覆盖模型生成写路径的持续并发 turn、断电或故障注入；真实 Gateway 通过 netvfs SnapshotApply shim 的多句柄并发接入仍失败（§18.3）。
 - k3s 验证（§12）是跨节点的：NFSv4.2 服务端运行在 Ubuntu server 节点 `10.254.254.105` 的特权容器中，PV 由 CentOS Stream 9 worker `10.254.254.103` 挂载，Pod 固定调度在该 worker，流量经过物理 `10.254.254.0/24` 网络。覆盖 PV/PVC 与 Pod 挂载路径、内核 NFS 客户端、单容器 NFS 服务端与固定单写者 Pod；服务端重启、网络分区、断电与外部存储仍未验证。
-- 形态 B sidecar e2e（§22.2–§22.3）覆盖单个 agent 库（421 MB）、WS health/sessions/chat.history、`chat.send` 追加 user 消息、发布 patch 到 NFS、Gateway 正常关闭后的逐字节一致 durable 快照、restore、Gateway 冷重启，以及确定性的 Node 24 正常关闭 WAL unlink 排空；未覆盖 state 库、持续模型 turn、多用户并发、掉电，以及应用侧 fence/就绪集成。Pod 删除 e2e（§22.4）使用合成 Node 24 应用，覆盖普通容器基线、K8s 1.29+ 原生 sidecar 与有界 drain fallback；SIGKILL/宽限期到期、掉电与持续负载仍未验证。Docker 镜像只做了构建与 `--version` 冒烟，未部署到集群。
+- 形态 B sidecar e2e（§22.2–§22.3）覆盖单个 agent 库（421 MB）、WS health/sessions/chat.history、`chat.send` 追加 user 消息、发布 patch 到 NFS、Gateway 正常关闭后的逐字节一致 durable 快照、restore、Gateway 冷重启，以及确定性的 Node 24 正常关闭 WAL unlink 排空；§22.5 的多 agent 运行覆盖 `agents/` 下 22 个库（含运行期动态创建的 subagent/codex-home 库）、五场景同步门禁、stale WAL 尾帧修复与 4 个恢复样本的 `integrity_check=ok`。仍未覆盖全局 `state/openclaw.sqlite`、持续模型 turn、多用户并发、掉电，以及应用侧 fence/就绪集成。Pod 删除 e2e（§22.4）使用合成 Node 24 应用，覆盖普通容器基线、K8s 1.29+ 原生 sidecar 与有界 drain fallback；SIGKILL/宽限期到期、掉电与持续负载仍未验证。Docker 镜像只做了构建与 `--version` 冒烟，未部署到集群。
 - 所有绝对吞吐数字都依赖本主机/磁盘，不能直接当作生产存储的容量规划数据。

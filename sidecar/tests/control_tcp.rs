@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use common::{
-    init_durable, make_publisher, make_wal, page_bytes, real_now_ms, write_file, TempDir,
-    TEST_SALT,
+    init_durable, make_publisher, make_wal, page_bytes, real_now_ms, write_file, TempDir, TEST_SALT,
 };
 use netvfs_sidecar::control::{start_control_server, Shared};
 use netvfs_sidecar::format::{patch_file_name, read_state, PublisherPolicy};
@@ -68,7 +67,11 @@ fn control_tcp_lifecycle_status_flush_pause_resume_stop() {
     );
     let shared = Shared::new(publisher, false);
     let endpoint = start_control_server(&shared, "tcp:127.0.0.1:0").expect("start control");
-    assert!(endpoint.starts_with("tcp:127.0.0.1:"), "endpoint={}", endpoint);
+    assert!(
+        endpoint.starts_with("tcp:127.0.0.1:"),
+        "endpoint={}",
+        endpoint
+    );
 
     let mut c = Client::connect(&endpoint);
     let st = c.cmd("status");
@@ -191,5 +194,9 @@ fn control_tcp_stop_wakes_waiting_main_loop() {
     assert_eq!(c.cmd("stop")["ok"], true);
     let (stopped, elapsed) = waiter.join().unwrap();
     assert!(stopped);
-    assert!(elapsed < std::time::Duration::from_millis(2000), "{:?}", elapsed);
+    assert!(
+        elapsed < std::time::Duration::from_millis(2000),
+        "{:?}",
+        elapsed
+    );
 }

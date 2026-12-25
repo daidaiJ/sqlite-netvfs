@@ -260,7 +260,11 @@ fn max_epoch_scans_claims_manifests_and_owner() {
     fs::write(dir.path.join("leases").join("claim-7"), "x\n").unwrap();
     fs::write(dir.path.join("leases").join("claim-abc"), "x\n").unwrap();
     fs::write(dir.path.join("manifests").join("rev-000012-e9.json"), "{}").unwrap();
-    fs::write(dir.path.join("manifests").join("manifest-4-epoch-11.json"), "{}").unwrap();
+    fs::write(
+        dir.path.join("manifests").join("manifest-4-epoch-11.json"),
+        "{}",
+    )
+    .unwrap();
     fs::write(dir.path.join("manifests").join("rev-000099-e2.json"), "{}").unwrap();
     assert_eq!(max_epoch(&dir.path).unwrap(), 11);
 
@@ -311,7 +315,10 @@ fn renew_updates_owner_and_reports_fence_reasons() {
     let res = renew_lease(&dir.path, &mut lease, 5000, 1_004_000).unwrap();
     assert!(res.ok);
     assert_eq!(lease.expires_at_ms, 1_009_000);
-    assert_eq!(read_owner(&dir.path).unwrap().unwrap().expires_at_ms, 1_009_000);
+    assert_eq!(
+        read_owner(&dir.path).unwrap().unwrap().expires_at_ms,
+        1_009_000
+    );
 
     // ttl 0 keeps the recorded TTL.
     let res = renew_lease(&dir.path, &mut lease, 0, 1_005_000).unwrap();
@@ -323,7 +330,10 @@ fn renew_updates_owner_and_reports_fence_reasons() {
     let res = renew_lease(&dir.path, &mut lease, 5000, 1_010_000).unwrap();
     assert!(!res.ok);
     assert_eq!(res.reason.as_deref(), Some("lease_expired"));
-    assert_eq!(read_owner(&dir.path).unwrap().unwrap().expires_at_ms, 1_010_000);
+    assert_eq!(
+        read_owner(&dir.path).unwrap().unwrap().expires_at_ms,
+        1_010_000
+    );
 
     // Owner changed -> owner_changed.
     let mut owner = read_owner(&dir.path).unwrap().unwrap();

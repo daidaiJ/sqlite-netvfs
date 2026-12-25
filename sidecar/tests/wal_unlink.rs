@@ -83,7 +83,13 @@ fn publisher_publishes_last_commit_written_before_clean_wal_unlink() {
     let initial: Vec<Vec<u8>> = (1..=3).map(|i| page_bytes(i, PS as usize)).collect();
     init_durable(&durable, PS, &initial);
     let wal: PathBuf = dir.path.join("hot.db-wal");
-    let mut p = make_publisher(&durable, &wal, PublisherPolicy::default(), 10_000, 1_000_000);
+    let mut p = make_publisher(
+        &durable,
+        &wal,
+        PublisherPolicy::default(),
+        10_000,
+        1_000_000,
+    );
 
     let p2 = page_bytes(32, PS as usize);
     let p3 = page_bytes(33, PS as usize);

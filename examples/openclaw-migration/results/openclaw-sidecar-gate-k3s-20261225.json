@@ -1,0 +1,393 @@
+{
+  "generatedAt": "2026-12-25T03:16:12.971Z",
+  "purpose": "Validate the sidecar sync gate across five OpenClaw scenarios (database not yet created, no writes, publication stalled, capture stalled, normal writes), dynamic per-agent/subagent database discovery, and restore integrity on k3s.",
+  "environment": {
+    "hostname": "openclaw-sidecar-gate-lab",
+    "namespace": "sqlite-dsvfs-lab",
+    "node": "k3s-103",
+    "k3sVersion": "v1.30.5+k3s1",
+    "platform": "linux 5.14.0-601.el9.x86_64",
+    "openclawVersion": "OpenClaw 2026.10.9 (8b18b55)",
+    "nodeVersion": "v24.22.2",
+    "sidecar": {
+      "binary": "netvfs-sidecar 0.1.0",
+      "source": "working tree after v0.2.6 (not a published asset)",
+      "sha256": "37d678e74ba234efea87276c9dbaef74ee32da7e55cd7ef3101c71730705b900",
+      "bytes": 1352384,
+      "builtWith": "rustc 1.98.0 (88d9e12ae 2026-08-18) in rust:1.98-slim-bookworm",
+      "edition": "2021",
+      "rustVersionMsrv": "1.71"
+    },
+    "layout": {
+      "pod": "openclaw-sidecar-gate-lab",
+      "podIP": "10.42.1.11",
+      "podStartedAt": "2026-12-25T03:10:41Z",
+      "agentsRoot": "/hot/oc-gate-lab/state/agents (emptyDir)",
+      "durableRoot": "/pvc/sidecar-gate-lab/durable (NFSv4.2 RWX PVC)",
+      "control": "tcp:0.0.0.0:19091",
+      "gate": "0.0.0.0:19090 (/ready, /live)",
+      "mainReadinessProbe": "httpGet /ready:19090 (sidecar gate)",
+      "sidecarReadinessProbe": "httpGet /live:19090",
+      "sidecarLivenessProbe": "httpGet /live:19090"
+    },
+    "sidecarOptions": {
+      "syncStallTimeoutMs": 3000,
+      "ttlMs": 30000,
+      "waitLeaseMs": 5000,
+      "tickIntervalMs": 20,
+      "discoverIntervalMs": 200,
+      "flushIntervalMs": 100
+    }
+  },
+  "scenarios": {
+    "1_database_not_created": {
+      "description": "No agents directory or SQLite database exists yet; wait longer than the 3 s stall window.",
+      "observed": {
+        "waitedMs": 4500,
+        "readyHttpStatus": 200,
+        "liveHttpStatus": 200,
+        "ctlPing": {
+          "pid": 1,
+          "gate_open": true,
+          "fenced": false,
+          "pending_bytes": 0,
+          "wal_unread_bytes": 0,
+          "staged_bytes": 0,
+          "heartbeat_age_ms": 16,
+          "databaseCount": 0
+        },
+        "podReady": true,
+        "podRestarts": 0
+      },
+      "result": "pass"
+    },
+    "2_no_writes": {
+      "description": "Start the real OpenClaw Gateway on /hot; it creates per-agent codex-home databases but writes no rows.",
+      "observed": {
+        "discoveredDbs": 10,
+        "dbIds": [
+          "main/agent/codex-home/goals_1.sqlite",
+          "main/agent/codex-home/logs_2.sqlite",
+          "main/agent/codex-home/memories_1.sqlite",
+          "main/agent/codex-home/queue_1.sqlite",
+          "main/agent/codex-home/state_5.sqlite",
+          "helper/agent/codex-home/goals_1.sqlite",
+          "helper/agent/codex-home/logs_2.sqlite",
+          "helper/agent/codex-home/memories_1.sqlite",
+          "helper/agent/codex-home/queue_1.sqlite",
+          "helper/agent/codex-home/state_5.sqlite"
+        ],
+        "gateOpenAfterSync": true,
+        "pendingBytes": 0,
+        "idleWaitMs": 4500,
+        "idleReadyHttpStatus": 200,
+        "idlePing": {
+          "gate_open": true,
+          "pending_bytes": 0,
+          "wal_unread_bytes": 0,
+          "staged_bytes": 0,
+          "heartbeat_age_ms": 7
+        },
+        "podReady": true
+      },
+      "result": "pass"
+    },
+    "3_dynamic_subagent_databases": {
+      "description": "Add a new agent while the Gateway is running (openclaw agents add sub2), then send chat messages to main, helper, and sub2.",
+      "observed": {
+        "agentsAdd": {
+          "sub2CodexHomeDbsDiscoveredWithinMs": 3000,
+          "newDbs": 5,
+          "totalDbs": 15,
+          "gateOpen": true,
+          "pendingBytes": 0
+        },
+        "chatSend": {
+          "sessions": ["agent:main:main", "agent:helper:main", "agent:sub2:main"],
+          "legacyAgentDbsCreatedWithinMs": 2000,
+          "legacyAgentDbIds": ["main", "helper", "sub2"],
+          "threadHistoryDbsCreatedWithinMs": 2000,
+          "threadHistoryDbIds": [
+            "main/agent/codex-home/thread_history_1.sqlite",
+            "helper/agent/codex-home/thread_history_1.sqlite",
+            "sub2/agent/codex-home/thread_history_1.sqlite"
+          ],
+          "totalDbs": 21,
+          "gateOpen": true,
+          "pendingBytes": 0,
+          "readyHttpStatus": 200
+        },
+        "durableMapping": {
+          "legacy": "/pvc/sidecar-gate-lab/durable/<agentId>",
+          "nested": "/pvc/sidecar-gate-lab/durable/.dbs/<relative-path>",
+          "examples": [
+            "/pvc/sidecar-gate-lab/durable/main",
+            "/pvc/sidecar-gate-lab/durable/helper",
+            "/pvc/sidecar-gate-lab/durable/sub2",
+            "/pvc/sidecar-gate-lab/durable/.dbs/sub2/agent/codex-home/state_5.sqlite"
+          ]
+        },
+        "sidecarEvents": {
+          "seeded_new_agent_db": 22,
+          "db_added": 22
+        }
+      },
+      "result": "pass"
+    },
+    "4_publication_stalled": {
+      "description": "After normal writes, make gate-lab patch publication fail by replacing durable/gate-lab/patches with a regular file, then write pubstall-1.",
+      "normalWrites": {
+        "chatSendMain": true,
+        "gateLabWrites": 2,
+        "mainSeqBefore": 8,
+        "mainSeqAfter": 16,
+        "gateLabSeqBefore": 1,
+        "gateLabSeqAfter": 2,
+        "gateOpen": true,
+        "pendingBytes": 0,
+        "readyHttpStatus": 200
+      },
+      "observed": {
+        "gateLabSeqWhileStalled": 2,
+        "readyHttpStatus": 503,
+        "liveHttpStatus": 200,
+        "podReady": false,
+        "mainContainerReady": false,
+        "sidecarContainerReady": true,
+        "sidecarRestarts": 0,
+        "ctlPing": {
+          "pid": 1,
+          "gate_open": false,
+          "fenced": false,
+          "heartbeat_age_ms": 12
+        },
+        "gate": {
+          "open": false,
+          "reason": "sync_stalled",
+          "pending_bytes": 4136,
+          "wal_unread_bytes": 0,
+          "staged_bytes": 4136,
+          "unsynced_ms": 4084,
+          "timeout_ms": 3000,
+          "badDatabase": "gate-lab"
+        },
+        "sidecarLogEvent": {
+          "event": "publish_failed",
+          "code": "ERR_PATCH_WRITE",
+          "message": "write /pvc/sidecar-gate-lab/durable/gate-lab/patches/patch-00000003.dsp: File exists (os error 17)"
+        },
+        "recovery": {
+          "action": "restore durable/gate-lab/patches directory",
+          "recoveredWithinMs": 1000,
+          "readyHttpStatus": 200,
+          "podReady": true,
+          "gateLabSeq": 3,
+          "pendingBytes": 0
+        }
+      },
+      "result": "pass"
+    },
+    "5_capture_stalled": {
+      "description": "Pause capture with ctl pause, write capstall-1, observe the gate, then resume with ctl resume.",
+      "observed": {
+        "gateLabSeqWhileStalled": 3,
+        "readyHttpStatus": 503,
+        "liveHttpStatus": 200,
+        "podReady": false,
+        "mainContainerReady": false,
+        "sidecarContainerReady": true,
+        "sidecarRestarts": 0,
+        "ctlPing": {
+          "pid": 1,
+          "gate_open": false,
+          "fenced": false,
+          "heartbeat_age_ms": 8
+        },
+        "gate": {
+          "open": false,
+          "reason": "sync_stalled",
+          "pending_bytes": 4120,
+          "wal_unread_bytes": 4120,
+          "staged_bytes": 0,
+          "unsynced_ms": 4113,
+          "timeout_ms": 3000,
+          "paused": true,
+          "badDatabase": "gate-lab"
+        },
+        "resumeReply": {
+          "ok": true,
+          "paused": false,
+          "gate_open": false,
+          "pending_bytes": 16352280,
+          "note": "The synchronous resume reply can still report the pre-resume pending snapshot; the next tick recovers all databases."
+        },
+        "recovery": {
+          "recoveredWithinMs": 1000,
+          "readyHttpStatus": 200,
+          "podReady": true,
+          "gateLabSeq": 4,
+          "mainSeq": 17,
+          "pendingBytes": 0,
+          "gateOpen": true
+        }
+      },
+      "result": "pass"
+    }
+  },
+  "staleWalTailRegression": {
+    "description": "Real OpenClaw SQLite PASSIVE/RESTART checkpoints leave stale WAL frames beyond the last valid commit. The old byte-length pending calculation counted that stale tail as unsynced data and closed the gate after the stall window even when the publisher had fully caught up.",
+    "symptom": "After the sidecar captured the valid frames at the end of a WAL with stale trailing frames (sample WAL 1.37 MB, only 5 valid frames), pending stayed non-zero and /ready flipped to 503 with reason sync_stalled.",
+    "fix": {
+      "wal": "unread_wal_bytes parses the WAL header and first frame header, compares frame salts with the WAL header salt, and returns 0 when the frame at the cursor is stale (pgno == 0 or salt mismatch). WalFollower::unread_bytes prefers the held Unix fd and reopens when the path points to a different inode.",
+      "publisher": "pending_wal_bytes uses WalFollower::unread_bytes with the current WalCaptureState.",
+      "control": "DbGate::live_wal_unread reconstructs WalCaptureState from the stored cursor/salt and calls unread_wal_bytes, then takes max(pending_wal_hint).",
+      "tests": [
+        "gate_ignores_stale_wal_tail_and_detects_reused_frame_slots",
+        "gate_is_open_when_no_database_or_no_writes_exist",
+        "gate_closes_after_window_on_unread_wal_and_reopens_after_flush"
+      ]
+    }
+  },
+  "finalState": {
+    "status": {
+      "dbCount": 22,
+      "gateOpen": true,
+      "pendingBytes": 0,
+      "walUnreadBytes": 0,
+      "stagedBytes": 0,
+      "fenced": false,
+      "paused": false,
+      "podReady": true,
+      "containersReady": "2/2",
+      "restarts": 0,
+      "startedAtUnchanged": "2026-12-25T03:10:41Z"
+    },
+    "ctlStop": {
+      "ok": true,
+      "flushed": 0,
+      "final_flush_ok": true,
+      "released": true,
+      "fenced": false,
+      "releasedDatabases": 22
+    },
+    "databaseIdsAtStop": [
+      "main/agent/codex-home/state_5.sqlite",
+      "helper/agent/codex-home/state_5.sqlite",
+      "main/agent/codex-home/goals_1.sqlite",
+      "main/agent/codex-home/logs_2.sqlite",
+      "main/agent/codex-home/memories_1.sqlite",
+      "main/agent/codex-home/queue_1.sqlite",
+      "helper/agent/codex-home/goals_1.sqlite",
+      "helper/agent/codex-home/logs_2.sqlite",
+      "helper/agent/codex-home/memories_1.sqlite",
+      "helper/agent/codex-home/queue_1.sqlite",
+      "sub2/agent/codex-home/goals_1.sqlite",
+      "sub2/agent/codex-home/logs_2.sqlite",
+      "sub2/agent/codex-home/memories_1.sqlite",
+      "sub2/agent/codex-home/queue_1.sqlite",
+      "sub2/agent/codex-home/state_5.sqlite",
+      "main",
+      "helper",
+      "sub2",
+      "main/agent/codex-home/thread_history_1.sqlite",
+      "helper/agent/codex-home/thread_history_1.sqlite",
+      "sub2/agent/codex-home/thread_history_1.sqlite",
+      "gate-lab"
+    ]
+  },
+  "restoreValidation": {
+    "description": "After deleting the lab Pod, restore four representative durable directories into /hot/restore-check-20261225 inside openclaw-quarantine-lab, compare snapshot/restored SHA-256, run PRAGMA integrity_check, and query gate-lab rows.",
+    "note": "Samples were taken from the final durable after the Pod was deleted. The lab Pod kept running after ctl stop (the sidecar container restarted under restartPolicy Always and published subsequent OpenClaw writes), so sample seq/bytes are slightly above the stop-time snapshot (main 17->18, helper logs_2 18->20, gate-lab 4->5).",
+    "samples": [
+      {
+        "durable": "gate-lab",
+        "target": "/hot/restore-check-20261225/gate-lab/agent/openclaw-agent.sqlite",
+        "bytes": 8192,
+        "seq": 5,
+        "sha256": "6c37ad50e3efea929c36a8cf2dac84bc2dcac0bc50186956a8119d41528a61a7",
+        "sha256MatchesSnapshot": true,
+        "integrityCheck": "ok",
+        "notesRows": ["seed", "normal-2", "normal-1", "pubstall-1", "capstall-1"]
+      },
+      {
+        "durable": "main",
+        "target": "/hot/restore-check-20261225/main/agent/openclaw-agent.sqlite",
+        "bytes": 708608,
+        "seq": 18,
+        "sha256": "7e15ec662de8fe5d98a96e709162083a6636316e0cd666b68e8c1d9fa27827d5",
+        "sha256MatchesSnapshot": true,
+        "integrityCheck": "ok"
+      },
+      {
+        "durable": ".dbs/sub2/agent/codex-home/state_5.sqlite",
+        "target": "/hot/restore-check-20261225/sub2/agent/codex-home/state_5.sqlite",
+        "bytes": 278528,
+        "seq": 5,
+        "sha256": "662e97969e50750b298ad1d694a75cab96bbd7759bc2cae44ae96552fd553247",
+        "sha256MatchesSnapshot": true,
+        "integrityCheck": "ok"
+      },
+      {
+        "durable": ".dbs/helper/agent/codex-home/logs_2.sqlite",
+        "target": "/hot/restore-check-20261225/helper/agent/codex-home/logs_2.sqlite",
+        "bytes": 581632,
+        "seq": 20,
+        "sha256": "9e70a3e8a9a8f95bf4e73229f21458e41ac1d626d5c7105aae7f64d2db1407de",
+        "sha256MatchesSnapshot": true,
+        "integrityCheck": "ok"
+      }
+    ],
+    "integrityEvidence": "/tmp/nvbuild/gate-evidence2/11_restore_check.json"
+  },
+  "rustTests": {
+    "windows": {
+      "toolchain": "rustc 1.94.0",
+      "total": 50,
+      "breakdown": {
+        "lib": 3,
+        "control_tcp": 2,
+        "ctl_cli": 6,
+        "dynamic_agents": 2,
+        "gate": 7,
+        "golden": 7,
+        "lease": 7,
+        "publisher": 14,
+        "restore": 2
+      }
+    },
+    "linux": {
+      "toolchain": "rustc 1.98.0 (Ubuntu 24.04 docker rust:1.98-slim-bookworm)",
+      "total": 61,
+      "breakdown": {
+        "lib": 3,
+        "control_tcp": 2,
+        "control_unix": 2,
+        "ctl_cli": 7,
+        "dynamic_agents": 2,
+        "gate": 7,
+        "golden": 7,
+        "lease": 8,
+        "publisher": 14,
+        "restore": 2,
+        "shutdown": 5,
+        "wal_unlink": 2
+      }
+    }
+  },
+  "cleanup": {
+    "labPodDeleted": "openclaw-sidecar-gate-lab",
+    "podPathsRemoved": [
+      "/hot/oc-gate-lab",
+      "/hot/restore-check-20261225",
+      "/pvc/sidecar-gate-lab",
+      "/tmp/oc_gate_writer.mjs",
+      "/tmp/restore_check.mjs"
+    ],
+    "remainingPods": ["dsvfs-node", "dsvfs-node-v3", "openclaw-quarantine-lab"]
+  },
+  "limitations": [
+    "The gate is an HTTP readiness signal for the main container and Service endpoints; it does not block writes inside an unmodified OpenClaw process.",
+    "OpenClaw's global state/openclaw.sqlite is outside the agents root and was not managed by the sidecar in this run.",
+    "Sustained model-turn load, SIGKILL, power loss, and multi-replica writers were not exercised."
+  ]
+}

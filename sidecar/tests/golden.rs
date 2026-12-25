@@ -81,7 +81,9 @@ fn delta_decode_rejects_corruption() {
     let mut bad = fs::read(testdata("delta-basic.dsp")).unwrap();
     bad[0] = b'X';
     assert!(decode_delta_segment(&bad, Some(4096)).is_err());
-    assert!(decode_delta_segment(&fs::read(testdata("delta-basic.dsp")).unwrap(), Some(8192)).is_err());
+    assert!(
+        decode_delta_segment(&fs::read(testdata("delta-basic.dsp")).unwrap(), Some(8192)).is_err()
+    );
 }
 
 #[test]
@@ -105,7 +107,10 @@ fn owner_json_round_trips_and_invalid_owners_are_none() {
     assert_eq!(lease.epoch, 17);
     assert_eq!(lease.hostname, "openclaw-0");
     assert_eq!(lease.pid, 1);
-    assert_eq!(lease.boot_id.as_deref(), Some("0f6c9a1e-6e7e-4c55-9a51-2d1f3d4c5b6a"));
+    assert_eq!(
+        lease.boot_id.as_deref(),
+        Some("0f6c9a1e-6e7e-4c55-9a51-2d1f3d4c5b6a")
+    );
     assert_eq!(lease.pid_ns.as_deref(), Some("pid:[4026539999]"));
     assert_eq!(lease.ttl_ms, 10_000);
     assert_eq!(lease_json(&lease), text);
@@ -224,8 +229,16 @@ fn wal_capture_matches_typescript_fixtures() {
         let res = capture_wal_changes(&testdata(&case.wal), prev, &limits)
             .unwrap_or_else(|e| panic!("{}: {}", case.name, e));
         let expected = &case.expected;
-        assert_eq!(res.chain_reset, expected.chain_reset, "{} chain_reset", case.name);
-        assert_eq!(res.db_size_bytes, expected.db_size_bytes, "{} db_size", case.name);
+        assert_eq!(
+            res.chain_reset, expected.chain_reset,
+            "{} chain_reset",
+            case.name
+        );
+        assert_eq!(
+            res.db_size_bytes, expected.db_size_bytes,
+            "{} db_size",
+            case.name
+        );
         assert_eq!(res.commits, expected.commits, "{} commits", case.name);
         assert_eq!(res.frames, expected.frames, "{} frames", case.name);
         assert_eq!(res.wal_size, expected.wal_size, "{} wal_size", case.name);

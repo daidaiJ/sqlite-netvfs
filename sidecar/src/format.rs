@@ -68,7 +68,10 @@ pub fn encode_delta_segment(
     let mut prev = 0u32;
     for (&pgno, data) in pages {
         if pgno == 0 || pgno <= prev {
-            return Err(format!("invalid page number {} (not strictly ascending)", pgno));
+            return Err(format!(
+                "invalid page number {} (not strictly ascending)",
+                pgno
+            ));
         }
         if data.len() != page_size as usize {
             return Err(format!(
@@ -115,9 +118,8 @@ pub fn decode_delta_segment(
     if !valid_page_size(page_size as u64) {
         return Err(format!("bad delta page size {}", page_size));
     }
-    let expected_len = DELTA_HEADER_BYTES as u64
-        + page_count as u64 * (4 + page_size as u64)
-        + CRC_BYTES as u64;
+    let expected_len =
+        DELTA_HEADER_BYTES as u64 + page_count as u64 * (4 + page_size as u64) + CRC_BYTES as u64;
     if buf.len() as u64 != expected_len {
         return Err(format!(
             "delta length {} != expected {}",
@@ -175,7 +177,10 @@ pub fn list_patch_files(patches_dir: &Path) -> Vec<PatchFile> {
             Ok(n) => n,
             Err(_) => continue,
         };
-        let rest = match name.strip_prefix("patch-").and_then(|s| s.strip_suffix(".dsp")) {
+        let rest = match name
+            .strip_prefix("patch-")
+            .and_then(|s| s.strip_suffix(".dsp"))
+        {
             Some(r) => r,
             None => continue,
         };
@@ -235,10 +240,7 @@ pub fn atomic_write_file(dest: &Path, data: &[u8], fsync: bool) -> io::Result<()
     tmp_name.push(format!(".tmp.{}.{}", std::process::id(), n));
     let tmp = PathBuf::from(tmp_name);
     let result = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
+        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         f.write_all(data)?;
         if fsync {
             f.sync_all()?;
@@ -272,10 +274,7 @@ pub fn atomic_copy_file(src: &Path, dest: &Path, fsync: bool) -> io::Result<u64>
     let tmp = PathBuf::from(tmp_name);
     let result = (|| -> io::Result<u64> {
         let mut source = File::open(src)?;
-        let mut out = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
+        let mut out = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         let bytes = io::copy(&mut source, &mut out)?;
         if fsync {
             out.sync_all()?;
@@ -412,7 +411,10 @@ pub fn read_owner(durable_dir: &Path) -> Result<Option<Lease>, String> {
     };
     if !obj.get("token").map(|v| v.is_string()).unwrap_or(false)
         || !obj.get("epoch").map(|v| v.is_u64()).unwrap_or(false)
-        || !obj.get("expires_at_ms").map(|v| v.is_u64()).unwrap_or(false)
+        || !obj
+            .get("expires_at_ms")
+            .map(|v| v.is_u64())
+            .unwrap_or(false)
     {
         return Ok(None);
     }

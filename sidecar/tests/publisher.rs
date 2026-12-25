@@ -4,9 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use common::{
-    init_durable, make_publisher, make_wal, page_bytes, write_file, TempDir, TEST_SALT,
-};
+use common::{init_durable, make_publisher, make_wal, page_bytes, write_file, TempDir, TEST_SALT};
 use netvfs_sidecar::format::{
     decode_delta_segment, encode_delta_segment, lease_json, list_patch_files, patch_file_name,
     read_owner, read_state, state_json, PublisherPolicy, SnapshotApplyState,
@@ -31,7 +29,13 @@ fn setup(label: &str, page_count: usize) -> (TempDir, PathBuf, PathBuf) {
 #[test]
 fn capture_flush_applies_pages_and_advances_state() {
     let (_dir, durable, wal) = setup("pub-basic", 4);
-    let mut p = make_publisher(&durable, &wal, PublisherPolicy::default(), 10_000, 1_000_000);
+    let mut p = make_publisher(
+        &durable,
+        &wal,
+        PublisherPolicy::default(),
+        10_000,
+        1_000_000,
+    );
 
     // Missing WAL file is a clean no-op.
     assert!(!p.capture_once(1_000_000).unwrap());
@@ -78,7 +82,10 @@ fn capture_flush_applies_pages_and_advances_state() {
 
     let snapshot = fs::read(durable.join("snapshot.db")).unwrap();
     assert_eq!(snapshot.len(), 4 * PS as usize);
-    assert_eq!(&snapshot[0..PS as usize], page_bytes(1, PS as usize).as_slice());
+    assert_eq!(
+        &snapshot[0..PS as usize],
+        page_bytes(1, PS as usize).as_slice()
+    );
     assert_eq!(&snapshot[PS as usize..2 * PS as usize], new2.as_slice());
     assert_eq!(
         &snapshot[2 * PS as usize..3 * PS as usize],
@@ -106,7 +113,13 @@ fn capture_flush_applies_pages_and_advances_state() {
 #[test]
 fn snapshot_grows_and_truncates_with_db_size() {
     let (_dir, durable, wal) = setup("pub-grow", 4);
-    let mut p = make_publisher(&durable, &wal, PublisherPolicy::default(), 10_000, 1_000_000);
+    let mut p = make_publisher(
+        &durable,
+        &wal,
+        PublisherPolicy::default(),
+        10_000,
+        1_000_000,
+    );
 
     let p6 = page_bytes(60, PS as usize);
     write_file(&wal, &make_wal(PS, TEST_SALT, &[(6, 6, p6.clone())]));
@@ -172,11 +185,7 @@ fn chunked_capture_across_flushes_preserves_order_and_prunes() {
         &make_wal(
             PS,
             TEST_SALT,
-            &[
-                (1, 4, a.clone()),
-                (2, 5, b.clone()),
-                (3, 6, c.clone()),
-            ],
+            &[(1, 4, a.clone()), (2, 5, b.clone()), (3, 6, c.clone())],
         ),
     );
     for (i, expected_seq) in [1u64, 2, 3].into_iter().enumerate() {
@@ -241,7 +250,10 @@ fn max_bytes_triggers_flush() {
         &make_wal(
             PS,
             TEST_SALT,
-            &[(2, 4, page_bytes(20, PS as usize)), (4, 4, page_bytes(40, PS as usize))],
+            &[
+                (2, 4, page_bytes(20, PS as usize)),
+                (4, 4, page_bytes(40, PS as usize)),
+            ],
         ),
     );
     assert!(p.capture_once(1_000_000).unwrap());
@@ -284,7 +296,13 @@ fn pause_and_resume_reset_wal_state_and_staged_pages() {
 #[test]
 fn fenced_on_owner_change() {
     let (_dir, durable, wal) = setup("pub-fence-change", 4);
-    let mut p = make_publisher(&durable, &wal, PublisherPolicy::default(), 10_000, 1_000_000);
+    let mut p = make_publisher(
+        &durable,
+        &wal,
+        PublisherPolicy::default(),
+        10_000,
+        1_000_000,
+    );
     write_file(
         &wal,
         &make_wal(PS, TEST_SALT, &[(2, 4, page_bytes(20, PS as usize))]),
@@ -318,7 +336,13 @@ fn fenced_on_owner_change() {
 #[test]
 fn fenced_when_owner_missing_or_expired() {
     let (_dir, durable, wal) = setup("pub-fence-missing", 4);
-    let mut p = make_publisher(&durable, &wal, PublisherPolicy::default(), 10_000, 1_000_000);
+    let mut p = make_publisher(
+        &durable,
+        &wal,
+        PublisherPolicy::default(),
+        10_000,
+        1_000_000,
+    );
     write_file(
         &wal,
         &make_wal(PS, TEST_SALT, &[(2, 4, page_bytes(20, PS as usize))]),
@@ -330,7 +354,13 @@ fn fenced_when_owner_missing_or_expired() {
     assert_eq!(err.reason.as_deref(), Some("owner_missing"));
 
     let (_dir2, durable2, wal2) = setup("pub-fence-expired", 4);
-    let mut p2 = make_publisher(&durable2, &wal2, PublisherPolicy::default(), 10_000, 1_000_000);
+    let mut p2 = make_publisher(
+        &durable2,
+        &wal2,
+        PublisherPolicy::default(),
+        10_000,
+        1_000_000,
+    );
     write_file(
         &wal2,
         &make_wal(PS, TEST_SALT, &[(2, 4, page_bytes(20, PS as usize))]),
@@ -347,7 +377,10 @@ fn renew_extends_lease_and_fences_after_expiry() {
     let (_dir, durable, wal) = setup("pub-renew", 4);
     let mut p = make_publisher(&durable, &wal, PublisherPolicy::default(), 9_000, 1_000_000);
     p.maybe_renew(1_002_999).unwrap();
-    assert_eq!(read_owner(&durable).unwrap().unwrap().expires_at_ms, 1_009_000);
+    assert_eq!(
+        read_owner(&durable).unwrap().unwrap().expires_at_ms,
+        1_009_000
+    );
     p.maybe_renew(1_003_000).unwrap();
     let owner = read_owner(&durable).unwrap().unwrap();
     assert_eq!(owner.expires_at_ms, 1_012_000);
@@ -371,7 +404,9 @@ fn drain_all_flushes_multiple_batches() {
         ..PublisherPolicy::default()
     };
     let mut p = make_publisher(&durable, &wal, policy, 10_000, 1_000_000);
-    let pages: Vec<Vec<u8>> = (1..=5).map(|i| page_bytes(100 + i as u8, PS as usize)).collect();
+    let pages: Vec<Vec<u8>> = (1..=5)
+        .map(|i| page_bytes(100 + i as u8, PS as usize))
+        .collect();
     let frames: Vec<(u32, u32, Vec<u8>)> = pages
         .iter()
         .enumerate()
@@ -455,7 +490,10 @@ fn recover_pending_patches_replays_and_prunes() {
     assert_eq!(read_state(&durable.join("state.json")).unwrap(), out.state);
     let snapshot = fs::read(durable.join("snapshot.db")).unwrap();
     assert_eq!(snapshot.len(), 5 * PS as usize);
-    assert_eq!(&snapshot[0..PS as usize], page_bytes(1, PS as usize).as_slice());
+    assert_eq!(
+        &snapshot[0..PS as usize],
+        page_bytes(1, PS as usize).as_slice()
+    );
     assert_eq!(&snapshot[PS as usize..2 * PS as usize], newer2.as_slice());
     assert_eq!(
         &snapshot[2 * PS as usize..3 * PS as usize],

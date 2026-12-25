@@ -49,6 +49,8 @@ NFSv3 / NAS notes (2026-12-23):
 
 ## 2. Three deployment shapes (K8s examples)
 
+> See also §7 for the Rust publisher sidecar (shape B, `sidecar/`): OpenClaw keeps writing plain SQLite on `/hot`, the sidecar exclusively owns the PVC and publishes WAL deltas, with dynamic multi-agent/subagent database discovery and an HTTP sync gate. Manifest: `k8s/openclaw-sidecar-gate.yaml`.
+
 ### A. Local hot DB + online snapshots to PVC (preferred for RWX)
 
 - Manifest: `k8s/openclaw-local-hot-snapshot.yaml`
@@ -250,3 +252,13 @@ OpenClaw `2026.10.9 (8b18b55)` ran directly in k3s pod `openclaw-quarantine-lab`
 - `openclaw doctor --json` on both local and NFS returned `checksRun=36`, three advisory warnings (loopback-only bind, plaintext fields in `openclaw.json`, stale Control UI assets) and zero errors.
 - `openclaw doctor --session-sqlite inspect --session-sqlite-all-agents --json`: `integrityCheck=ok`, `dbSizeBytes=421224448`, `sqliteEntries=1`, `issues=[]`, matching `sessionId` (events=2).
 - Redacted evidence: `results/openclaw-real-gateway-k3s-20261224.json`; full lab record: `../../docs/validation-report.md` §18. Real Gateway integration through the netvfs SnapshotApply shim still fails under concurrent multi-handle opens (`disk I/O error`) and is not counted as validated.
+
+---
+
+## 7. Shape B: Rust publisher sidecar, dynamic multi-agent databases, and the sync gate (2026-12-25)
+
+- **Manifest**: `k8s/openclaw-sidecar-gate.yaml`. OpenClaw only mounts `/hot` (`emptyDir`) and writes plain SQLite; the sidecar exclusively owns the PVC and runs with `--agents-root=/hot/state/agents --durable-root=/pvc/agent-durable`, recursively discovering every `*.sqlite`/`*.db` (depth ≤ 8, including subagent/codex-home databases created at runtime by `openclaw agents add <id>` and `chat.send`). Missing local databases are restored from durable at startup and new databases are seeded automatically.
+- **Durable mapping**: `agents/<id>/agent/openclaw-agent.sqlite` → `<durable>/<id>`; other nested databases (for example `agents/helper/agent/codex-home/state_5.sqlite`) → `<durable>/.dbs/<relative-path>`. The global `state/openclaw.sqlite` is outside `agents/` and is not managed by multi-agent mode.
+- **Sync gate**: `--gate-listen=0.0.0.0:19090` serves `/ready` (200 while open, 503 while closed) and `/live` (always 200). Per database, `pending = max(unread WAL bytes, last capture hint) + staged estimate`; the aggregate gate closes when pending stays non-zero longer than `--sync-stall-timeout-ms` (default 30000) or when `fenced`/`stopping`. Stale WAL tail frames left by real OpenClaw `PASSIVE`/`RESTART` checkpoints are ignored via frame-salt checks and are not counted as pending. Point the main container's readiness probe at `/ready`; use `/live` for the sidecar's own readiness/liveness (avoid the lock-taking `status`).
+- **Validation result (k3s, 2026-12-25)**: all five scenarios passed — no database yet and idle databases kept `/ready` 200, gate open, pending 0; `openclaw agents add sub2` created 5 sub2 databases within 3 s (15 total), and three `chat.send` calls added 3 legacy agent databases plus 3 `thread_history_1.sqlite` within 2 s (21 total, 22 with the sample); publication stall and `ctl pause` capture stall both made `/ready` 503 and the main container NotReady within 2 s while the sidecar stayed ready with `restarts=0`, `/live` 200 and `ping` responsive (`staged=4136` / `wal_unread=4120` respectively), recovering within 1 s after fixing the directory or `ctl resume`; `ctl stop` released all 22 databases; four restore samples (legacy and `.dbs` nested) matched snapshot SHA-256 and passed `PRAGMA integrity_check=ok`.
+- **Evidence and scope**: `results/openclaw-sidecar-gate-k3s-20261225.json`; full record in `../../docs/zh-CN/validation-report.md` §22.5 and `../../sidecar/README.md`. The gate only affects probes/Service traffic and does not block writes inside OpenClaw; sustained model-turn load, SIGKILL/grace-period overrun, power loss, and multi-replica writers were not exercised.

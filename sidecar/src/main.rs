@@ -17,11 +17,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::json;
 
-use netvfs_sidecar::control::{start_control_server, Shared};
+use netvfs_sidecar::control::{
+    start_control_server, start_gate_http, Shared, DEFAULT_SYNC_STALL_TIMEOUT_MS,
+};
 use netvfs_sidecar::format::{
     atomic_copy_file, atomic_write_file, read_durable_policy, read_state, state_json,
     valid_page_size, write_policy_snapshot, PolicyOverrides, PublisherPolicy, SnapshotApplyState,
@@ -55,15 +57,31 @@ netvfs-sidecar run --durable-dir DIR --wal-path FILE [options]
                                 unchanged for N ms (default 1000)
   --finish-timeout-ms N         budget for the final flush/reply/lease-release
                                 tail after draining (default 5000)
+  --sync-stall-timeout-ms N     close the gate when staged/unread WAL bytes stay
+                                unsynced for N ms (default 30000)
+  --gate-listen ADDR            serve GET /ready (200/503) and /live (200) over
+                                HTTP, for example 127.0.0.1:9464 or :9464
   --flush-interval-ms N --max-pages N --max-bytes N --local-limit N
+
+netvfs-sidecar run --agents-root DIR --durable-root DIR [options]
+  OpenClaw multi-agent mode: discovers
+  DIR/<agentId>/agent/openclaw-agent.sqlite (including databases dynamically
+  created later by subagents), maps each to DURABLE_ROOT/<agentId>, auto-seeds
+  newly discovered DBs, auto-restores durable snapshots whose local DB is
+  missing at startup, and gates on the aggregate of every managed database.
+  Supports the options above except --durable-dir, --wal-path, --snapshot-path,
+  --patches-dir and --state-path.
 
 netvfs-sidecar restore --durable-dir DIR --target FILE [options]
   --ttl-ms N --wait-lease-ms N --lease-token TOKEN --takeover --no-recover
   Restores DIR/snapshot.db onto a local hot DB path; stop the app using target first.
 
-netvfs-sidecar ctl --control ADDR [--timeout-ms N] [--expect-unfenced] [COMMAND]
+netvfs-sidecar ctl --control ADDR [--timeout-ms N] [--expect-unfenced]
+                  [--require-gate] [COMMAND]
   Sends one control-plane command (default status) and prints the JSON reply.
-  Exit 0 when the reply has ok=true (and fenced!=true with --expect-unfenced).
+  COMMAND: status | ping | gate | flush | pause | resume | stop | drain
+  Exit 0 when the reply has ok=true (and fenced!=true with --expect-unfenced,
+  gate_open=true with --require-gate).
   For `drain`, --drain-timeout-ms N (default 15000), --drain-quiet-ms N
   (default 1000) and --finish-timeout-ms N (default 5000, extra client wait and
   server finish budget) are used; the reply arrives after the sidecar has
@@ -76,6 +94,7 @@ const BOOL_FLAGS: &[&str] = &[
     "no-auto",
     "no-recover",
     "expect-unfenced",
+    "require-gate",
     "help",
     "version",
 ];
@@ -208,9 +227,9 @@ fn cmd_seed(parsed: &Parsed) -> Result<(), String> {
         );
     }
     let patches_dir = durable_dir.join("patches");
-    fs::create_dir_all(&patches_dir).map_err(|e| format!("mkdir {}: {}", patches_dir.display(), e))?;
-    fs::create_dir_all(durable_dir.join("leases"))
-        .map_err(|e| format!("mkdir leases: {}", e))?;
+    fs::create_dir_all(&patches_dir)
+        .map_err(|e| format!("mkdir {}: {}", patches_dir.display(), e))?;
+    fs::create_dir_all(durable_dir.join("leases")).map_err(|e| format!("mkdir leases: {}", e))?;
     let snapshot_dest = durable_dir.join("snapshot.db");
     let snapshot_bytes = atomic_copy_file(&snapshot_src, &snapshot_dest, true)
         .map_err(|e| format!("copy snapshot: {}", e))?;
@@ -231,7 +250,12 @@ fn cmd_seed(parsed: &Parsed) -> Result<(), String> {
     let durable_over = read_durable_policy(&durable_dir)?;
     policy.apply(&durable_over);
     policy.apply(&cli_over);
-    write_policy_snapshot(&durable_dir, &policy, "netvfs-sidecar seed", &iso8601_utc(now))?;
+    write_policy_snapshot(
+        &durable_dir,
+        &policy,
+        "netvfs-sidecar seed",
+        &iso8601_utc(now),
+    )?;
     println!(
         "{}",
         json!({
@@ -320,14 +344,20 @@ fn cmd_ctl(parsed: &Parsed) -> Result<(), String> {
         .unwrap_or_else(|| "status".to_string())
         .to_ascii_lowercase();
     const COMMANDS: &[&str] = &[
-        "status", "ping", "flush", "pause", "resume", "stop", "drain",
+        "status", "ping", "gate", "flush", "pause", "resume", "stop", "drain",
     ];
     if !COMMANDS.contains(&command.as_str()) {
         return Err(format!("unknown control command '{}'", command));
     }
-    let drain_timeout_ms = parsed.u64_value("drain-timeout-ms")?.unwrap_or(15_000).max(1);
+    let drain_timeout_ms = parsed
+        .u64_value("drain-timeout-ms")?
+        .unwrap_or(15_000)
+        .max(1);
     let drain_quiet_ms = parsed.u64_value("drain-quiet-ms")?.unwrap_or(1_000).max(1);
-    let finish_timeout_ms = parsed.u64_value("finish-timeout-ms")?.unwrap_or(5_000).max(1);
+    let finish_timeout_ms = parsed
+        .u64_value("finish-timeout-ms")?
+        .unwrap_or(5_000)
+        .max(1);
     let default_timeout_ms = if command == "drain" {
         drain_timeout_ms
             .saturating_add(finish_timeout_ms)
@@ -363,8 +393,23 @@ fn cmd_ctl(parsed: &Parsed) -> Result<(), String> {
     };
     println!("{}", trimmed);
     let ok = value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    let fenced = value.get("fenced").and_then(|v| v.as_bool()).unwrap_or(false);
-    if !ok || (parsed.flag("expect-unfenced") && fenced) {
+    let fenced = value
+        .get("fenced")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let gate_open = value
+        .get("gate_open")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            value
+                .get("gate")
+                .and_then(|g| g.get("open"))
+                .and_then(|v| v.as_bool())
+        });
+    if !ok
+        || (parsed.flag("expect-unfenced") && fenced)
+        || (parsed.flag("require-gate") && gate_open != Some(true))
+    {
         std::process::exit(1);
     }
     Ok(())
@@ -374,9 +419,7 @@ fn cmd_restore(parsed: &Parsed) -> Result<(), String> {
     let durable_dir = PathBuf::from(parsed.required("durable-dir")?);
     let target = PathBuf::from(parsed.required("target")?);
     let ttl_ms = parsed.u64_value("ttl-ms")?.unwrap_or(10_000).max(1000);
-    let wait_lease_ms = parsed
-        .u64_value("wait-lease-ms")?
-        .unwrap_or(ttl_ms + 2000);
+    let wait_lease_ms = parsed.u64_value("wait-lease-ms")?.unwrap_or(ttl_ms + 2000);
     let takeover = parsed.flag("takeover");
     let recover = !parsed.flag("no-recover");
     let lease_token = parsed.value("lease-token").map(|s| s.to_string());
@@ -389,8 +432,7 @@ fn cmd_restore(parsed: &Parsed) -> Result<(), String> {
             durable_dir.display()
         ));
     }
-    fs::create_dir_all(durable_dir.join("leases"))
-        .map_err(|e| format!("mkdir leases: {}", e))?;
+    fs::create_dir_all(durable_dir.join("leases")).map_err(|e| format!("mkdir leases: {}", e))?;
     let lease = acquire_lease(
         &durable_dir,
         &AcquireOptions {
@@ -474,6 +516,9 @@ fn cmd_restore(parsed: &Parsed) -> Result<(), String> {
 }
 
 fn cmd_run(parsed: &Parsed) -> Result<(), String> {
+    if parsed.value("agents-root").is_some() || parsed.value("durable-root").is_some() {
+        return cmd_run_multi(parsed);
+    }
     let durable_dir = PathBuf::from(parsed.required("durable-dir")?);
     let wal_path = PathBuf::from(parsed.required("wal-path")?);
     let snapshot_path = parsed
@@ -490,14 +535,20 @@ fn cmd_run(parsed: &Parsed) -> Result<(), String> {
         .unwrap_or_else(|| durable_dir.join("state.json"));
     let control_spec = parsed.value("control").unwrap_or("tcp:127.0.0.1:0");
     let ttl_ms = parsed.u64_value("ttl-ms")?.unwrap_or(10_000).max(1000);
-    let wait_lease_ms = parsed
-        .u64_value("wait-lease-ms")?
-        .unwrap_or(ttl_ms + 2000);
+    let wait_lease_ms = parsed.u64_value("wait-lease-ms")?.unwrap_or(ttl_ms + 2000);
     let tick_ms = parsed.u64_value("tick-interval-ms")?.unwrap_or(20).max(5);
     let auto = !parsed.flag("no-auto");
     let drain_timeout_ms = parsed.u64_value("drain-timeout-ms")?.unwrap_or(0);
     let drain_quiet_ms = parsed.u64_value("drain-quiet-ms")?.unwrap_or(1_000).max(1);
-    let finish_timeout_ms = parsed.u64_value("finish-timeout-ms")?.unwrap_or(5_000).max(1);
+    let finish_timeout_ms = parsed
+        .u64_value("finish-timeout-ms")?
+        .unwrap_or(5_000)
+        .max(1);
+    let sync_stall_timeout_ms = parsed
+        .u64_value("sync-stall-timeout-ms")?
+        .unwrap_or(DEFAULT_SYNC_STALL_TIMEOUT_MS)
+        .max(1);
+    let gate_listen = parsed.value("gate-listen").map(|s| s.to_string());
     let recover = !parsed.flag("no-recover");
     let takeover = parsed.flag("takeover");
     let lease_token = parsed.value("lease-token").map(|s| s.to_string());
@@ -507,8 +558,7 @@ fn cmd_run(parsed: &Parsed) -> Result<(), String> {
         .map_err(|e| format!("mkdir {}: {}", durable_dir.display(), e))?;
     fs::create_dir_all(&patches_dir)
         .map_err(|e| format!("mkdir {}: {}", patches_dir.display(), e))?;
-    fs::create_dir_all(durable_dir.join("leases"))
-        .map_err(|e| format!("mkdir leases: {}", e))?;
+    fs::create_dir_all(durable_dir.join("leases")).map_err(|e| format!("mkdir leases: {}", e))?;
 
     let lease = match acquire_lease(
         &durable_dir,
@@ -549,6 +599,8 @@ fn cmd_run(parsed: &Parsed) -> Result<(), String> {
         drain_timeout_ms,
         drain_quiet_ms,
         finish_timeout_ms,
+        sync_stall_timeout_ms,
+        gate_listen.as_deref(),
         recover,
         lease,
     );
@@ -570,6 +622,8 @@ fn run_with_lease(
     drain_timeout_ms: u64,
     drain_quiet_ms: u64,
     finish_timeout_ms: u64,
+    sync_stall_timeout_ms: u64,
+    gate_listen: Option<&str>,
     recover: bool,
     lease: netvfs_sidecar::format::Lease,
 ) -> Result<(), String> {
@@ -612,7 +666,12 @@ fn run_with_lease(
                 );
             }
         }
-        write_policy_snapshot(durable_dir, &policy, "netvfs-sidecar run", &iso8601_utc(now))?;
+        write_policy_snapshot(
+            durable_dir,
+            &policy,
+            "netvfs-sidecar run",
+            &iso8601_utc(now),
+        )?;
         let publisher = Publisher::new(PublisherOptions {
             durable_dir: durable_dir.to_path_buf(),
             snapshot_path: snapshot_path.to_path_buf(),
@@ -636,24 +695,35 @@ fn run_with_lease(
             return Err(message);
         }
     };
-    let shared = Shared::new_with_finish_timeout(publisher, auto, finish_timeout_ms);
+    let shared =
+        Shared::new_single_with_timeout(publisher, auto, finish_timeout_ms, sync_stall_timeout_ms);
     let endpoint = match start_control_server(&shared, control_spec) {
         Ok(ep) => ep,
         Err(message) => {
-            let _ = release_lease(durable_dir, &lease);
+            release_shared_leases(&shared);
             return Err(message);
         }
     };
+    let gate_endpoint = match gate_listen {
+        Some(spec) => match start_gate_http(&shared, spec) {
+            Ok(ep) => Some(ep),
+            Err(message) => {
+                release_shared_leases(&shared);
+                return Err(message);
+            }
+        },
+        None => None,
+    };
+    shared.spawn_gate_monitor();
     {
-        let p = shared
-            .publisher
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+        let p = &dbs[0].publisher;
         eprintln!(
             "{}",
             json!({
                 "event": "ready",
                 "pid": std::process::id(),
+                "mode": "single",
                 "durable_dir": durable_dir.display().to_string(),
                 "wal_path": wal_path.display().to_string(),
                 "state": {
@@ -663,22 +733,25 @@ fn run_with_lease(
                     "updated_at": p.state.updated_at,
                 },
                 "control": endpoint,
+                "gate_listen": gate_endpoint,
+                "gate_http_ready": gate_endpoint.as_ref().map(|ep| format!("{}/ready", ep)),
+                "sync_stall_timeout_ms": sync_stall_timeout_ms,
                 "auto": auto,
                 "ttl_ms": ttl_ms,
             })
         );
     }
     println!("control_listening {}", endpoint);
+    if let Some(ref ep) = gate_endpoint {
+        println!("gate_listening {}", ep);
+    }
     let _ = std::io::stdout().flush();
 
     #[cfg(not(unix))]
     let _ = (drain_timeout_ms, drain_quiet_ms);
     let mut last_activity = {
-        let p = shared
-            .publisher
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        wal_activity(&p)
+        let dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+        wal_activity(&dbs[0].publisher)
     };
     let mut last_activity_ms = now_ms();
 
@@ -699,13 +772,8 @@ fn run_with_lease(
                 // A second signal while draining forces the final flush.
                 shared.request_stop();
             } else if drain_timeout_ms > 0 {
-                if let Err(message) =
-                    shared.start_drain(now, drain_timeout_ms, drain_quiet_ms)
-                {
-                    eprintln!(
-                        "{}",
-                        json!({"event": "drain_rejected", "message": message})
-                    );
+                if let Err(message) = shared.start_drain(now, drain_timeout_ms, drain_quiet_ms) {
+                    eprintln!("{}", json!({"event": "drain_rejected", "message": message}));
                     shared.request_stop();
                 }
             } else {
@@ -718,22 +786,22 @@ fn run_with_lease(
 
         let closed_looking;
         {
-            let mut p = shared
-                .publisher
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = &mut dbs[0];
             if shared.is_stopping() {
                 break;
             }
-            if let Err(e) = p.maybe_renew(now) {
+            if let Err(e) = entry.publisher.maybe_renew(now) {
                 log_publish_error("renew_failed", &e);
             }
-            if shared.auto && !p.paused {
-                if let Err(e) = p.auto_tick(now) {
+            if shared.auto && !entry.publisher.paused {
+                if let Err(e) = entry.publisher.auto_tick(now) {
                     log_publish_error("publish_failed", &e);
                 }
             }
-            let activity = wal_activity(&p);
+            shared.record_publisher(&entry.gate, &entry.publisher);
+            shared.note_tick(now);
+            let activity = wal_activity(&entry.publisher);
             if activity != last_activity {
                 last_activity = activity;
                 last_activity_ms = now;
@@ -780,20 +848,897 @@ fn run_with_lease(
         eprintln!("{}", json!({"event": "reply_flush_timeout"}));
     }
     {
-        let p = shared
-            .publisher
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = dbs.first() {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "stopped",
+                    "mode": "single",
+                    "seq": record.seq,
+                    "fenced": record.fenced,
+                    "flushed": record.flushed,
+                    "final_flush_ok": record.final_flush_ok,
+                    "released": record.released,
+                    "counters": &entry.publisher.counters,
+                })
+            );
+        }
+    }
+    Ok(())
+}
+
+fn release_shared_leases(shared: &Shared) {
+    let dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in dbs.iter() {
+        let _ = release_lease(&entry.publisher.durable_dir, &entry.publisher.lease);
+    }
+}
+
+#[derive(Clone)]
+struct MultiOptions {
+    agents_root: PathBuf,
+    durable_root: PathBuf,
+    cli_policy: PolicyOverrides,
+    ttl_ms: u64,
+    wait_lease_ms: u64,
+    takeover: bool,
+    lease_token: Option<String>,
+    recover: bool,
+}
+
+fn agent_db_path(agents_root: &Path, id: &str) -> PathBuf {
+    agents_root
+        .join(id)
+        .join("agent")
+        .join("openclaw-agent.sqlite")
+}
+
+fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut raw = db_path.as_os_str().to_os_string();
+    raw.push("-wal");
+    PathBuf::from(raw)
+}
+
+fn has_durable_files(dir: &Path) -> bool {
+    dir.join("state.json").is_file() && dir.join("snapshot.db").is_file()
+}
+
+fn is_sqlite_candidate(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.ends_with(".sqlite") || name.ends_with(".db")
+}
+
+fn find_local_sqlite_dbs(agents_root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                walk(&entry.path(), depth + 1, out);
+            } else if file_type.is_file() && is_sqlite_candidate(&entry.path()) {
+                out.push(entry.path());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(agents_root, 0, &mut out);
+    out.sort();
+    out
+}
+
+#[derive(Clone)]
+struct AgentDbDescriptor {
+    id: String,
+    local_db: PathBuf,
+    wal_path: PathBuf,
+    durable_dir: PathBuf,
+}
+
+fn db_descriptor(
+    agents_root: &Path,
+    durable_root: &Path,
+    local_db: &Path,
+) -> Option<AgentDbDescriptor> {
+    let rel = local_db.strip_prefix(agents_root).ok()?;
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if comps.is_empty() {
+        return None;
+    }
+    let legacy = comps.len() == 3 && comps[1] == "agent" && comps[2] == "openclaw-agent.sqlite";
+    let (id, durable_dir) = if legacy {
+        (comps[0].clone(), durable_root.join(&comps[0]))
+    } else {
+        (comps.join("/"), durable_root.join(".dbs").join(rel))
+    };
+    Some(AgentDbDescriptor {
+        id,
+        local_db: local_db.to_path_buf(),
+        wal_path: wal_path_for(local_db),
+        durable_dir,
+    })
+}
+
+struct DurableEntry {
+    local_db: PathBuf,
+    durable_dir: PathBuf,
+}
+
+fn find_durable_entries(agents_root: &Path, durable_root: &Path) -> Vec<DurableEntry> {
+    let mut out = Vec::new();
+    for id in list_subdirs(durable_root) {
+        let durable = durable_root.join(&id);
+        if has_durable_files(&durable) {
+            out.push(DurableEntry {
+                local_db: agent_db_path(agents_root, &id),
+                durable_dir: durable,
+            });
+        }
+    }
+    fn walk(dir: &Path, base: &Path, agents_root: &Path, out: &mut Vec<DurableEntry>) {
+        if has_durable_files(dir) {
+            if let Ok(rel) = dir.strip_prefix(base) {
+                out.push(DurableEntry {
+                    local_db: agents_root.join(rel),
+                    durable_dir: dir.to_path_buf(),
+                });
+            }
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                walk(&entry.path(), base, agents_root, out);
+            }
+        }
+    }
+    let nested = durable_root.join(".dbs");
+    if nested.is_dir() {
+        walk(&nested, &nested, agents_root, &mut out);
+    }
+    out.sort_by(|a, b| a.durable_dir.cmp(&b.durable_dir));
+    out
+}
+
+fn list_subdirs(root: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            ids.push(name);
+        }
+    }
+    ids.sort();
+    ids
+}
+
+fn valid_sqlite_header(path: &Path) -> bool {
+    page_size_from_sqlite(path).is_ok()
+}
+
+fn release_publishers(entries: &[(String, Publisher)]) {
+    for (_, publisher) in entries {
+        let _ = release_lease(&publisher.durable_dir, &publisher.lease);
+    }
+}
+
+fn log_publish_error_db(event: &str, db: &str, err: &PublishError) {
+    eprintln!(
+        "{}",
+        json!({
+            "event": event,
+            "db": db,
+            "code": err.code,
+            "message": err.message,
+            "reason": err.reason,
+        })
+    );
+}
+
+fn seed_new_agent_durable(
+    durable_dir: &Path,
+    local_db: &Path,
+    opts: &MultiOptions,
+    now: u64,
+) -> Result<SnapshotApplyState, String> {
+    let state_path = durable_dir.join("state.json");
+    let snapshot_path = durable_dir.join("snapshot.db");
+    if state_path.exists() || snapshot_path.exists() {
+        return Err(format!(
+            "durable dir {} is incomplete or already initialized; refusing to overwrite",
+            durable_dir.display()
+        ));
+    }
+    let page_size = page_size_from_sqlite(local_db)?;
+    let patches_dir = durable_dir.join("patches");
+    fs::create_dir_all(&patches_dir)
+        .map_err(|e| format!("mkdir {}: {}", patches_dir.display(), e))?;
+    fs::create_dir_all(durable_dir.join("leases")).map_err(|e| format!("mkdir leases: {}", e))?;
+    let snapshot_bytes = atomic_copy_file(local_db, &snapshot_path, true).map_err(|e| {
+        format!(
+            "copy {} -> {}: {}",
+            local_db.display(),
+            snapshot_path.display(),
+            e
+        )
+    })?;
+    let state = SnapshotApplyState {
+        seq: 0,
+        db_size: snapshot_bytes,
+        page_size,
+        updated_at: iso8601_utc(now),
+    };
+    atomic_write_file(&state_path, state_json(&state).as_bytes(), true)
+        .map_err(|e| format!("write {}: {}", state_path.display(), e))?;
+    let mut policy = PublisherPolicy::default();
+    let durable_over = read_durable_policy(durable_dir)?;
+    policy.apply(&durable_over);
+    policy.apply(&opts.cli_policy);
+    write_policy_snapshot(
+        durable_dir,
+        &policy,
+        "netvfs-sidecar run (new agent database)",
+        &iso8601_utc(now),
+    )?;
+    Ok(state)
+}
+
+fn restore_durable_onto(
+    durable_dir: &Path,
+    target: &Path,
+    opts: &MultiOptions,
+    now: u64,
+) -> Result<(SnapshotApplyState, u64, Vec<String>), String> {
+    let snapshot_path = durable_dir.join("snapshot.db");
+    let state_path = durable_dir.join("state.json");
+    if !state_path.exists() || !snapshot_path.exists() {
+        return Err(format!(
+            "durable dir {} is not initialized (missing state.json/snapshot.db)",
+            durable_dir.display()
+        ));
+    }
+    fs::create_dir_all(durable_dir.join("leases")).map_err(|e| format!("mkdir leases: {}", e))?;
+    let lease = acquire_lease(
+        durable_dir,
+        &AcquireOptions {
+            token: opts.lease_token.clone(),
+            ttl_ms: Some(opts.ttl_ms),
+            takeover: opts.takeover,
+            wait_ms: Some(opts.wait_lease_ms),
+            now_ms: None,
+        },
+    )
+    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+
+    let outcome = (|| -> Result<(SnapshotApplyState, u64, Vec<String>), String> {
+        let mut state = read_state(&state_path)?;
+        if state.page_size == 0 {
+            state.page_size = 4096;
+        }
+        let mut recovered_patches = 0u64;
+        if opts.recover {
+            let rec = recover_pending_patches(durable_dir, now)?;
+            state = rec.state;
+            recovered_patches = rec.recovered_patches;
+        }
+        let snapshot_bytes = fs::metadata(&snapshot_path)
+            .map_err(|e| format!("stat {}: {}", snapshot_path.display(), e))?
+            .len();
+        if snapshot_bytes != state.db_size {
+            return Err(format!(
+                "snapshot size {} does not match state.db_size {} (run publisher recovery before restore)",
+                snapshot_bytes, state.db_size
+            ));
+        }
+        let mut header = [0u8; 16];
+        fs::File::open(&snapshot_path)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .map_err(|e| format!("read {}: {}", snapshot_path.display(), e))?;
+        if &header != b"SQLite format 3\0" {
+            return Err(format!(
+                "{} is not a SQLite database",
+                snapshot_path.display()
+            ));
+        }
+        atomic_copy_file(&snapshot_path, target, true).map_err(|e| {
+            format!(
+                "copy {} -> {}: {}",
+                snapshot_path.display(),
+                target.display(),
+                e
+            )
+        })?;
+        let mut removed = Vec::new();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar_file = PathBuf::from(format!("{}{}", target.display(), suffix));
+            match fs::remove_file(&sidecar_file) {
+                Ok(()) => removed.push(sidecar_file.display().to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("remove {}: {}", sidecar_file.display(), e));
+                }
+            }
+        }
+        Ok((state, recovered_patches, removed))
+    })();
+
+    let _ = release_lease(durable_dir, &lease);
+    outcome
+}
+
+fn open_managed_publisher(
+    id: &str,
+    durable_dir: &Path,
+    wal_path: &Path,
+    opts: &MultiOptions,
+    now: u64,
+) -> Result<Publisher, String> {
+    let snapshot_path = durable_dir.join("snapshot.db");
+    let patches_dir = durable_dir.join("patches");
+    let state_path = durable_dir.join("state.json");
+    if !state_path.exists() || !snapshot_path.exists() {
+        return Err(format!(
+            "durable dir {} is not initialized (missing state.json/snapshot.db)",
+            durable_dir.display()
+        ));
+    }
+    fs::create_dir_all(&patches_dir)
+        .map_err(|e| format!("mkdir {}: {}", patches_dir.display(), e))?;
+    fs::create_dir_all(durable_dir.join("leases")).map_err(|e| format!("mkdir leases: {}", e))?;
+    let lease = acquire_lease(
+        durable_dir,
+        &AcquireOptions {
+            token: opts.lease_token.clone(),
+            ttl_ms: Some(opts.ttl_ms),
+            takeover: opts.takeover,
+            wait_ms: Some(opts.wait_lease_ms),
+            now_ms: None,
+        },
+    )
+    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+
+    let outcome = (|| -> Result<Publisher, String> {
+        let mut state = read_state(&state_path)?;
+        if state.page_size == 0 {
+            state.page_size = 4096;
+        }
+        let mut counters = Counters::default();
+        if opts.recover {
+            let rec = recover_pending_patches(durable_dir, now)?;
+            state = rec.state;
+            counters.recovered_patches = rec.recovered_patches;
+            counters.recovered_pages = rec.recovered_pages;
+            counters.recovered_bytes = rec.recovered_bytes;
+            counters.pruned_patches = rec.pruned_patches;
+            if rec.recovered_patches > 0 || rec.pruned_patches > 0 {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "recovered",
+                        "db": id,
+                        "patches": rec.recovered_patches,
+                        "pages": rec.recovered_pages,
+                        "bytes": rec.recovered_bytes,
+                        "pruned": rec.pruned_patches,
+                        "seq": state.seq,
+                    })
+                );
+            }
+        }
+        let mut policy = PublisherPolicy::default();
+        let durable_over = read_durable_policy(durable_dir)?;
+        policy.apply(&durable_over);
+        policy.apply(&opts.cli_policy);
+        write_policy_snapshot(
+            durable_dir,
+            &policy,
+            "netvfs-sidecar run",
+            &iso8601_utc(now),
+        )?;
+        Ok(Publisher::new(PublisherOptions {
+            durable_dir: durable_dir.to_path_buf(),
+            snapshot_path,
+            patches_dir,
+            state_path,
+            wal_path: wal_path.to_path_buf(),
+            policy,
+            lease: lease.clone(),
+            ttl_ms: opts.ttl_ms,
+            state,
+            counters,
+            now_ms: now,
+        }))
+    })();
+    match outcome {
+        Ok(p) => Ok(p),
+        Err(message) => {
+            let _ = release_lease(durable_dir, &lease);
+            Err(message)
+        }
+    }
+}
+
+fn discover_new_agent_dbs(shared: &Shared, opts: &MultiOptions, now: u64) {
+    let managed: HashSet<String> = {
+        let dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+        dbs.iter().map(|entry| entry.id.clone()).collect()
+    };
+    for local_db in find_local_sqlite_dbs(&opts.agents_root) {
+        let Some(desc) = db_descriptor(&opts.agents_root, &opts.durable_root, &local_db) else {
+            continue;
+        };
+        if managed.contains(&desc.id) {
+            continue;
+        }
+        if !desc.local_db.is_file() || !valid_sqlite_header(&desc.local_db) {
+            continue;
+        }
+        let id = desc.id;
+        let local = desc.local_db;
+        let durable = desc.durable_dir;
+        let has_state = durable.join("state.json").exists();
+        let has_snapshot = durable.join("snapshot.db").exists();
+        if !(has_state && has_snapshot) {
+            if has_state || has_snapshot {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "discover_failed",
+                        "db": id,
+                        "stage": "seed",
+                        "message": "durable dir is incomplete (state.json/snapshot.db mismatch)",
+                    })
+                );
+                continue;
+            }
+            match seed_new_agent_durable(&durable, &local, opts, now) {
+                Ok(state) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "seeded_new_agent_db",
+                            "db": id,
+                            "dynamic": true,
+                            "local_db": local.display().to_string(),
+                            "durable_dir": durable.display().to_string(),
+                            "db_size": state.db_size,
+                            "page_size": state.page_size,
+                        })
+                    );
+                }
+                Err(message) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "discover_failed",
+                            "db": id,
+                            "stage": "seed",
+                            "message": message,
+                        })
+                    );
+                    continue;
+                }
+            }
+        }
+        let wal = desc.wal_path;
+        match open_managed_publisher(&id, &durable, &wal, opts, now) {
+            Ok(publisher) => match shared.add_db(id.clone(), publisher, now) {
+                Ok(_) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "db_added",
+                            "db": id,
+                            "local_db": local.display().to_string(),
+                            "durable_dir": durable.display().to_string(),
+                            "wal_path": wal.display().to_string(),
+                        })
+                    );
+                }
+                Err(message) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "discover_failed",
+                            "db": id,
+                            "stage": "add",
+                            "message": message,
+                        })
+                    );
+                }
+            },
+            Err(message) => {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "discover_failed",
+                        "db": id,
+                        "stage": "open",
+                        "message": message,
+                    })
+                );
+            }
+        }
+    }
+}
+
+fn cmd_run_multi(parsed: &Parsed) -> Result<(), String> {
+    if parsed.value("wal-path").is_some() {
+        return Err("--agents-root/--durable-root cannot be combined with --wal-path".into());
+    }
+    let agents_root = PathBuf::from(parsed.required("agents-root")?);
+    let durable_root = PathBuf::from(parsed.required("durable-root")?);
+    let (cli_policy, _) = parse_policy_overrides(parsed)?;
+    let control_spec = parsed
+        .value("control")
+        .unwrap_or("tcp:127.0.0.1:0")
+        .to_string();
+    let gate_listen = parsed.value("gate-listen").map(|s| s.to_string());
+    let ttl_ms = parsed.u64_value("ttl-ms")?.unwrap_or(10_000).max(1000);
+    let wait_lease_ms = parsed.u64_value("wait-lease-ms")?.unwrap_or(ttl_ms + 2000);
+    let tick_ms = parsed.u64_value("tick-interval-ms")?.unwrap_or(20).max(5);
+    let discover_interval_ms = parsed
+        .u64_value("discover-interval-ms")?
+        .unwrap_or(100)
+        .max(5);
+    let auto = !parsed.flag("no-auto");
+    let drain_timeout_ms = parsed.u64_value("drain-timeout-ms")?.unwrap_or(0);
+    let drain_quiet_ms = parsed.u64_value("drain-quiet-ms")?.unwrap_or(1_000).max(1);
+    let finish_timeout_ms = parsed
+        .u64_value("finish-timeout-ms")?
+        .unwrap_or(5_000)
+        .max(1);
+    let sync_stall_timeout_ms = parsed
+        .u64_value("sync-stall-timeout-ms")?
+        .unwrap_or(DEFAULT_SYNC_STALL_TIMEOUT_MS)
+        .max(1);
+    let recover = !parsed.flag("no-recover");
+    let takeover = parsed.flag("takeover");
+    let lease_token = parsed.value("lease-token").map(|s| s.to_string());
+    signals::install();
+
+    fs::create_dir_all(&agents_root)
+        .map_err(|e| format!("mkdir {}: {}", agents_root.display(), e))?;
+    fs::create_dir_all(&durable_root)
+        .map_err(|e| format!("mkdir {}: {}", durable_root.display(), e))?;
+
+    let opts = MultiOptions {
+        agents_root: agents_root.clone(),
+        durable_root: durable_root.clone(),
+        cli_policy,
+        ttl_ms,
+        wait_lease_ms,
+        takeover,
+        lease_token,
+        recover,
+    };
+    let now = now_ms();
+
+    // 1. Restore durable agent databases whose local hot DB is absent
+    //    (for example after an emptyDir Pod restart or for subagent DBs
+    //    created dynamically after sidecar startup).
+    for entry in find_durable_entries(&agents_root, &durable_root) {
+        let Some(desc) = db_descriptor(&agents_root, &durable_root, &entry.local_db) else {
+            continue;
+        };
+        if entry.local_db.exists() {
+            continue;
+        }
+        let id = desc.id;
+        let durable = entry.durable_dir;
+        let local = entry.local_db;
+        let (state, recovered_patches, removed) =
+            restore_durable_onto(&durable, &local, &opts, now).map_err(|e| {
+                format!(
+                    "restore {} -> {}: {}",
+                    durable.display(),
+                    local.display(),
+                    e
+                )
+            })?;
+        eprintln!(
+            "{}",
+            json!({
+                "event": "restored_missing_local",
+                "db": id,
+                "target": local.display().to_string(),
+                "seq": state.seq,
+                "db_size": state.db_size,
+                "recovered_patches": recovered_patches,
+                "removed_sidecars": removed,
+            })
+        );
+    }
+
+    // 2. Open every agent DB already present locally; seed durable layout on
+    //    first sight and replay pending patches for existing durable state.
+    let mut entries: Vec<(String, Publisher)> = Vec::new();
+    for local_db in find_local_sqlite_dbs(&agents_root) {
+        let Some(desc) = db_descriptor(&agents_root, &durable_root, &local_db) else {
+            continue;
+        };
+        if !desc.local_db.is_file() || !valid_sqlite_header(&desc.local_db) {
+            continue;
+        }
+        let id = desc.id;
+        let local = desc.local_db;
+        let durable = desc.durable_dir;
+        let has_state = durable.join("state.json").exists();
+        let has_snapshot = durable.join("snapshot.db").exists();
+        if !(has_state && has_snapshot) {
+            if has_state || has_snapshot {
+                release_publishers(&entries);
+                return Err(format!(
+                    "durable dir {} is incomplete (state.json/snapshot.db mismatch)",
+                    durable.display()
+                ));
+            }
+            match seed_new_agent_durable(&durable, &local, &opts, now) {
+                Ok(state) => eprintln!(
+                    "{}",
+                    json!({
+                        "event": "seeded_new_agent_db",
+                        "db": id,
+                        "dynamic": false,
+                        "local_db": local.display().to_string(),
+                        "durable_dir": durable.display().to_string(),
+                        "db_size": state.db_size,
+                        "page_size": state.page_size,
+                    })
+                ),
+                Err(message) => {
+                    release_publishers(&entries);
+                    return Err(format!("seed {}: {}", id, message));
+                }
+            }
+        }
+        let wal = wal_path_for(&local);
+        match open_managed_publisher(&id, &durable, &wal, &opts, now) {
+            Ok(publisher) => entries.push((id, publisher)),
+            Err(message) => {
+                release_publishers(&entries);
+                return Err(format!("open {}: {}", id, message));
+            }
+        }
+    }
+
+    let shared = Shared::new_multi(entries, auto, finish_timeout_ms, sync_stall_timeout_ms);
+    let endpoint = match start_control_server(&shared, &control_spec) {
+        Ok(ep) => ep,
+        Err(message) => {
+            release_shared_leases(&shared);
+            return Err(message);
+        }
+    };
+    let gate_endpoint = match gate_listen.as_deref() {
+        Some(spec) => match start_gate_http(&shared, spec) {
+            Ok(ep) => Some(ep),
+            Err(message) => {
+                release_shared_leases(&shared);
+                return Err(message);
+            }
+        },
+        None => None,
+    };
+    shared.spawn_gate_monitor();
+
+    {
+        let dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+        let db_infos: Vec<serde_json::Value> = dbs
+            .iter()
+            .map(|entry| {
+                let wal_path = entry.publisher.wal_path.display().to_string();
+                let local_db = wal_path
+                    .strip_suffix("-wal")
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        agent_db_path(&agents_root, &entry.id).display().to_string()
+                    });
+                json!({
+                    "id": entry.id,
+                    "local_db": local_db,
+                    "wal_path": wal_path,
+                    "durable_dir": entry.publisher.durable_dir.display().to_string(),
+                    "state": {
+                        "seq": entry.publisher.state.seq,
+                        "db_size": entry.publisher.state.db_size,
+                        "page_size": entry.publisher.state.page_size,
+                        "updated_at": entry.publisher.state.updated_at,
+                    },
+                })
+            })
+            .collect();
+        eprintln!(
+            "{}",
+            json!({
+                "event": "ready",
+                "pid": std::process::id(),
+                "mode": "agents-root",
+                "agents_root": agents_root.display().to_string(),
+                "durable_root": durable_root.display().to_string(),
+                "databases": db_infos,
+                "db_count": dbs.len(),
+                "control": endpoint,
+                "gate_listen": gate_endpoint,
+                "gate_http_ready": gate_endpoint.as_ref().map(|ep| format!("{}/ready", ep)),
+                "sync_stall_timeout_ms": sync_stall_timeout_ms,
+                "auto": auto,
+                "ttl_ms": ttl_ms,
+                "discover_interval_ms": discover_interval_ms,
+            })
+        );
+    }
+    println!("control_listening {}", endpoint);
+    if let Some(ref ep) = gate_endpoint {
+        println!("gate_listening {}", ep);
+    }
+    let _ = std::io::stdout().flush();
+
+    let mut last_activity: Vec<(String, WalActivity)> = {
+        let dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+        dbs.iter()
+            .map(|entry| (entry.id.clone(), wal_activity(&entry.publisher)))
+            .collect()
+    };
+    let mut last_activity_ms = now_ms();
+    let mut last_discover_ms = now_ms();
+    #[cfg(not(unix))]
+    let _ = (drain_timeout_ms, drain_quiet_ms);
+
+    loop {
+        let now = now_ms();
+        #[cfg(unix)]
+        if let Some(signum) = signals::take() {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "signal",
+                    "signal": signum,
+                    "drain_timeout_ms": drain_timeout_ms,
+                    "drain_quiet_ms": drain_quiet_ms,
+                })
+            );
+            if shared.is_draining() {
+                shared.request_stop();
+            } else if drain_timeout_ms > 0 {
+                if let Err(message) = shared.start_drain(now, drain_timeout_ms, drain_quiet_ms) {
+                    eprintln!("{}", json!({"event": "drain_rejected", "message": message}));
+                    shared.request_stop();
+                }
+            } else {
+                shared.request_stop();
+            }
+        }
+        if shared.is_stopping() {
+            break;
+        }
+
+        if now.saturating_sub(last_discover_ms) >= discover_interval_ms {
+            last_discover_ms = now;
+            discover_new_agent_dbs(&shared, &opts, now);
+        }
+
+        let mut closed_looking = true;
+        let mut activity_items: Vec<(String, WalActivity)> = Vec::new();
+        {
+            let mut dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.is_stopping() {
+                break;
+            }
+            for entry in dbs.iter_mut() {
+                if let Err(e) = entry.publisher.maybe_renew(now) {
+                    log_publish_error_db("renew_failed", &entry.id, &e);
+                }
+                if shared.auto && !entry.publisher.paused {
+                    if let Err(e) = entry.publisher.auto_tick(now) {
+                        log_publish_error_db("publish_failed", &entry.id, &e);
+                    }
+                }
+                shared.record_publisher(&entry.gate, &entry.publisher);
+                let activity = wal_activity(&entry.publisher);
+                if activity.exists && activity.len > 0 {
+                    closed_looking = false;
+                }
+                activity_items.push((entry.id.clone(), activity));
+            }
+        }
+        shared.note_tick(now);
+        if activity_items != last_activity {
+            last_activity = activity_items;
+            last_activity_ms = now;
+        }
+
+        let drain = shared.drain_request();
+        if let Some(req) = &drain {
+            let quiet_since = last_activity_ms.max(req.started_ms);
+            let quiet_elapsed = now.saturating_sub(quiet_since);
+            let timed_out = now >= req.deadline_ms;
+            let quiet_done = closed_looking
+                && now >= req.started_ms.saturating_add(req.quiet_ms)
+                && quiet_elapsed >= req.quiet_ms;
+            if timed_out || quiet_done {
+                let (last_seq, last_wal_bytes) = last_activity
+                    .last()
+                    .map(|(_, activity)| (activity.seq, activity.len))
+                    .unwrap_or((0, 0));
+                eprintln!(
+                    "{}",
+                    json!({
+                        "event": "drain_complete",
+                        "mode": "agents-root",
+                        "reason": if timed_out { "timeout" } else { "quiet" },
+                        "seq": last_seq,
+                        "wal_bytes": last_wal_bytes,
+                        "databases": last_activity.len(),
+                        "elapsed_ms": now.saturating_sub(req.started_ms),
+                    })
+                );
+                break;
+            }
+        }
+
+        let wait_ms = match &drain {
+            Some(req) => {
+                let until_deadline = req.deadline_ms.saturating_sub(now).max(1);
+                tick_ms.min(50).min(until_deadline)
+            }
+            None => tick_ms.min(discover_interval_ms.max(1)),
+        };
+        shared.wait_for_wake(wait_ms);
+    }
+
+    let record = shared.finalize(now_ms());
+    if !shared.wait_for_final_replies(finish_timeout_ms) {
+        eprintln!("{}", json!({"event": "reply_flush_timeout"}));
+    }
+    {
+        let dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
+        let counters: Vec<serde_json::Value> = dbs
+            .iter()
+            .map(|entry| json!({"id": entry.id, "counters": &entry.publisher.counters}))
+            .collect();
         eprintln!(
             "{}",
             json!({
                 "event": "stopped",
+                "mode": "agents-root",
                 "seq": record.seq,
                 "fenced": record.fenced,
                 "flushed": record.flushed,
                 "final_flush_ok": record.final_flush_ok,
                 "released": record.released,
-                "counters": &p.counters,
+                "databases": counters,
             })
         );
     }

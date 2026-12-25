@@ -8,9 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::format::{
-    atomic_write_file, fsync_dir, lease_json, owner_file, read_owner, Lease,
-};
+use crate::format::{atomic_write_file, fsync_dir, lease_json, owner_file, read_owner, Lease};
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -265,16 +263,12 @@ pub fn acquire_lease(durable_dir: &Path, opts: &AcquireOptions) -> Result<Lease,
         }
 
         for _ in 0..64 {
-            let epoch = max_epoch(durable_dir)
-                .map_err(|m| LeaseError {
-                    code: "ERR_LEASE_IO".into(),
-                    message: m,
-                    reason: None,
-                })?
-                + 1;
-            let claim = durable_dir
-                .join("leases")
-                .join(format!("claim-{}", epoch));
+            let epoch = max_epoch(durable_dir).map_err(|m| LeaseError {
+                code: "ERR_LEASE_IO".into(),
+                message: m,
+                reason: None,
+            })? + 1;
+            let claim = durable_dir.join("leases").join(format!("claim-{}", epoch));
             let mut f = match OpenOptions::new().create_new(true).write(true).open(&claim) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -296,8 +290,12 @@ pub fn acquire_lease(durable_dir: &Path, opts: &AcquireOptions) -> Result<Lease,
                 expires_at_ms: acquired_at.saturating_add(ttl_ms),
                 ttl_ms,
             };
-            atomic_write_file(&owner_file(durable_dir), lease_json(&lease).as_bytes(), true)
-                .map_err(|e| fs_err("write owner.json", e))?;
+            atomic_write_file(
+                &owner_file(durable_dir),
+                lease_json(&lease).as_bytes(),
+                true,
+            )
+            .map_err(|e| fs_err("write owner.json", e))?;
             let verify = read_owner(durable_dir).map_err(|m| LeaseError {
                 code: "ERR_LEASE_IO".into(),
                 message: m,

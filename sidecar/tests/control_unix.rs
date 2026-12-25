@@ -8,8 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use common::{
-    init_durable, make_publisher, make_wal, page_bytes, real_now_ms, write_file, TempDir,
-    TEST_SALT,
+    init_durable, make_publisher, make_wal, page_bytes, real_now_ms, write_file, TempDir, TEST_SALT,
 };
 use netvfs_sidecar::control::{start_control_server, Shared};
 use netvfs_sidecar::format::{patch_file_name, PublisherPolicy};
@@ -108,7 +107,13 @@ fn control_unix_rejects_unsupported_tcp_prefix() {
         let pages: Vec<Vec<u8>> = (1..=2).map(|i| page_bytes(i as u8, PS as usize)).collect();
         init_durable(&durable, PS, &pages);
         let wal = dir.path.join("hot.db-wal");
-        make_publisher(&durable, &wal, PublisherPolicy::default(), 10_000, real_now_ms())
+        make_publisher(
+            &durable,
+            &wal,
+            PublisherPolicy::default(),
+            10_000,
+            real_now_ms(),
+        )
     };
     let shared = Shared::new(publisher, false);
     let err = start_control_server(&shared, "unix:").unwrap_err();

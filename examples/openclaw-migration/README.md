@@ -49,6 +49,8 @@ NFSv3 / NAS 补充（2026-12-23）：
 
 ## 2. 三种部署形态（K8s 示例）
 
+> 另见 §7 的 Rust 发布 sidecar（形态 B，`sidecar/`）：应用继续写 `/hot` 普通 SQLite，sidecar 独占 PVC 并发布 WAL 增量，支持 OpenClaw 多 agent/subagent 动态建库与 HTTP 同步门禁；清单为 `k8s/openclaw-sidecar-gate.yaml`。
+
 ### A. 本地热库 + 在线快照到 PVC（RWX 首选）
 
 - 清单：`k8s/openclaw-local-hot-snapshot.yaml`
@@ -248,3 +250,13 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
 - `openclaw doctor --json` 在本地与 NFS 上均为 `checksRun=36`、3 个 advisory warning（仅 loopback 绑定、`openclaw.json` 含明文字段、Control UI 资产过期）、0 error。
 - `openclaw doctor --session-sqlite inspect --session-sqlite-all-agents --json`：`integrityCheck=ok`、`dbSizeBytes=421224448`、`sqliteEntries=1`、`issues=[]`，`sessionId` 一致（events=2）。
 - 脱敏证据归档：`results/openclaw-real-gateway-k3s-20261224.json`；完整实验记录见 `../../docs/zh-CN/validation-report.md` §18。真实 Gateway 接入 netvfs SnapshotApply shim 的多句柄并发打开仍失败（`disk I/O error`），不计入已验证路径。
+
+---
+
+## 7. 形态 B：Rust 发布 sidecar、多 agent 动态建库与同步门禁（2026-12-25）
+
+- **清单**：`k8s/openclaw-sidecar-gate.yaml`。OpenClaw 只挂 `/hot` `emptyDir` 并写普通 SQLite；sidecar 独占 PVC，用 `--agents-root=/hot/state/agents --durable-root=/pvc/agent-durable` 递归发现所有 `*.sqlite`/`*.db`（深度 ≤ 8，含运行期由 `openclaw agents add <id>` 与 `chat.send` 创建的 subagent/codex-home 库），启动时自动恢复本地缺失的 durable 库，新库自动 seed。
+- **durable 映射**：`agents/<id>/agent/openclaw-agent.sqlite` → `<durable>/<id>`；其它嵌套库（如 `agents/helper/agent/codex-home/state_5.sqlite`）→ `<durable>/.dbs/<relative-path>`。全局 `state/openclaw.sqlite` 不在 `agents/` 下，当前不归多 agent 模式管理。
+- **同步门禁**：`--gate-listen=0.0.0.0:19090` 提供 `/ready`（门禁开启 200 / 关闭 503）与 `/live`（始终 200）。每库 `pending = max(未读 WAL 字节, 最近捕获提示) + staged 估算`；`pending>0` 持续超过 `--sync-stall-timeout-ms`（默认 30000）或 `fenced`/`stopping` 时关闭。真实 OpenClaw `PASSIVE`/`RESTART` checkpoint 留下的 stale WAL 尾帧按帧 salt 忽略，不计为 pending。主容器 readiness 指向 sidecar `/ready`，sidecar readiness/liveness 用 `/live`（不要用会取锁的 `status`）。
+- **验证结果（k3s，2026-12-25）**：五场景全部通过——库未创建与无写入空闲保持 `/ready` 200、gate open、pending 0；运行中 `openclaw agents add sub2` 3 s 内发现 5 个 sub2 库（共 15），三次 `chat.send` 后 2 s 内新增 3 个 legacy agent 库与 3 个 `thread_history_1.sqlite`（共 21，加样本库 22）；发布停滞与 `ctl pause` 捕获停摆均在 2 s 内使 `/ready` 503、主容器 NotReady、sidecar ready 且 `restarts=0`、`/live` 200、`ping` 可响应（分别 `staged=4136` / `wal_unread=4120`），修复目录或 `ctl resume` 后 1 s 内恢复；`ctl stop` 释放 22 个库；4 个 restore 样本（legacy 与 `.dbs` 嵌套）SHA-256 与快照一致、`PRAGMA integrity_check=ok`。
+- **证据与边界**：`results/openclaw-sidecar-gate-k3s-20261225.json`；完整记录见 `../../docs/zh-CN/validation-report.md` §22.5 与 `../../sidecar/README.zh-CN.md`。门禁只影响探针/Service 流量，不阻塞 OpenClaw 进程内写入；未覆盖持续模型 turn 负载、SIGKILL/宽限期到期、掉电与多副本写入。

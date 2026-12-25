@@ -203,13 +203,13 @@ db.close(); // flush patch -> 释放租约 -> 关闭
 5. **打包发布**：v0.2.1 是本文数据对应的驱动版本；当前仓库已发布 v0.2.5（含原生 Rust sidecar 二进制与驱动包），本文档证据保留 v2.1 快照。旧 20261222 zip 保留为 v0.1.0 历史基线。
 6. **运行方差**：本次同步 SnapshotApply 为单次运行；正式选型前按同环境多跑几次取中位区间，并与旧形态 A 的同负载冷恢复/持久字节对比。
 7. **`syncfs` 副作用与多租户**：共享卷上 `netvfs group=1` 仍默认关闭；如目标环境开启需评估对邻居的影响。
-8. **形态 A 嵌入多句柄与形态 B 范围**：嵌入式 `SnapshotApplySyncDatabase`/`SnapshotApplyDatabase` 假设所有访问都经同一属主门面，真实 OpenClaw 的多 worker 线程/子进程并发打开 state 库使其失败（验证报告 §18.3）；进程级 handle broker 未实现，未修改应用请走形态 B。形态 B e2e 只覆盖单个 agent 库，state 库仍在本地 `/hot`；sidecar 停机期间 SQLite checkpoint/unlink 的 WAL 帧无法恢复。
+8. **形态 A 嵌入多句柄与形态 B 范围**：嵌入式 `SnapshotApplySyncDatabase`/`SnapshotApplyDatabase` 假设所有访问都经同一属主门面，真实 OpenClaw 的多 worker 线程/子进程并发打开 state 库使其失败（验证报告 §18.3）；进程级 handle broker 未实现，未修改应用请走形态 B。形态 B 的多 agent 模式已覆盖 `agents/` 下 22 个库（含运行期动态创建的 subagent 库）与 HTTP 同步门禁（§22.5），全局 `state/openclaw.sqlite` 仍不在范围内；sidecar 停机期间 SQLite checkpoint/unlink 的 WAL 帧无法恢复。
 
 ---
 
 ## 8. 复现与文件清单
 
-> 以下命令与文件清单对应 v2.1（2026-12-23）快照；当前仓库测试数已变化（驱动 72 项：68 通过 / 4 跳过，Rust sidecar `cargo test` Ubuntu 51/51、Windows 40/40，`tests/test_vfs_features.py` 9/9，增量稳定性 harness 14/14），最新复现步骤见 `docs/zh-CN/migration-runbook.md` 与 `docs/zh-CN/validation-report.md` §19–§22。
+> 以下命令与文件清单对应 v2.1（2026-12-23）快照；当前仓库测试数已变化（驱动 72 项：68 通过 / 4 跳过，Rust sidecar `cargo test` Ubuntu 61/61、Windows 50/50（含 gate/dynamic_agents），`tests/test_vfs_features.py` 9/9，增量稳定性 harness 14/14），最新复现步骤见 `docs/zh-CN/migration-runbook.md` 与 `docs/zh-CN/validation-report.md` §19–§22。
 
 本地（`D:\pro\sqlite-netvfs\drivers\ts-sqlite`）：
 

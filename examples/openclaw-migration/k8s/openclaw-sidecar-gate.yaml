@@ -1,0 +1,109 @@
+# Shape B for OpenClaw on RWX storage: OpenClaw writes SQLite on the local
+# /hot emptyDir; the netvfs-sidecar publishes WAL deltas to the PVC and exposes
+# an HTTP sync gate. The main container's readiness probe points at the gate, so
+# a stalled publisher/capture marks the Pod NotReady and removes it from Service
+# endpoints. The gate does not block writes inside OpenClaw.
+#
+# Multi-agent mode (--agents-root/--durable-root) discovers every SQLite file
+# under /hot/state/agents at startup and every --discover-interval-ms, including
+# per-agent openclaw-agent.sqlite and codex-home/*.sqlite created dynamically by
+# subagents. Durable layout:
+#   legacy  agents/<id>/agent/openclaw-agent.sqlite -> <durable>/<id>
+#   nested  agents/<rel>                            -> <durable>/.dbs/<rel>
+# On startup, durable snapshots whose local DB is missing are restored
+# automatically; newly discovered local DBs are seeded on first sight.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openclaw-durable
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: nfs-csi
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openclaw
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: openclaw
+  template:
+    metadata:
+      labels:
+        app: openclaw
+    spec:
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: netvfs-sidecar
+          # K8s 1.29+ native sidecar: starts before the main container and
+          # terminates after it, so shutdown writes are drained before SIGTERM.
+          image: registry.example/netvfs-sidecar:0.1.0   # replace with your sidecar image
+          restartPolicy: Always
+          args:
+            - run
+            - --agents-root=/hot/state/agents
+            - --durable-root=/pvc/agent-durable
+            - --control=unix:/var/run/nv/sidecar.sock
+            - --gate-listen=0.0.0.0:19090
+            - --sync-stall-timeout-ms=30000
+            - --ttl-ms=10000
+            - --tick-interval-ms=20
+            - --discover-interval-ms=200
+            - --flush-interval-ms=100
+          ports:
+            - name: gate
+              containerPort: 19090
+          volumeMounts:
+            - { name: hot, mountPath: /hot }
+            - { name: hot-ctl, mountPath: /var/run/nv }
+            - { name: durable, mountPath: /pvc }
+          readinessProbe:
+            httpGet:
+              path: /live
+              port: 19090
+            periodSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            # Never use `ctl status` here: status takes the publisher lock.
+            # /live and `ctl ping` read lock-free snapshots.
+            httpGet:
+              path: /live
+              port: 19090
+            periodSeconds: 10
+            failureThreshold: 3
+      containers:
+        - name: openclaw
+          image: your-openclaw-image:2026.10.9   # replace with your OpenClaw image
+          command: ["openclaw", "gateway", "run", "--allow-unconfigured"]
+          env:
+            - { name: HOME, value: /hot/home }
+            - { name: OPENCLAW_STATE_DIR, value: /hot/state }
+          volumeMounts:
+            - { name: hot, mountPath: /hot }
+          readinessProbe:
+            # Gate on sidecar sync state: 200 only while every managed database
+            # has no unread WAL/staged bytes and no stall window has expired.
+            httpGet:
+              path: /ready
+              port: 19090
+            periodSeconds: 1
+            timeoutSeconds: 2
+            failureThreshold: 1
+            successThreshold: 1
+          # OpenClaw's own liveness endpoint can be added separately; keep it
+          # independent from the sync gate.
+      volumes:
+        - name: hot
+          emptyDir: { sizeLimit: 2Gi }
+        - name: hot-ctl
+          emptyDir: { medium: Memory, sizeLimit: 4Mi }
+        - name: durable
+          persistentVolumeClaim:
+            claimName: openclaw-durable

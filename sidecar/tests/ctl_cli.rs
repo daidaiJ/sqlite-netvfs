@@ -7,7 +7,10 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_netvfs-sidecar")
 }
 
-fn spawn_tcp_mock(reply: &'static str, expect_cmd: &'static str) -> (String, thread::JoinHandle<()>) {
+fn spawn_tcp_mock(
+    reply: &'static str,
+    expect_cmd: &'static str,
+) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock tcp");
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
@@ -51,15 +54,13 @@ fn ctl_status_prints_reply_and_exits_zero() {
 
 #[test]
 fn ctl_expect_unfenced_fails_when_fenced() {
-    let (control, handle) =
-        spawn_tcp_mock(r#"{"ok":true,"cmd":"status","fenced":true}"#, "status");
+    let (control, handle) = spawn_tcp_mock(r#"{"ok":true,"cmd":"status","fenced":true}"#, "status");
     let (code, out, _) = run_ctl(&control, &["--expect-unfenced", "status"]);
     handle.join().unwrap();
     assert_eq!(code, 1);
     assert!(out.contains("\"fenced\":true"), "stdout={out}");
 
-    let (control, handle) =
-        spawn_tcp_mock(r#"{"ok":true,"cmd":"status","fenced":true}"#, "status");
+    let (control, handle) = spawn_tcp_mock(r#"{"ok":true,"cmd":"status","fenced":true}"#, "status");
     let (code, _, _) = run_ctl(&control, &["status"]);
     handle.join().unwrap();
     assert_eq!(code, 0);
@@ -86,8 +87,7 @@ fn ctl_drain_forwards_drain_options() {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut line = String::new();
         reader.read_line(&mut line).expect("read request");
-        let request: serde_json::Value =
-            serde_json::from_str(line.trim()).expect("request json");
+        let request: serde_json::Value = serde_json::from_str(line.trim()).expect("request json");
         assert_eq!(request["cmd"], "drain");
         assert_eq!(request["timeout_ms"], 1234);
         assert_eq!(request["quiet_ms"], 500);
@@ -117,6 +117,35 @@ fn ctl_rejects_unknown_command() {
     let (code, _, err) = run_ctl("tcp:127.0.0.1:1", &["bogus"]);
     assert_eq!(code, 2);
     assert!(err.contains("unknown control command"), "stderr={err}");
+}
+
+#[test]
+fn ctl_require_gate_checks_gate_open() {
+    let (control, handle) = spawn_tcp_mock(
+        r#"{"ok":true,"cmd":"gate","gate_open":false,"fenced":false}"#,
+        "gate",
+    );
+    let (code, out, _) = run_ctl(&control, &["--require-gate", "gate"]);
+    handle.join().unwrap();
+    assert_eq!(code, 1);
+    assert!(out.contains("\"gate_open\":false"), "stdout={out}");
+
+    let (control, handle) = spawn_tcp_mock(
+        r#"{"ok":true,"cmd":"gate","gate_open":true,"fenced":false}"#,
+        "gate",
+    );
+    let (code, out, err) = run_ctl(&control, &["--require-gate", "gate"]);
+    handle.join().unwrap();
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("\"gate_open\":true"), "stdout={out}");
+
+    let (control, handle) = spawn_tcp_mock(
+        r#"{"ok":true,"cmd":"ping","gate_open":false,"fenced":false}"#,
+        "ping",
+    );
+    let (code, _, _) = run_ctl(&control, &["ping"]);
+    handle.join().unwrap();
+    assert_eq!(code, 0);
 }
 
 #[cfg(unix)]

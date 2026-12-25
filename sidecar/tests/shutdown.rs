@@ -179,7 +179,10 @@ fn wait_for_seq(durable: &Path, min_seq: u64, timeout: Duration) -> u64 {
 }
 
 fn append_wal(path: &Path, bytes: &[u8]) {
-    let mut file = OpenOptions::new().append(true).open(path).expect("open wal");
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("open wal");
     file.write_all(bytes).expect("append wal");
     file.sync_all().expect("sync wal");
 }
@@ -214,11 +217,7 @@ fn ctl_stop_flushes_pending_wal_and_releases_lease() {
     let frames = make_wal(
         PS,
         TEST_SALT,
-        &[
-            (2, 0, p2.clone()),
-            (3, 4, p3.clone()),
-            (4, 5, p4.clone()),
-        ],
+        &[(2, 0, p2.clone()), (3, 4, p3.clone()), (4, 5, p4.clone())],
     );
     let mut sidecar = start_sidecar(
         &durable,
@@ -246,7 +245,10 @@ fn ctl_stop_flushes_pending_wal_and_releases_lease() {
     let (code, stderr) = sidecar.wait_exit(Duration::from_secs(5));
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(stderr.contains("\"event\":\"stopped\""), "stderr={stderr}");
-    assert!(stderr.contains("\"final_flush_ok\":true"), "stderr={stderr}");
+    assert!(
+        stderr.contains("\"final_flush_ok\":true"),
+        "stderr={stderr}"
+    );
     assert_no_owner(&durable);
 
     let state = read_state(&durable.join("state.json")).unwrap();
@@ -272,7 +274,11 @@ fn ctl_stop_flushes_pending_wal_and_releases_lease() {
         ])
         .output()
         .expect("run restore");
-    assert!(out.status.success(), "restore stderr={:?}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "restore stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(fs::read(&restored).unwrap(), snapshot);
     assert!(!PathBuf::from(format!("{}-wal", restored.display())).exists());
 }
@@ -301,7 +307,10 @@ fn sigterm_finalizes_staged_wal_and_releases_lease() {
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(stderr.contains("\"event\":\"signal\""), "stderr={stderr}");
     assert!(stderr.contains("\"event\":\"stopped\""), "stderr={stderr}");
-    assert!(stderr.contains("\"final_flush_ok\":true"), "stderr={stderr}");
+    assert!(
+        stderr.contains("\"final_flush_ok\":true"),
+        "stderr={stderr}"
+    );
     assert_no_owner(&durable);
 
     let state = read_state(&durable.join("state.json")).unwrap();
@@ -367,10 +376,7 @@ fn sigterm_with_drain_timeout_publishes_writes_after_signal() {
         stderr.contains("\"event\":\"drain_complete\""),
         "stderr={stderr}"
     );
-    assert!(
-        stderr.contains("\"reason\":\"quiet\""),
-        "stderr={stderr}"
-    );
+    assert!(stderr.contains("\"reason\":\"quiet\""), "stderr={stderr}");
     assert_no_owner(&durable);
 
     let state = read_state(&durable.join("state.json")).unwrap();
@@ -493,10 +499,7 @@ fn ctl_drain_timeout_finalizes_while_wal_stays_nonempty() {
 
     let (code, stderr) = sidecar.wait_exit(Duration::from_secs(5));
     assert_eq!(code, 0, "stderr={stderr}");
-    assert!(
-        stderr.contains("\"reason\":\"timeout\""),
-        "stderr={stderr}"
-    );
+    assert!(stderr.contains("\"reason\":\"timeout\""), "stderr={stderr}");
     assert_no_owner(&durable);
     let snapshot = fs::read(durable.join("snapshot.db")).unwrap();
     assert_eq!(page_at(&snapshot, 2), p2.as_slice());

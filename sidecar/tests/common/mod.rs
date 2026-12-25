@@ -4,9 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use netvfs_sidecar::format::{
-    atomic_write_file, state_json, PublisherPolicy, SnapshotApplyState,
-};
+use netvfs_sidecar::format::{atomic_write_file, state_json, PublisherPolicy, SnapshotApplyState};
 use netvfs_sidecar::lease::{acquire_lease, AcquireOptions};
 use netvfs_sidecar::publisher::{Counters, Publisher, PublisherOptions};
 use netvfs_sidecar::wal::wal_checksum;
@@ -27,12 +25,8 @@ pub struct TempDir {
 impl TempDir {
     pub fn new(label: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "nv-sidecar-{}-{}-{}",
-            label,
-            std::process::id(),
-            n
-        ));
+        let path =
+            std::env::temp_dir().join(format!("nv-sidecar-{}-{}-{}", label, std::process::id(), n));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
@@ -47,7 +41,10 @@ impl Drop for TempDir {
 
 pub fn page_bytes(seed: u8, size: usize) -> Vec<u8> {
     (0..size)
-        .map(|i| seed.wrapping_mul(31).wrapping_add((i as u8).wrapping_mul(7)))
+        .map(|i| {
+            seed.wrapping_mul(31)
+                .wrapping_add((i as u8).wrapping_mul(7))
+        })
         .collect()
 }
 
@@ -68,7 +65,11 @@ pub fn make_wal(page_size: u32, salt: [u8; 8], frames: &[(u32, u32, Vec<u8>)]) -
     hdr[28..32].copy_from_slice(&cks.1.to_be_bytes());
     out.extend_from_slice(&hdr);
     for (pgno, db_size, page) in frames {
-        assert_eq!(page.len(), page_size as usize, "bad page length in test WAL");
+        assert_eq!(
+            page.len(),
+            page_size as usize,
+            "bad page length in test WAL"
+        );
         let mut frame = vec![0u8; 24 + page_size as usize];
         frame[0..4].copy_from_slice(&pgno.to_be_bytes());
         frame[4..8].copy_from_slice(&db_size.to_be_bytes());
@@ -104,10 +105,7 @@ pub fn init_durable(durable: &Path, page_size: u32, pages: &[Vec<u8>]) -> Snapsh
         page_size,
         updated_at: "2026-12-24T00:00:00.000Z".to_string(),
     };
-    write_file(
-        &durable.join("state.json"),
-        state_json(&state).as_bytes(),
-    );
+    write_file(&durable.join("state.json"), state_json(&state).as_bytes());
     state
 }
 

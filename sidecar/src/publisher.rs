@@ -254,9 +254,7 @@ impl Publisher {
         } else {
             self.state.db_size
         };
-        if self.staged.is_empty()
-            && (self.staged_db_size == 0 || db_size == self.state.db_size)
-        {
+        if self.staged.is_empty() && (self.staged_db_size == 0 || db_size == self.state.db_size) {
             self.reset_staged();
             return Ok(None);
         }
@@ -337,8 +335,7 @@ impl Publisher {
         let max_bytes = self.policy.max_bytes.max(self.page_size as u64);
         let mut out = DrainOutcome::default();
         for _ in 0..1_000_000 {
-            if self.staged.len() as u64 >= max_pages || self.staged_estimated_bytes() >= max_bytes
-            {
+            if self.staged.len() as u64 >= max_pages || self.staged_estimated_bytes() >= max_bytes {
                 if let Some(f) = self.flush_patch(now)? {
                     out.flushed += 1;
                     out.last = Some(f);
@@ -409,6 +406,19 @@ impl Publisher {
         fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0)
     }
 
+    /// Unread WAL bytes for the current generation measured from the last
+    /// captured offset. Stale tail frames from a reused WAL file are ignored,
+    /// and the held descriptor is included so an unlinked WAL still counts
+    /// until the follower drains it.
+    pub fn pending_wal_bytes(&self) -> u64 {
+        self.wal_follower.unread_bytes(&self.wal_state)
+    }
+
+    pub fn pending_bytes(&self) -> u64 {
+        self.pending_wal_bytes()
+            .saturating_add(self.staged_estimated_bytes())
+    }
+
     pub fn status_json(&self, now: u64) -> Value {
         json!({
             "state": {
@@ -453,10 +463,7 @@ pub struct RecoveryOutcome {
 /// Replay patches with `seq > state.seq` onto snapshot.db and advance
 /// state.json (mirrors TS `recoverDurablePatches`). Run while holding the
 /// lease, before capture/publication starts.
-pub fn recover_pending_patches(
-    durable_dir: &Path,
-    now_ms: u64,
-) -> Result<RecoveryOutcome, String> {
+pub fn recover_pending_patches(durable_dir: &Path, now_ms: u64) -> Result<RecoveryOutcome, String> {
     let snapshot_path = durable_dir.join("snapshot.db");
     let patches_dir = durable_dir.join("patches");
     let state_path = durable_dir.join("state.json");
@@ -471,8 +478,8 @@ pub fn recover_pending_patches(
         if patch.seq <= state.seq {
             continue;
         }
-        let buf = fs::read(&patch.path)
-            .map_err(|e| format!("read {}: {}", patch.path.display(), e))?;
+        let buf =
+            fs::read(&patch.path).map_err(|e| format!("read {}: {}", patch.path.display(), e))?;
         let (meta, pages) = decode_delta_segment(&buf, Some(state.page_size))?;
         let bytes = apply_pages_to_snapshot(&snapshot_path, meta.db_size, &pages, meta.page_size)?;
         recovered_bytes += bytes;

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use netvfs_sidecar::format::{encode_delta_segment, read_owner, patch_file_name};
+use netvfs_sidecar::format::{encode_delta_segment, patch_file_name, read_owner};
 use serde_json::Value;
 
 mod common;
@@ -96,11 +96,20 @@ fn restore_recovers_pending_patch_replaces_target_and_drops_wal_shm() {
     let target_bytes = fs::read(&target).unwrap();
     assert_eq!(target_bytes.len(), (5 * PS) as usize);
     assert_eq!(&target_bytes[..16], b"SQLite format 3\0");
-    assert_eq!(&target_bytes[PS as usize..2 * PS as usize], &changed_page[..]);
-    assert_eq!(&target_bytes[4 * PS as usize..5 * PS as usize], &new_page[..]);
+    assert_eq!(
+        &target_bytes[PS as usize..2 * PS as usize],
+        &changed_page[..]
+    );
+    assert_eq!(
+        &target_bytes[4 * PS as usize..5 * PS as usize],
+        &new_page[..]
+    );
     assert!(!target_wal.exists());
     assert!(!target_shm.exists());
-    assert!(read_owner(&durable).unwrap().is_none(), "lease must be released");
+    assert!(
+        read_owner(&durable).unwrap().is_none(),
+        "lease must be released"
+    );
 }
 
 #[test]
@@ -138,5 +147,8 @@ fn restore_rejects_snapshot_size_mismatch_without_touching_target() {
     assert_eq!(code, 2, "expected failure, stdout={out}");
     assert!(err.contains("does not match state.db_size"), "stderr={err}");
     assert_eq!(fs::read(&target).unwrap(), b"keep-me");
-    assert!(read_owner(&durable).unwrap().is_none(), "lease must be released");
+    assert!(
+        read_owner(&durable).unwrap().is_none(),
+        "lease must be released"
+    );
 }

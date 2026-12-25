@@ -39,13 +39,12 @@ pub fn checksum_uses_be(magic: u32) -> bool {
     (magic & 1) == 1
 }
 
-pub fn wal_checksum(
-    data: &[u8],
-    init: Option<(u32, u32)>,
-    be: bool,
-) -> Result<(u32, u32), String> {
+pub fn wal_checksum(data: &[u8], init: Option<(u32, u32)>, be: bool) -> Result<(u32, u32), String> {
     if data.len() % 8 != 0 {
-        return Err(format!("walChecksum length {} not multiple of 8", data.len()));
+        return Err(format!(
+            "walChecksum length {} not multiple of 8",
+            data.len()
+        ));
     }
     let (mut s1, mut s2) = init.unwrap_or((0, 0));
     for chunk in data.chunks_exact(8) {
@@ -167,6 +166,54 @@ fn empty_result(state: WalCaptureState, chain_reset: bool, wal_size: u64) -> Wal
     }
 }
 
+/// Bytes from the first unread frame to the end of the WAL, or 0 when the
+/// bytes after the captured position are stale tail from an older WAL
+/// generation. SQLite reuses a WAL file without truncating it after a
+/// checkpoint, so the file can be much larger than the current generation.
+pub fn unread_wal_bytes<R: Read + Seek>(
+    reader: &mut R,
+    size: u64,
+    prev_state: &WalCaptureState,
+) -> u64 {
+    if size < WAL_HDR + FRAME_HDR {
+        return 0;
+    }
+    let mut hdr = [0u8; WAL_HDR as usize];
+    if reader
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| reader.read_exact(&mut hdr))
+        .is_err()
+    {
+        return 0;
+    }
+    let Ok(header) = parse_wal_header(&hdr) else {
+        return 0;
+    };
+    let salt_hex = hex_encode(&header.salt);
+    let same_chain = prev_state.valid && prev_state.salt_hex == salt_hex;
+    let start = if same_chain && prev_state.offset >= WAL_HDR && prev_state.offset <= size {
+        prev_state.offset
+    } else {
+        WAL_HDR
+    };
+    if start + FRAME_HDR > size {
+        return 0;
+    }
+    let mut frame_hdr = [0u8; FRAME_HDR as usize];
+    if reader
+        .seek(SeekFrom::Start(start))
+        .and_then(|_| reader.read_exact(&mut frame_hdr))
+        .is_err()
+    {
+        return 0;
+    }
+    let pgno = be_u32(&frame_hdr[0..4]);
+    if pgno == 0 || frame_hdr[8..16] != header.salt {
+        return 0;
+    }
+    size - start
+}
+
 /// Read newly committed WAL frames and coalesce modified pages into a
 /// page -> latest-image map. Mirrors TS `captureWalChanges`.
 ///
@@ -201,7 +248,10 @@ fn capture_from_open_file(
     }
     let mut cursor = file;
     let mut hdr_buf = [0u8; WAL_HDR as usize];
-    if let Err(e) = cursor.seek(SeekFrom::Start(0)).and_then(|_| cursor.read_exact(&mut hdr_buf)) {
+    if let Err(e) = cursor
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| cursor.read_exact(&mut hdr_buf))
+    {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             return Ok(empty_result(prev_state.clone(), false, size));
         }
@@ -219,7 +269,11 @@ fn capture_from_open_file(
         && prev_state.offset >= WAL_HDR
         && prev_state.offset <= size;
     let chain_reset = !same_chain;
-    let start_offset = if same_chain { prev_state.offset } else { WAL_HDR };
+    let start_offset = if same_chain {
+        prev_state.offset
+    } else {
+        WAL_HDR
+    };
     let start_cks = if same_chain {
         prev_state.checksum
     } else {
@@ -285,7 +339,11 @@ fn capture_from_open_file(
             Err(_) => break,
         };
         let page_end = FRAME_HDR as usize + header.page_size as usize;
-        cks = match wal_checksum(&frame_buf[FRAME_HDR as usize..page_end], Some(cks), header.be) {
+        cks = match wal_checksum(
+            &frame_buf[FRAME_HDR as usize..page_end],
+            Some(cks),
+            header.be,
+        ) {
             Ok(c) => c,
             Err(_) => break,
         };
@@ -363,6 +421,46 @@ impl WalFollower {
             #[cfg(unix)]
             held: None,
         }
+    }
+
+    /// Bytes visible through the still-open WAL descriptor, including a WAL
+    /// that SQLite has already unlinked on clean shutdown.
+    pub fn held_bytes(&self) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            let held = self.held.as_ref()?;
+            let meta = held.file.metadata().ok()?;
+            return Some(meta.len());
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Unread WAL bytes for the current generation, ignoring stale tail
+    /// frames left behind when SQLite reuses a WAL file after checkpoint.
+    pub fn unread_bytes(&self, prev_state: &WalCaptureState) -> u64 {
+        #[cfg(unix)]
+        if let Some(held) = self.held.as_ref() {
+            use std::os::unix::fs::MetadataExt;
+            let use_held = match std::fs::metadata(&self.path) {
+                Ok(m) => m.dev() == held.dev && m.ino() == held.ino,
+                Err(_) => true,
+            };
+            if use_held {
+                if let Ok(meta) = held.file.metadata() {
+                    let mut reader = &held.file;
+                    return unread_wal_bytes(&mut reader, meta.len(), prev_state);
+                }
+            }
+        }
+        let Ok(file) = File::open(&self.path) else {
+            return 0;
+        };
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut reader = &file;
+        unread_wal_bytes(&mut reader, size, prev_state)
     }
 
     #[cfg(unix)]
