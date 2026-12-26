@@ -481,7 +481,11 @@ impl WalFollower {
                 Err(_) => {
                     // The WAL was unlinked. Drain what is left of the opened
                     // inode, then drop it so the next call opens the path.
-                    let res = capture_from_open_file(&held.file, prev_state, limits);
+                    // The path disappearance is a chain reset too: the local
+                    // main DB may already hold checkpointed pages that never
+                    // appeared in the captured WAL tail.
+                    let mut res = capture_from_open_file(&held.file, prev_state, limits);
+                    res.chain_reset = res.chain_reset || prev_state.valid;
                     self.held = None;
                     return res;
                 }
