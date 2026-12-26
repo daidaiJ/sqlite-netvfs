@@ -232,7 +232,7 @@ impl Publisher {
 
         let need_resync = !self.initial_resync_done
             || self.resync_pending
-            || (res.chain_reset && prev_state.valid);
+            || ((res.chain_reset || res.unlinked) && prev_state.valid);
         let mut resync_out: Option<ResyncOutcome> = None;
         if need_resync {
             let outcome = match self.local_db_path.clone() {
@@ -261,13 +261,14 @@ impl Publisher {
             }
         }
 
-        let gap_without_new_header = res.chain_reset
-            && prev_state.valid
-            && res.commits == 0
-            && res.state.valid
-            && res.state.salt_hex == prev_state.salt_hex
-            && res.state.magic == prev_state.magic
-            && res.state.page_size == prev_state.page_size;
+        let gap_without_new_header = prev_state.valid
+            && (res.unlinked
+                || (res.chain_reset
+                    && res.commits == 0
+                    && res.state.valid
+                    && res.state.salt_hex == prev_state.salt_hex
+                    && res.state.magic == prev_state.magic
+                    && res.state.page_size == prev_state.page_size));
         self.wal_state = if gap_without_new_header {
             WalCaptureState::empty()
         } else {

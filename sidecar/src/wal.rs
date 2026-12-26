@@ -151,6 +151,10 @@ pub struct WalCaptureResult {
     pub commits: u64,
     pub frames: u64,
     pub chain_reset: bool,
+    /// The WAL path was unlinked while this capture drained committed frames
+    /// from the still-open inode. The main DB may already hold checkpointed
+    /// pages that need a ReSync even when no new WAL header appeared.
+    pub unlinked: bool,
     pub wal_size: u64,
 }
 
@@ -162,6 +166,7 @@ fn empty_result(state: WalCaptureState, chain_reset: bool, wal_size: u64) -> Wal
         commits: 0,
         frames: 0,
         chain_reset,
+        unlinked: false,
         wal_size,
     }
 }
@@ -393,6 +398,7 @@ fn capture_from_open_file(
         commits,
         frames: consumed_frames,
         chain_reset,
+        unlinked: false,
         wal_size: size,
     })
 }
@@ -481,13 +487,10 @@ impl WalFollower {
                 Err(_) => {
                     // The WAL was unlinked. Drain what is left of the opened
                     // inode, then drop it so the next call opens the path.
-                    // The path disappearance is a chain reset too: the local
-                    // main DB may already hold checkpointed pages that never
-                    // appeared in the captured WAL tail.
                     let res = capture_from_open_file(&held.file, prev_state, limits);
                     self.held = None;
                     return res.map(|mut r| {
-                        r.chain_reset = r.chain_reset || prev_state.valid;
+                        r.unlinked = true;
                         r
                     });
                 }
