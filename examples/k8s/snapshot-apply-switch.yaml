@@ -8,14 +8,21 @@
 #   fastLocalPath=true (shutdownSignals defaults to true).
 # Native mode: change the same Deployment template back to the native SQLite
 #   code path with the same replicas/Recreate settings, then apply it.
-# Before starting native mode, verify the handoff from an init container or a
-# one-shot Job:
+# Before switching back to native, run a one-shot preflight Job (for example
+# examples/k8s/native-switch-handoff-check.mjs) that calls:
 #   assertCleanSnapshotApplyHandoff({
 #     durableDir: "/pvc/state/.snapshot-apply",
 #     durableDbPath: "../state.db",
 #   })
 # It rejects pending patches, an active lease, SQLite sidecar files, or a
-# snapshot whose content identity differs from state.json.
+# snapshot whose content identity differs from state.json. Do not keep it as
+# an unconditional initContainer on a long-lived native Deployment: native
+# writes change the snapshot content identity and may leave -journal/-wal
+# sidecars, so later native Pod restarts would fail the same check.
+#
+# WebSocket e2e helpers for this template: native-switch-ws-app.mjs runs the
+# native or SnapshotApply database behind a JSON WebSocket endpoint, and
+# native-switch-ws-probe.mjs drives chat.send/chat.history across switches.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

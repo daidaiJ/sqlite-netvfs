@@ -771,6 +771,27 @@ Rust 验证：Ubuntu 24.04（rustc 1.98.0）51/51、MSRV 1.71.0 + vendored 依�
 
 Rust 验证：Ubuntu 24.04（rustc 1.98.0）61/61、Windows（rustc 1.94.0）50/50。新增 `sidecar/tests/gate.rs`（7）与 `sidecar/tests/dynamic_agents.rs`（2），覆盖零库/零写入、未读 WAL 超窗与 flush 恢复、staged 停滞、多库聚合、stale WAL 尾帧与复用帧槽、fence、ping/live 锁隔离，以及动态 subagent 库发现/缺失本地恢复和仅嵌套 codex-home 场景。归档：[`../../examples/openclaw-migration/results/openclaw-sidecar-gate-k3s-20261225.json`](../../examples/openclaw-migration/results/openclaw-sidecar-gate-k3s-20261225.json)；清单：[`../../examples/openclaw-migration/k8s/openclaw-sidecar-gate.yaml`](../../examples/openclaw-migration/k8s/openclaw-sidecar-gate.yaml)。范围：未管理全局 `state/openclaw.sqlite`；未覆盖持续模型 turn 负载、SIGKILL/宽限期到期、掉电与多副本写入；运行后已删除 lab Pod 与测试状态。
 
+## 23. k3s 上原生裸库 ↔ SnapshotApply 部署切换的 WebSocket 端到端验证（2026-12-26）
+
+**范围与集成修复。** 将原生迁移提交 `ec53578`（快照内容身份校验、`durableDbPath` 接管、handoff 辅助函数、`shutdownSignals`）与 `7efe09f`（SIGTERM/租约竞争测试稳定化）合并到 `main` 后，在 k3s 实验环境验证。合并暴露出与 §20.2 发布 worker 的集成缺口：`snapshot-publisher-worker.ts` 写 `state.json` 时未带新的 `snapshot` 身份，且 `applyWorkerSync()` 会把内存状态中的身份丢掉，导致干净关闭写出的对齐标记在下次打开时被判 `durable state identity missing`，跳过恢复测试失败。现已让 worker 通过 `snapshotIdentityForPath()` 计算身份（跨 flush 复用 page-1 头缓存）并写入 `state.json`，async/sync 两条 `applyWorkerSync()` 在收到 worker 状态更新后按持久化 `state.json` 刷新 `state.snapshot`。
+
+在 k3s Pod `openclaw-quarantine-lab`（Node `v24.22.2`、SQLite `3.53.4`）中的驱动验证：`node --test test/*.test.ts` 共 **81 tests / 77 pass / 0 fail / 4 skipped**（需要原生 `.so` 的用例），21,041 ms；`snapshot-apply.test.ts` 13/13、`snapshot-apply-sync.test.ts` 19/19；`npm run typecheck` 通过。
+
+**WebSocket 端到端环境。** 单副本 `strategy.type: Recreate` 的 Deployment（`native-switch-ws-lab`，`k3s-103`，镜像 `agentteams-harness-openclaw:v1.2.8`，PVC `sqlite-dsvfs-pvc` 以 NFSv4.2 挂载到 `/pvc`，本地热副本用 `emptyDir` 挂 `/hot`）运行一个带 JSON WebSocket 接口的合成 Node 24 应用（ClusterIP Service：`ws://native-switch-ws-lab.sqlite-dsvfs-lab.svc.cluster.local:18820`）。`MODE=native` 用 `node:sqlite` 直接打开 `/pvc/native-switch-20261226/state/state.db`（`journal_mode=PERSIST`、`synchronous=FULL`）；`MODE=snapshot-apply` 使用 `openOpenClawSnapshotApplyDatabaseSync("/hot/state.db", "/pvc/.../state/.snapshot-apply", { durableDbPath: "../state.db", fastLocalPath: true, shutdownSignals: true })`。探针通过 WebSocket 调用 `health`、`chat.send`、`chat.history`。可复用脚本：`examples/k8s/native-switch-ws-app.mjs`、`native-switch-ws-probe.mjs`、`native-switch-handoff-check.mjs`。
+
+| 步骤 | 操作与观察 |
+|---|---|
+| 1. 原生基线 | 原生 Deployment 就绪；WS 探针 `native-1` 通过（`health.mode=native`，1 条消息）；原生在 20,480 B 的 `state.db` 旁留下 21,032 B `state.db-journal` |
+| 2. 切到 SnapshotApply | 对同一 Deployment 应用 `MODE=snapshot-apply`，Pod `...-dkq8q` 被替换为 `...-cpz5c`；应用接管 `state.db`，删除 `state.db-journal`，写出 `seq=0` 且带 `snapshot` 身份（`dev/ino/size/mtime_ns/ctime_ns/change_counter/header_sha256`）的 `state.json`，从 durable 恢复 20,480 B（`restoreInfo.source=durable`、`patches=0`）；WS 探针 `snapshot-apply-1` 返回 `["native-1","snapshot-apply-1"]`，state `seq=1` |
+| 3. 活跃租约拦截 | 在 SnapshotApply Pod 持有租约期间运行 `native-switch-handoff-check.mjs`，返回 `ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF`（`lease_active=true`） |
+| 4. 切回原生 | 旧 SnapshotApply Pod 经默认 SIGTERM 处理器干净退出（冲刷 patch、释放租约、写对齐标记）；原生模式 initContainer handoff 校验返回 `ok=true`（`clean SnapshotApply handoff state`、`lease_active=false`、无 durable sidecar）；新 Pod `...-rhx89` 启动，WS 探针 `native-2` 返回 3 条消息（`["native-1","snapshot-apply-1","native-2"]`） |
+| 5. 原生写入后重新接管 | 原生 Pod `...-ph764` 留下 21,032 B `state.db-journal`；再次切回 SnapshotApply 后 Pod `...-nkjs2` 刷新快照身份（`change_counter` 3→4、新 `header_sha256`）；WS 探针 `snapshot-apply-2` 返回全部 4 条消息，`seq=2`，清理后仅保留 `patch-00000002.dsp` |
+| 6. 再次干净切换 | 原生 initContainer 校验通过（`seq=2`）；WS 探针 `native-3` 返回 5 条消息（`["native-1","snapshot-apply-1","native-2","snapshot-apply-2","native-3"]`）；最终 `PRAGMA integrity_check=ok`、5 行 |
+| 7. 副本负向校验 | 在 PVC 的状态副本上：干净副本通过；伪造 pending patch 被拒（`1 pending patch(es) with seq > 2`）；原生改动后的快照被拒（`durable snapshot content differs from the identity recorded in state.json`）；缺少身份被拒（`ERR_DURABLE_SNAPSHOT_IDENTITY_MISSING`）；存在 pending patch 且快照被原生改动时打开 SnapshotApply 抛 `ERR_DURABLE_SNAPSHOT_MODIFIED` |
+| 8. 原生 Pod 重启发现 | 原生写入后再删除原生 Pod，长期无条件运行的 initContainer handoff 校验失败（`Init:CrashLoopBackOff`）：原因为 PERSIST 留下的 `durable snapshot has SQLite sidecar files (-wal/-shm/-journal)`；且原生写入后的内容身份与 `state.json` 不一致（步骤 7 已证）。重新应用 SnapshotApply 可接管 5 条消息并刷新身份，之后切回原生 initContainer 再次通过（探针 `10-final-native-clean-handoff.json`）。`docs/migration-runbook.md`、`docs/zh-CN/migration-runbook.md` 与 `examples/k8s/snapshot-apply-switch.yaml` 已改为在切换前用一次性 Job/preflight 执行校验，不再建议长期原生 Deployment 使用无条件 initContainer |
+
+范围：验证对象是真实 k3s Recreate Deployment 生命周期与 NFSv4.2 PVC 上的合成 Node 24 WebSocket 应用（非真实 OpenClaw Gateway；真实 Gateway 内嵌 SnapshotApply 仍受 §18.3 多句柄限制）。本轮未做 SIGKILL/崩溃注入；崩溃恢复与身份冲突由 81 项驱动测试及 PVC 副本负向校验覆盖。归档：[`../examples/k8s/results/native-switch-ws-k3s-20261226.json`](../examples/k8s/results/native-switch-ws-k3s-20261226.json)。
+
 ## 限制
 
 - 真实 NFSv4.2 回环实验（§1–§11）使用同主机 Docker 容器；覆盖内核 NFS 服务端/客户端与真实协议路径，但没有物理网络 RTT、服务端重启或网络分区。

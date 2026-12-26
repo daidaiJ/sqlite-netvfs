@@ -1,0 +1,951 @@
+{
+  "generatedAt": "2026-12-26T03:50:00Z",
+  "feature": "Native bare DB <-> SnapshotApply deployment switch (durableDbPath adoption, snapshot content identity, handoff check, shutdownSignals)",
+  "source": {
+    "absorbedCommits": [
+      "ec53578 fix(snapshot-apply): harden native handoff with snapshot identity checks",
+      "7efe09f test(snapshot-apply): stabilize SIGTERM exit wait and lease takeover race"
+    ],
+    "integrationFix": "snapshot-publisher-worker.ts now writes state.json snapshot identity via snapshotIdentityForPath; worker state sync refreshes SnapshotApply state.snapshot from persisted state.json",
+    "driverArtifacts": {
+      "/pvc/native-switch-20261226/pkg/dist/index.js": "06145f8e3cb2bcb07054fdb841a0e70a12c7e608822c75264114fe4e1e10e123",
+      "/pvc/native-switch-20261226/pkg/dist/deltastream/snapshot-publisher-worker.js": "e338a96ba8652fa6fe239ac8a295d39f613c575e7a30aa2f3acbc9209216b088",
+      "/pvc/native-switch-20261226/pkg/dist/deltastream/snapshot-apply.js": "4dac20a4be807f70adac99264216d96439c3f71628e0fef86dce6df7f51e7c92",
+      "/pvc/native-switch-20261226/pkg/dist/deltastream/snapshot-apply-sync.js": "531c3c245e4ef17afdf5bfd0860a2c7df75e869290faeedb71222086bcac5b32"
+    },
+    "harnessArtifacts": {
+      "examples/k8s/native-switch-ws-app.mjs": "9ca718f884df8442dc922e627d3cb7d6c45bbbc884e5e7085e09dafe48074a92",
+      "examples/k8s/native-switch-ws-probe.mjs": "d01837e3360981a2193eabee4f042233a4618b2dc9c0efc2e6f8dc5d95128f4d",
+      "examples/k8s/native-switch-handoff-check.mjs": "e5142f963fb011de9f524f8d0bc5deb00b8dd5b5379f28a73e5e3ee85f27c70a"
+    }
+  },
+  "environment": {
+    "k3sVersion": "v1.30.5+k3s1",
+    "nodes": {
+      "control-plane": "extvdiadmin-vmware-virtual-platform 10.254.254.105 Ubuntu 24.04.2",
+      "worker": "k3s-103 10.254.254.103 CentOS Stream 9"
+    },
+    "namespace": "sqlite-dsvfs-lab",
+    "scheduledNode": "k3s-103",
+    "podImage": "higress-registry.cn-hangzhou.cr.aliyuncs.com/agentteams/agentteams-harness-openclaw:v1.2.8",
+    "application": "Node v24.22.2, SQLite 3.53.4, WebSocket JSON RPC (health/chat.send/chat.history) over ClusterIP Service, Recreate single-replica Deployment",
+    "pvc": "sqlite-dsvfs-pvc (RWX, Bound to sqlite-dsvfs-pv)",
+    "pvcMount": "10.254.254.105:/ on /pvc type nfs4 rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,hard,proto=tcp,timeo=600,retrans=2,sec=sys,clientaddr=10.254.254.103,local_lock=none,addr=10.254.254.105",
+    "statePaths": {
+      "nativeDb": "/pvc/native-switch-20261226/state/state.db",
+      "snapshotApplyDir": "/pvc/native-switch-20261226/state/.snapshot-apply",
+      "localHotDb": "/hot/state.db",
+      "wsService": "ws://native-switch-ws-lab.sqlite-dsvfs-lab.svc.cluster.local:18820"
+    }
+  },
+  "driverVerification": {
+    "typecheck": "npm run typecheck clean",
+    "linuxPodSuite": {
+      "total": 81,
+      "pass": 77,
+      "fail": 0,
+      "skipped": 4,
+      "duration_ms": 21041.63,
+      "note": "4 skipped tests require native netvfs/shardvfs .so"
+    },
+    "snapshotApplyTests": {
+      "test/snapshot-apply.test.ts": "13/13 pass",
+      "test/snapshot-apply-sync.test.ts": "19/19 pass"
+    }
+  },
+  "deploymentSwitch": {
+    "strategy": {
+      "replicas": 1,
+      "type": "Recreate",
+      "initContainerHandoffCheck": "ran in native mode during clean switches"
+    },
+    "wsProbes": [
+      {
+        "label": "setup-01-native-initial",
+        "generatedAt": "2026-12-26T03:38:40.029Z",
+        "ok": true,
+        "pod": "native-switch-ws-lab-7c447bf47b-dkq8q",
+        "mode": "native",
+        "node": "v24.22.2",
+        "sqliteVersion": "3.53.4",
+        "journalMode": "persist",
+        "messageCount": 0,
+        "restoreInfo": null,
+        "state": null,
+        "leasePresent": false,
+        "durableSidecars": [
+          {
+            "suffix": "-wal",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-shm",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-journal",
+            "exists": true,
+            "size": 4616
+          }
+        ],
+        "alignmentMarker": false,
+        "send": {
+          "idempotencyKey": "native-1",
+          "messageSeq": 1,
+          "duplicate": false,
+          "message": "native-1"
+        },
+        "bodies": [
+          "native-1"
+        ],
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "health.mode",
+            "ok": true,
+            "expected": "native",
+            "actual": "native"
+          },
+          {
+            "name": "chat.send.ok",
+            "ok": true,
+            "expected": "messageSeq>0",
+            "actual": 1
+          },
+          {
+            "name": "chat.history.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "chat.history.bodies",
+            "ok": true,
+            "expected": [
+              "native-1"
+            ],
+            "actual": [
+              "native-1"
+            ]
+          }
+        ],
+        "elapsedMs": {
+          "connectionAndHealth": 4.4,
+          "send": 3.9,
+          "history": 1.6
+        }
+      },
+      {
+        "label": "02-switch-to-snapshot-apply",
+        "generatedAt": "2026-12-26T03:39:29.354Z",
+        "ok": true,
+        "pod": "native-switch-ws-lab-7dddb8f6d4-cpz5c",
+        "mode": "snapshot-apply",
+        "node": "v24.22.2",
+        "sqliteVersion": "3.53.4",
+        "journalMode": "wal",
+        "messageCount": 1,
+        "restoreInfo": {
+          "mode": "snapshot-apply",
+          "source": "durable",
+          "bytes": 20480,
+          "patches": 0,
+          "recovered_patches": 0,
+          "recovered_pages": 0,
+          "recovered_bytes": 0,
+          "elapsed_ms": 7.9145659999999936,
+          "local_identity_preserved": false
+        },
+        "state": {
+          "seq": 0,
+          "db_size": 20480,
+          "page_size": 4096,
+          "updated_at": "2026-12-26T03:39:22.283Z",
+          "snapshot": {
+            "dev": "1048810",
+            "ino": "3283406",
+            "size": 20480,
+            "mtime_ns": "1798256320024352182",
+            "ctime_ns": "1798256320024352182",
+            "change_counter": 3,
+            "header_sha256": "68dc6bdfc00dd63b066a90b00be4fc097433d34d948bc98aa205b0bc7188d5db"
+          }
+        },
+        "leasePresent": true,
+        "durableSidecars": [
+          {
+            "suffix": "-wal",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-shm",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-journal",
+            "exists": false,
+            "size": 0
+          }
+        ],
+        "alignmentMarker": false,
+        "send": {
+          "idempotencyKey": "snapshot-apply-1",
+          "messageSeq": 2,
+          "duplicate": false,
+          "message": "snapshot-apply-1"
+        },
+        "bodies": [
+          "native-1",
+          "snapshot-apply-1"
+        ],
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "health.mode",
+            "ok": true,
+            "expected": "snapshot-apply",
+            "actual": "snapshot-apply"
+          },
+          {
+            "name": "health.restoreInfo.source",
+            "ok": true,
+            "expected": "durable",
+            "actual": "durable"
+          },
+          {
+            "name": "health.state.snapshot",
+            "ok": true,
+            "expected": "identity object",
+            "actual": {
+              "dev": "1048810",
+              "ino": "3283406",
+              "size": 20480,
+              "mtime_ns": "1798256320024352182",
+              "ctime_ns": "1798256320024352182",
+              "change_counter": 3,
+              "header_sha256": "68dc6bdfc00dd63b066a90b00be4fc097433d34d948bc98aa205b0bc7188d5db"
+            }
+          },
+          {
+            "name": "chat.send.ok",
+            "ok": true,
+            "expected": "messageSeq>0",
+            "actual": 2
+          },
+          {
+            "name": "chat.history.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "chat.history.bodies",
+            "ok": true,
+            "expected": [
+              "native-1",
+              "snapshot-apply-1"
+            ],
+            "actual": [
+              "native-1",
+              "snapshot-apply-1"
+            ]
+          }
+        ],
+        "elapsedMs": {
+          "connectionAndHealth": 4.5,
+          "send": 11.9,
+          "history": 1
+        }
+      },
+      {
+        "label": "04-switch-back-to-native",
+        "generatedAt": "2026-12-26T03:40:23.946Z",
+        "ok": true,
+        "pod": "native-switch-ws-lab-7c447bf47b-rhx89",
+        "mode": "native",
+        "node": "v24.22.2",
+        "sqliteVersion": "3.53.4",
+        "journalMode": "persist",
+        "messageCount": 2,
+        "restoreInfo": null,
+        "state": null,
+        "leasePresent": false,
+        "durableSidecars": [
+          {
+            "suffix": "-wal",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-shm",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-journal",
+            "exists": false,
+            "size": 0
+          }
+        ],
+        "alignmentMarker": false,
+        "send": {
+          "idempotencyKey": "native-2",
+          "messageSeq": 3,
+          "duplicate": false,
+          "message": "native-2"
+        },
+        "bodies": [
+          "native-1",
+          "snapshot-apply-1",
+          "native-2"
+        ],
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "health.mode",
+            "ok": true,
+            "expected": "native",
+            "actual": "native"
+          },
+          {
+            "name": "chat.send.ok",
+            "ok": true,
+            "expected": "messageSeq>0",
+            "actual": 3
+          },
+          {
+            "name": "chat.history.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "chat.history.bodies",
+            "ok": true,
+            "expected": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2"
+            ],
+            "actual": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2"
+            ]
+          }
+        ],
+        "elapsedMs": {
+          "connectionAndHealth": 4.5,
+          "send": 4.6,
+          "history": 1.8
+        }
+      },
+      {
+        "label": "05-reattach-snapshot-apply",
+        "generatedAt": "2026-12-26T03:41:04.074Z",
+        "ok": true,
+        "pod": "native-switch-ws-lab-7dddb8f6d4-nkjs2",
+        "mode": "snapshot-apply",
+        "node": "v24.22.2",
+        "sqliteVersion": "3.53.4",
+        "journalMode": "wal",
+        "messageCount": 3,
+        "restoreInfo": {
+          "mode": "snapshot-apply",
+          "source": "durable",
+          "bytes": 20480,
+          "patches": 1,
+          "recovered_patches": 0,
+          "recovered_pages": 0,
+          "recovered_bytes": 0,
+          "elapsed_ms": 10.358621999999997,
+          "local_identity_preserved": false
+        },
+        "state": {
+          "seq": 1,
+          "db_size": 20480,
+          "page_size": 4096,
+          "updated_at": "2026-12-26T03:40:56.510Z",
+          "snapshot": {
+            "dev": "1048810",
+            "ino": "3283406",
+            "size": 20480,
+            "mtime_ns": "1798256423941407143",
+            "ctime_ns": "1798256423941407143",
+            "change_counter": 4,
+            "header_sha256": "a099f8ca35dce39358e31b5504629017b8484e1e3d8d81db9e56f6d514f3ac21"
+          }
+        },
+        "leasePresent": true,
+        "durableSidecars": [
+          {
+            "suffix": "-wal",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-shm",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-journal",
+            "exists": false,
+            "size": 0
+          }
+        ],
+        "alignmentMarker": false,
+        "send": {
+          "idempotencyKey": "snapshot-apply-2",
+          "messageSeq": 4,
+          "duplicate": false,
+          "message": "snapshot-apply-2"
+        },
+        "bodies": [
+          "native-1",
+          "snapshot-apply-1",
+          "native-2",
+          "snapshot-apply-2"
+        ],
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "health.mode",
+            "ok": true,
+            "expected": "snapshot-apply",
+            "actual": "snapshot-apply"
+          },
+          {
+            "name": "health.restoreInfo.source",
+            "ok": true,
+            "expected": "durable",
+            "actual": "durable"
+          },
+          {
+            "name": "health.state.snapshot",
+            "ok": true,
+            "expected": "identity object",
+            "actual": {
+              "dev": "1048810",
+              "ino": "3283406",
+              "size": 20480,
+              "mtime_ns": "1798256423941407143",
+              "ctime_ns": "1798256423941407143",
+              "change_counter": 4,
+              "header_sha256": "a099f8ca35dce39358e31b5504629017b8484e1e3d8d81db9e56f6d514f3ac21"
+            }
+          },
+          {
+            "name": "health.state.seq>=1",
+            "ok": true,
+            "expected": ">=1",
+            "actual": 1
+          },
+          {
+            "name": "chat.send.ok",
+            "ok": true,
+            "expected": "messageSeq>0",
+            "actual": 4
+          },
+          {
+            "name": "chat.history.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "chat.history.bodies",
+            "ok": true,
+            "expected": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2",
+              "snapshot-apply-2"
+            ],
+            "actual": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2",
+              "snapshot-apply-2"
+            ]
+          }
+        ],
+        "elapsedMs": {
+          "connectionAndHealth": 4.4,
+          "send": 12.5,
+          "history": 1.2
+        }
+      },
+      {
+        "label": "06-switch-back-to-native-final",
+        "generatedAt": "2026-12-26T03:41:57.277Z",
+        "ok": true,
+        "pod": "native-switch-ws-lab-7c447bf47b-ph764",
+        "mode": "native",
+        "node": "v24.22.2",
+        "sqliteVersion": "3.53.4",
+        "journalMode": "persist",
+        "messageCount": 4,
+        "restoreInfo": null,
+        "state": null,
+        "leasePresent": false,
+        "durableSidecars": [
+          {
+            "suffix": "-wal",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-shm",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-journal",
+            "exists": false,
+            "size": 0
+          }
+        ],
+        "alignmentMarker": false,
+        "send": {
+          "idempotencyKey": "native-3",
+          "messageSeq": 5,
+          "duplicate": false,
+          "message": "native-3"
+        },
+        "bodies": [
+          "native-1",
+          "snapshot-apply-1",
+          "native-2",
+          "snapshot-apply-2",
+          "native-3"
+        ],
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "health.mode",
+            "ok": true,
+            "expected": "native",
+            "actual": "native"
+          },
+          {
+            "name": "chat.send.ok",
+            "ok": true,
+            "expected": "messageSeq>0",
+            "actual": 5
+          },
+          {
+            "name": "chat.history.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "chat.history.bodies",
+            "ok": true,
+            "expected": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2",
+              "snapshot-apply-2",
+              "native-3"
+            ],
+            "actual": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2",
+              "snapshot-apply-2",
+              "native-3"
+            ]
+          }
+        ],
+        "elapsedMs": {
+          "connectionAndHealth": 3,
+          "send": 3.5,
+          "history": 1.6
+        }
+      },
+      {
+        "label": "09-recover-native-writes-via-snapshot-apply",
+        "generatedAt": "2026-12-26T03:43:52.421Z",
+        "ok": true,
+        "pod": "native-switch-ws-lab-7dddb8f6d4-5pw48",
+        "mode": "snapshot-apply",
+        "node": "v24.22.2",
+        "sqliteVersion": "3.53.4",
+        "journalMode": "wal",
+        "messageCount": 5,
+        "restoreInfo": {
+          "mode": "snapshot-apply",
+          "source": "durable",
+          "bytes": 20480,
+          "patches": 1,
+          "recovered_patches": 0,
+          "recovered_pages": 0,
+          "recovered_bytes": 0,
+          "elapsed_ms": 8.874561999999997,
+          "local_identity_preserved": false
+        },
+        "state": {
+          "seq": 2,
+          "db_size": 20480,
+          "page_size": 4096,
+          "updated_at": "2026-12-26T03:43:50.984Z",
+          "snapshot": {
+            "dev": "1048810",
+            "ino": "3283406",
+            "size": 20480,
+            "mtime_ns": "1798256517274252799",
+            "ctime_ns": "1798256517274252799",
+            "change_counter": 5,
+            "header_sha256": "16144d16c967cab4cd6bf0682b218c67c3c40265973918d17d2b81f29c39133f"
+          }
+        },
+        "leasePresent": true,
+        "durableSidecars": [
+          {
+            "suffix": "-wal",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-shm",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-journal",
+            "exists": false,
+            "size": 0
+          }
+        ],
+        "alignmentMarker": false,
+        "send": null,
+        "bodies": [
+          "native-1",
+          "snapshot-apply-1",
+          "native-2",
+          "snapshot-apply-2",
+          "native-3"
+        ],
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "health.mode",
+            "ok": true,
+            "expected": "snapshot-apply",
+            "actual": "snapshot-apply"
+          },
+          {
+            "name": "health.restoreInfo.source",
+            "ok": true,
+            "expected": "durable",
+            "actual": "durable"
+          },
+          {
+            "name": "health.state.snapshot",
+            "ok": true,
+            "expected": "identity object",
+            "actual": {
+              "dev": "1048810",
+              "ino": "3283406",
+              "size": 20480,
+              "mtime_ns": "1798256517274252799",
+              "ctime_ns": "1798256517274252799",
+              "change_counter": 5,
+              "header_sha256": "16144d16c967cab4cd6bf0682b218c67c3c40265973918d17d2b81f29c39133f"
+            }
+          },
+          {
+            "name": "health.state.seq>=2",
+            "ok": true,
+            "expected": ">=2",
+            "actual": 2
+          },
+          {
+            "name": "chat.history.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "chat.history.bodies",
+            "ok": true,
+            "expected": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2",
+              "snapshot-apply-2",
+              "native-3"
+            ],
+            "actual": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2",
+              "snapshot-apply-2",
+              "native-3"
+            ]
+          }
+        ],
+        "elapsedMs": {
+          "connectionAndHealth": 3.9,
+          "send": null,
+          "history": 1.1
+        }
+      },
+      {
+        "label": "10-final-native-clean-handoff",
+        "generatedAt": "2026-12-26T03:44:32.605Z",
+        "ok": true,
+        "pod": "native-switch-ws-lab-7c447bf47b-fbgr2",
+        "mode": "native",
+        "node": "v24.22.2",
+        "sqliteVersion": "3.53.4",
+        "journalMode": "persist",
+        "messageCount": 5,
+        "restoreInfo": null,
+        "state": null,
+        "leasePresent": false,
+        "durableSidecars": [
+          {
+            "suffix": "-wal",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-shm",
+            "exists": false,
+            "size": 0
+          },
+          {
+            "suffix": "-journal",
+            "exists": false,
+            "size": 0
+          }
+        ],
+        "alignmentMarker": false,
+        "send": null,
+        "bodies": [
+          "native-1",
+          "snapshot-apply-1",
+          "native-2",
+          "snapshot-apply-2",
+          "native-3"
+        ],
+        "checks": [
+          {
+            "name": "health.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "health.mode",
+            "ok": true,
+            "expected": "native",
+            "actual": "native"
+          },
+          {
+            "name": "chat.history.ok",
+            "ok": true,
+            "expected": true,
+            "actual": true
+          },
+          {
+            "name": "chat.history.bodies",
+            "ok": true,
+            "expected": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2",
+              "snapshot-apply-2",
+              "native-3"
+            ],
+            "actual": [
+              "native-1",
+              "snapshot-apply-1",
+              "native-2",
+              "snapshot-apply-2",
+              "native-3"
+            ]
+          }
+        ],
+        "elapsedMs": {
+          "connectionAndHealth": 3.8,
+          "send": null,
+          "history": 1.2
+        }
+      }
+    ],
+    "nativeAdoption": {
+      "nativeInitialJournalSidecar": {
+        "file": "state.db-journal",
+        "bytes": 21032
+      },
+      "afterSnapshotApplyOpen": "state.db-journal removed; state.json seq=0 with snapshot identity; restoreInfo.source=durable bytes=20480; patches=0",
+      "secondNativeWritesAndReattach": "state.db-journal (21032 B) present before second switch; state.json identity refreshed (change_counter 3->4, header_sha256 updated); seq stayed 1 then first write advanced seq 2"
+    },
+    "cleanHandoff": {
+      "activeLeaseRejected": {
+        "ok": false,
+        "code": "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF",
+        "message": "unclean SnapshotApply handoff: SnapshotApply lease is still active; stop the sidecar before switching to native",
+        "lease_active": true
+      },
+      "afterSigterm": {
+        "owner_json": "absent",
+        "pending_patches": 0,
+        "durable_sidecars": "none",
+        "state_json_seq": 2
+      },
+      "initContainerResult": {
+        "ok": true,
+        "reason": "clean SnapshotApply handoff state",
+        "cleanup_after_switch": "no state.db-wal/-shm/-journal"
+      }
+    },
+    "negativeHandoffCopyChecks": {
+      "cleanCopyHandoff": {
+        "ok": true,
+        "reason": "clean SnapshotApply handoff state",
+        "pending_patches": 0,
+        "state": {
+          "seq": 2,
+          "db_size": 20480,
+          "page_size": 4096,
+          "updated_at": "2026-12-26T03:42:28.343Z",
+          "snapshot": {
+            "dev": "1048810",
+            "ino": "3283425",
+            "size": 20480,
+            "mtime_ns": "1798256548340369399",
+            "ctime_ns": "1798256548340369399",
+            "change_counter": 5,
+            "header_sha256": "16144d16c967cab4cd6bf0682b218c67c3c40265973918d17d2b81f29c39133f"
+          }
+        },
+        "snapshot_identity": {
+          "dev": "1048810",
+          "ino": "3283425",
+          "size": 20480,
+          "mtime_ns": "1798256548340369399",
+          "ctime_ns": "1798256548340369399",
+          "change_counter": 5,
+          "header_sha256": "16144d16c967cab4cd6bf0682b218c67c3c40265973918d17d2b81f29c39133f"
+        },
+        "lease_active": false
+      },
+      "pendingPatch": {
+        "ok": false,
+        "code": "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF",
+        "reason": "1 pending patch(es) with seq > 2; start SnapshotApply to replay them before switching to native",
+        "pending_patches": 1
+      },
+      "contentDrift": {
+        "ok": false,
+        "code": "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF",
+        "reason": "durable snapshot content differs from the identity recorded in state.json; refusing native handoff",
+        "pending_patches": 0
+      },
+      "identityMissing": {
+        "ok": false,
+        "code": "ERR_DURABLE_SNAPSHOT_IDENTITY_MISSING",
+        "reason": "state.json seq 2 has no snapshot identity; cannot verify durable snapshot consistency",
+        "pending_patches": 0
+      },
+      "modifiedWithPending": {
+        "openError": {
+          "code": "ERR_DURABLE_SNAPSHOT_MODIFIED",
+          "message": "durable snapshot /pvc/native-switch-20261226/negative/state/state.db changed since state.json seq 2 was published while 1 patch(es) are pending; refusing to replay patches over external modifications"
+        },
+        "handoff": {
+          "ok": false,
+          "code": "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF",
+          "reason": "1 pending patch(es) with seq > 2; start SnapshotApply to replay them before switching to native",
+          "pending_patches": 1
+        }
+      }
+    },
+    "finalState": {
+      "dbBytes": 20480,
+      "integrityCheck": "ok",
+      "messageCount": 5,
+      "bodies": [
+        "native-1",
+        "snapshot-apply-1",
+        "native-2",
+        "snapshot-apply-2",
+        "native-3"
+      ],
+      "stateJson": {
+        "seq": 2,
+        "db_size": 20480,
+        "page_size": 4096,
+        "updated_at": "2026-12-26T03:43:50.984Z",
+        "snapshot": {
+          "dev": "1048810",
+          "ino": "3283406",
+          "size": 20480,
+          "mtime_ns": "1798256517274252799",
+          "ctime_ns": "1798256517274252799",
+          "change_counter": 5,
+          "header_sha256": "16144d16c967cab4cd6bf0682b218c67c3c40265973918d17d2b81f29c39133f"
+        }
+      }
+    }
+  },
+  "observationNativeRestart": {
+    "summary": "An unconditional native-mode initContainer running assertCleanSnapshotApplyHandoff blocks later native Pod restarts after the native app has written state.db.",
+    "evidence": {
+      "blockedPod": "native-switch-ws-lab-7c447bf47b-r2tkb",
+      "status": "Init:CrashLoopBackOff",
+      "initError": {
+        "code": "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF",
+        "message": "unclean SnapshotApply handoff: durable snapshot has SQLite sidecar files (-wal/-shm/-journal)",
+        "reason": "durable snapshot has SQLite sidecar files (-wal/-shm/-journal)"
+      },
+      "copyCheckContentDrift": {
+        "ok": false,
+        "code": "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF",
+        "reason": "durable snapshot content differs from the identity recorded in state.json; refusing native handoff",
+        "pending_patches": 0
+      },
+      "recovery": "Applying snapshot-apply mode re-adopted the native-written state.db (5 messages intact, identity refreshed), then switching back to native passed the clean handoff check (probe 10)."
+    },
+    "guidanceChange": "Run assertCleanSnapshotApplyHandoff()/native-switch-handoff-check.mjs as a one-shot pre-switch Job/preflight; do not keep it as a permanent initContainer on a long-lived native Deployment (docs/migration-runbook.md, docs/zh-CN/migration-runbook.md, examples/k8s/snapshot-apply-switch.yaml updated)."
+  }
+}
