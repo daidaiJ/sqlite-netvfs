@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -739,6 +740,91 @@ test("SnapshotApply refuses pending patch replay after a native write changes th
     open(path.join(dir, "hot-3", "state.db")),
     (e: any) => e?.code === "ERR_DURABLE_SNAPSHOT_IDENTITY_MISSING" && e?.pending_patches === 1,
   );
+  removeDir(dir);
+});
+
+test("SnapshotApply refuses pending patch replay after an identity-neutral native WAL commit leaves a sidecar", async () => {
+  const dir = tempDir("nv-snap-pending-wal-");
+  const durableDir = path.join(dir, "pvc-state");
+  const patchesDir = path.join(durableDir, "patches");
+  const statePath = path.join(durableDir, "state.json");
+  const durableDb = path.join(durableDir, "state.db");
+  fs.mkdirSync(durableDir, { recursive: true });
+  const open = (hotPath: string) =>
+    openSnapshotApplyDatabase({
+      localPath: hotPath,
+      durableDir,
+      durableDbPath: "state.db",
+      fastLocalPath: true,
+      leaseTtlMs: 300000,
+      leaseWaitMs: 0,
+      autoStart: false,
+      runtimeOps: false,
+      metrics: false,
+    });
+
+  let db = await open(path.join(dir, "hot-1", "state.db"));
+  try {
+    await db.write((tx: any) => {
+      tx.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+      tx.run("INSERT INTO t(id, v) VALUES(1, ?)", "a".repeat(3000));
+    });
+    await db.flush();
+  } finally {
+    await db.close();
+  }
+  db = await open(path.join(dir, "hot-2", "state.db"));
+  try {
+    await db.write((tx: any) => tx.run("INSERT INTO t(id, v) VALUES(2, ?)", "c".repeat(3000)));
+    await db.flush();
+  } finally {
+    await db.close();
+  }
+
+  const patches = listPatchFiles(patchesDir);
+  assert.equal(patches.length, 1);
+  const pending = path.join(patchesDir, `patch-${String(patches[0].seq + 1).padStart(8, "0")}.dsp`);
+  fs.copyFileSync(patches[0].file, pending);
+
+  const recorded = JSON.parse(fs.readFileSync(statePath, "utf8")).snapshot;
+  const beforeNative = readSnapshotFileIdentity(durableDb);
+  assert.equal(beforeNative.size, recorded.size);
+  assert.equal(beforeNative.change_counter, recorded.change_counter);
+  assert.equal(beforeNative.header_sha256, recorded.header_sha256);
+
+  // The durable DB is already in WAL mode. A killed native writer commits an
+  // update to existing pages, leaving the main DB size, change counter and
+  // header unchanged; only state.db-wal/-shm sidecars carry the commit.
+  const childScript = path.join(dir, "native-wal-child.cjs");
+  fs.writeFileSync(
+    childScript,
+    `const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(process.argv[2]);
+db.exec("PRAGMA wal_autocheckpoint=0;");
+db.prepare("UPDATE t SET v = ? WHERE id = 1").run(${JSON.stringify("b".repeat(3000))});
+process.kill(process.pid, "SIGKILL");
+`,
+  );
+  spawnSync(process.execPath, [childScript, durableDb], { encoding: "utf8" });
+  assert.equal(fs.existsSync(`${durableDb}-wal`), true, "killed native writer leaves a non-empty WAL");
+  assert.ok(fs.statSync(`${durableDb}-wal`).size > 0);
+  const afterNative = readSnapshotFileIdentity(durableDb);
+  assert.equal(afterNative.size, beforeNative.size, "native WAL commit does not grow the main DB");
+  assert.equal(afterNative.change_counter, beforeNative.change_counter, "main DB change counter stays unchanged");
+  assert.equal(afterNative.header_sha256, beforeNative.header_sha256, "main DB header stays unchanged");
+
+  await assert.rejects(
+    open(path.join(dir, "hot-3", "state.db")),
+    (e: any) => e?.code === "ERR_DURABLE_SNAPSHOT_MODIFIED" && e?.pending_patches === 1,
+  );
+  const check = new DatabaseSync(durableDb, { readOnly: true });
+  try {
+    const row = check.prepare("SELECT v FROM t WHERE id = 1").get() as any;
+    assert.equal(row.v, "b".repeat(3000), "native WAL commit is preserved and not overwritten by the pending patch");
+  } finally {
+    check.close();
+  }
+  assert.equal(fs.existsSync(pending), true, "pending patch remains for manual recovery");
   removeDir(dir);
 });
 
