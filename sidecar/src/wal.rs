@@ -228,7 +228,7 @@ pub fn capture_wal_changes(
     match File::open(wal_path) {
         Ok(file) => capture_from_open_file(&file, prev_state, limits),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Ok(empty_result(prev_state.clone(), false, 0))
+            Ok(empty_result(prev_state.clone(), prev_state.valid, 0))
         }
         Err(e) => Err(format!("open {}: {}", wal_path.display(), e)),
     }
@@ -244,7 +244,7 @@ fn capture_from_open_file(
         .map_err(|e| format!("stat WAL: {}", e))?
         .len();
     if size < WAL_HDR {
-        return Ok(empty_result(prev_state.clone(), false, size));
+        return Ok(empty_result(prev_state.clone(), prev_state.valid, size));
     }
     let mut cursor = file;
     let mut hdr_buf = [0u8; WAL_HDR as usize];
@@ -500,7 +500,7 @@ impl WalFollower {
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(empty_result(prev_state.clone(), false, 0));
+                    return Ok(empty_result(prev_state.clone(), prev_state.valid, 0));
                 }
                 Err(e) => return Err(format!("open {}: {}", self.path.display(), e)),
             }
