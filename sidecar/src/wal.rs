@@ -484,10 +484,12 @@ impl WalFollower {
                     // The path disappearance is a chain reset too: the local
                     // main DB may already hold checkpointed pages that never
                     // appeared in the captured WAL tail.
-                    let mut res = capture_from_open_file(&held.file, prev_state, limits);
-                    res.chain_reset = res.chain_reset || prev_state.valid;
+                    let res = capture_from_open_file(&held.file, prev_state, limits);
                     self.held = None;
-                    return res;
+                    return res.map(|mut r| {
+                        r.chain_reset = r.chain_reset || prev_state.valid;
+                        r
+                    });
                 }
             }
         }
