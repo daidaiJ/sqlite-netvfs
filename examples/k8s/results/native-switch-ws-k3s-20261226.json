@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-26T03:50:00Z",
+  "generatedAt": "2026-12-26T04:05:00Z",
   "feature": "Native bare DB <-> SnapshotApply deployment switch (durableDbPath adoption, snapshot content identity, handoff check, shutdownSignals)",
   "source": {
     "absorbedCommits": [
@@ -11,7 +11,8 @@
       "/pvc/native-switch-20261226/pkg/dist/index.js": "06145f8e3cb2bcb07054fdb841a0e70a12c7e608822c75264114fe4e1e10e123",
       "/pvc/native-switch-20261226/pkg/dist/deltastream/snapshot-publisher-worker.js": "e338a96ba8652fa6fe239ac8a295d39f613c575e7a30aa2f3acbc9209216b088",
       "/pvc/native-switch-20261226/pkg/dist/deltastream/snapshot-apply.js": "4dac20a4be807f70adac99264216d96439c3f71628e0fef86dce6df7f51e7c92",
-      "/pvc/native-switch-20261226/pkg/dist/deltastream/snapshot-apply-sync.js": "531c3c245e4ef17afdf5bfd0860a2c7df75e869290faeedb71222086bcac5b32"
+      "/pvc/native-switch-20261226/pkg/dist/deltastream/snapshot-apply-sync.js": "531c3c245e4ef17afdf5bfd0860a2c7df75e869290faeedb71222086bcac5b32",
+      "netvfs.so": "6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991"
     },
     "harnessArtifacts": {
       "examples/k8s/native-switch-ws-app.mjs": "9ca718f884df8442dc922e627d3cb7d6c45bbbc884e5e7085e09dafe48074a92",
@@ -41,12 +42,38 @@
   "driverVerification": {
     "typecheck": "npm run typecheck clean",
     "linuxPodSuite": {
-      "total": 81,
-      "pass": 77,
-      "fail": 0,
-      "skipped": 4,
-      "duration_ms": 21041.63,
-      "note": "4 skipped tests require native netvfs/shardvfs .so"
+      "withoutNetvfsSo": {
+        "total": 81,
+        "pass": 77,
+        "fail": 0,
+        "skipped": 4,
+        "duration_ms": 21041.63,
+        "note": "4 skipped tests require native netvfs/shardvfs .so (NETVFS_SO/SHARDVFS_SO unset)"
+      },
+      "withNetvfsSo": {
+        "total": 81,
+        "pass": 80,
+        "fail": 0,
+        "skipped": 1,
+        "duration_ms": 21101.3,
+        "netvfsSo": "/pvc/nv-tests-20261226/netvfs.so",
+        "netvfsSoSha256": "6dda4664430be5157f9d8073512c8e1b6e5e8c2e50a5d3c4221ca736d30ac991",
+        "netvfsTestsPassed": [
+          "inline netvfs integration loads the VFS extension and exposes counters",
+          "netvfs inline group=1 can be enabled through the TS driver",
+          "netvfs journal_cache answers cold PERSIST journal probes without hitting the VFS"
+        ],
+        "skippedTest": "sharded mode against the compiled shardvfs extension",
+        "skippedReason": "SHARDVFS_SO not set; the shardvfs C VFS (shardvfs.c/shardvfs.so) is design-only and not implemented in this repository"
+      },
+      "localWindows": {
+        "total": 81,
+        "pass": 77,
+        "fail": 0,
+        "skipped": 4,
+        "duration_ms": 70296.41,
+        "note": "Windows cannot load the Linux x86_64 netvfs.so; same 3 netvfs tests plus the shardvfs test skip"
+      }
     },
     "snapshotApplyTests": {
       "test/snapshot-apply.test.ts": "13/13 pass",
