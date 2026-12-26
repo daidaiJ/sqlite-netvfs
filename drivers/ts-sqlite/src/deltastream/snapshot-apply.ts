@@ -1953,7 +1953,20 @@ export class SnapshotApplyDatabase {
       const delta = res.counterDeltas[key] ?? 0;
       if (delta) this.statsCounter[key] += delta;
     }
-    if (res.state) this.state = res.state;
+    if (res.state) {
+      let nextState = res.state;
+      if (!nextState.snapshot) {
+        try {
+          const persisted = readValidSnapshotApplyState(this.statePath);
+          if (persisted?.snapshot && persisted.seq === nextState.seq) {
+            nextState = { ...nextState, snapshot: persisted.snapshot };
+          }
+        } catch {
+          // identity refresh is best effort
+        }
+      }
+      this.state = nextState;
+    }
     if (res.usage) this.usage = res.usage;
     this.backpressured = res.backpressured;
     this.workerNeedCheckpoint = res.needCheckpoint;

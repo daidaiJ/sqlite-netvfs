@@ -15,7 +15,12 @@ import { workerData } from "node:worker_threads";
 import type { MessagePort } from "node:worker_threads";
 
 import { atomicWriteFile, verifyFence } from "./durable.ts";
-import type { SnapshotApplyState } from "./snapshot-apply.ts";
+import {
+  snapshotHeaderIdentityFromBytes,
+  snapshotIdentityForPath,
+  type SnapshotApplyState,
+  type SnapshotHeaderIdentity,
+} from "./snapshot-apply.ts";
 import {
   applyPagesToSnapshot,
   estimatePatchBytes,
@@ -111,6 +116,9 @@ const {
 } = data;
 
 let state: SnapshotApplyState = { ...data.state };
+let snapshotHeader: SnapshotHeaderIdentity | null = state.snapshot
+  ? { change_counter: state.snapshot.change_counter, header_sha256: state.snapshot.header_sha256 }
+  : null;
 let walState: WalCaptureState = emptyWalState();
 let stagedPages: Map<number, Buffer> = new Map();
 let stagedCommits = 0;
@@ -295,11 +303,21 @@ function flushPatch(): boolean {
   const applyBytes = applyPagesToSnapshot(snapshotPath, dbSize, pages, pageSize);
   const applyMs = performance.now() - tApply;
   Atomics.add(nums, SP_CNT_SNAPSHOT_APPLY_BYTES, BigInt(applyBytes));
+  const page1 = pages.get(1);
+  if (page1 && page1.length >= 100) {
+    snapshotHeader = snapshotHeaderIdentityFromBytes(page1);
+  }
+  const identity = snapshotIdentityForPath(snapshotPath, snapshotHeader ?? undefined);
+  snapshotHeader = {
+    change_counter: identity.change_counter,
+    header_sha256: identity.header_sha256,
+  };
   const nextState: SnapshotApplyState = {
     seq,
     db_size: dbSize,
     page_size: pageSize,
     updated_at: new Date().toISOString(),
+    snapshot: identity,
   };
   const stateText = JSON.stringify(nextState, null, 2) + "\n";
   const tState = performance.now();
