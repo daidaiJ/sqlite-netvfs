@@ -1,0 +1,1453 @@
+{
+  "test": "openclaw-real-image-native-handoff-e2e",
+  "generatedAt": "2026-12-26T05:30:32.362Z",
+  "runId": "my3zdo2y-2455b4",
+  "ok": true,
+  "environment": {
+    "platform": "linux",
+    "arch": "x64",
+    "release": "6.17.0-14-generic",
+    "hostname": "d37828859187",
+    "container": true,
+    "containerInit": true,
+    "hostLabel": "ubuntu-docker-29.6.1",
+    "node": "v24.22.2",
+    "nodeSqlite": "3.53.4",
+    "imageLabel": "sqlite-netvfs-openclaw-lab:e2e-20261226",
+    "imageId": "sha256:0ba3b5d3d2e86d84e6f91ad245ada88b397b3ae3b1abd70ba4c10dbb8a9f5713",
+    "baseImage": "higress-registry.cn-hangzhou.cr.aliyuncs.com/agentteams/agentteams-harness-openclaw:v1.2.8@sha256:19253e45689e16a36eaa5ca7d1baf672da96feae02d9c7aa9d700c22bda531a3",
+    "driverEntry": "/opt/nv/driver/dist/index.js",
+    "driverVersion": "0.2.7",
+    "openclaw": "OpenClaw 2026.10.9 (8b18b55)",
+    "workDir": "/work/run",
+    "port": 18835
+  },
+  "markers": {
+    "baseline": "nv-handoff-baseline-my3zdo2y-2455b4",
+    "probe": "nv-handoff-probe-my3zdo2y-2455b4",
+    "bypass": "nv-handoff-bypass-my3zdo2y-2455b4",
+    "final": "nv-handoff-final-my3zdo2y-2455b4"
+  },
+  "checks": [
+    {
+      "phase": "1_native_baseline",
+      "name": "OpenClaw Gateway reached [gateway] ready",
+      "ok": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "phase": "1_native_baseline",
+      "name": "native Gateway stopped by SIGTERM without forced kill",
+      "ok": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "phase": "1_native_baseline",
+      "name": "agent database exists after baseline chat",
+      "ok": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "phase": "1_native_baseline",
+      "name": "baseline message persisted in durable agent DB",
+      "ok": true,
+      "expected": ">=1",
+      "actual": {
+        "totalEvents": 3,
+        "baseline": 1
+      }
+    },
+    {
+      "phase": "1_native_baseline",
+      "name": "baseline durable DB integrity_check",
+      "ok": true,
+      "expected": "ok",
+      "actual": "ok"
+    },
+    {
+      "phase": "1_native_baseline",
+      "name": "clean baseline shutdown leaves no non-empty WAL sidecar",
+      "ok": true,
+      "expected": "absent or empty",
+      "actual": {
+        "exists": true,
+        "size": 0
+      }
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "takeover opened without error",
+      "ok": true,
+      "expected": null,
+      "actual": null
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "takeover restored from durable bare DB",
+      "ok": true,
+      "expected": "durable",
+      "actual": "durable"
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "takeover adopted state at seq 0",
+      "ok": true,
+      "expected": 0,
+      "actual": 0
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "probe row inserted and committed",
+      "ok": true,
+      "expected": 1,
+      "actual": 1
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "durable integrity_check after flush",
+      "ok": true,
+      "expected": "ok",
+      "actual": "ok"
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "flush advanced state seq",
+      "ok": true,
+      "expected": ">=1",
+      "actual": 1
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "latest applied patch retained",
+      "ok": true,
+      "expected": 1,
+      "actual": 1
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "state.json snapshot identity matches durable DB after close",
+      "ok": true,
+      "expected": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "actual": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      }
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "SnapshotApply close wrote no durable sidecars",
+      "ok": true,
+      "expected": "all absent",
+      "actual": {
+        "wal": {
+          "exists": false,
+          "size": 0
+        },
+        "shm": {
+          "exists": false,
+          "size": 0
+        },
+        "journal": {
+          "exists": false,
+          "size": 0
+        }
+      }
+    },
+    {
+      "phase": "2_snapshot_apply_takeover",
+      "name": "pending patch copied ahead of state seq",
+      "ok": true,
+      "expected": 2,
+      "actual": 2
+    },
+    {
+      "phase": "3_native_bypass_wal_commit",
+      "name": "bypass Gateway reached [gateway] ready",
+      "ok": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "phase": "3_native_bypass_wal_commit",
+      "name": "chat.history shows baseline + bypass messages",
+      "ok": true,
+      "expected": [
+        "nv-handoff-baseline-my3zdo2y-2455b4",
+        "nv-handoff-bypass-my3zdo2y-2455b4"
+      ],
+      "actual": [
+        {
+          "role": "user",
+          "content": "nv-handoff-baseline-my3zdo2y-2455b4",
+          "timestamp": 1798263048836
+        },
+        {
+          "role": "custom",
+          "content": "Your request couldn't be completed: unexpected status 403 Forbidden: Country, region, or territory not supported, url: https://api.openai.com/v1/responses, cf-ray: a6fdb2a6ab977eb1-HKG",
+          "timestamp": 1798263072129
+        },
+        {
+          "role": "user",
+          "content": "nv-handoff-bypass-my3zdo2y-2455b4",
+          "timestamp": 1798263092257
+        }
+      ]
+    },
+    {
+      "phase": "3_native_bypass_wal_commit",
+      "name": "bypass Gateway was SIGKILLed",
+      "ok": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "phase": "3_native_bypass_wal_commit",
+      "name": "main DB size/change counter/header stay unchanged across native bypass",
+      "ok": true,
+      "expected": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "actual": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      }
+    },
+    {
+      "phase": "3_native_bypass_wal_commit",
+      "name": "bypass chat leaves the main DB file untouched (mtime/ctime unchanged from ready to kill)",
+      "ok": true,
+      "expected": {
+        "mtime_ns": "1798263085228553451",
+        "ctime_ns": "1798263085228553451"
+      },
+      "actual": {
+        "mtime_ns": "1798263085228553451",
+        "ctime_ns": "1798263085228553451"
+      }
+    },
+    {
+      "phase": "3_native_bypass_wal_commit",
+      "name": "killed native writer leaves a non-empty WAL sidecar",
+      "ok": true,
+      "expected": true,
+      "actual": {
+        "exists": true,
+        "size": 251352
+      }
+    },
+    {
+      "phase": "3_native_bypass_wal_commit",
+      "name": "WAL contains committed native frames",
+      "ok": true,
+      "expected": ">=1 commit frame",
+      "actual": {
+        "size": 251352,
+        "header": {
+          "magic": "0x377f0682",
+          "pageSize": 4096,
+          "checkpointSeq": 0
+        },
+        "frames": 61,
+        "commitFrames": 5,
+        "maxDbSize": 171,
+        "frameBytesScanned": 251352
+      }
+    },
+    {
+      "phase": "3_native_bypass_wal_commit",
+      "name": "copy of main DB + WAL preserves bypass, baseline and probe row",
+      "ok": true,
+      "expected": "integrity ok and all markers present",
+      "actual": {
+        "integrity": "ok",
+        "copiedSidecars": [
+          "-wal",
+          "-shm"
+        ],
+        "transcript": {
+          "totalEvents": 4,
+          "baseline": 1,
+          "bypass": 1
+        },
+        "probes": {
+          "nv-handoff-probe-my3zdo2y-2455b4": 1
+        }
+      }
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "open threw",
+      "ok": true,
+      "expected": true,
+      "actual": {
+        "name": "Error",
+        "code": "ERR_DURABLE_SNAPSHOT_MODIFIED",
+        "pending_patches": 1,
+        "message": "durable snapshot /work/run/durable-state/agents/main/agent/openclaw-agent.sqlite changed since state.json seq 1 was published while 1 patch(es) are pending; refusing to replay patches over external modifications",
+        "recorded_identity": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 700416,
+          "mtime_ns": "1798263073087326775",
+          "ctime_ns": "1798263073087326775",
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        },
+        "current_identity": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 700416,
+          "mtime_ns": "1798263096917771777",
+          "ctime_ns": "1798263096917771777",
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        }
+      }
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "pending patch with identity-neutral native WAL throws ERR_DURABLE_SNAPSHOT_MODIFIED",
+      "ok": true,
+      "expected": {
+        "code": "ERR_DURABLE_SNAPSHOT_MODIFIED",
+        "pending_patches": 1
+      },
+      "actual": {
+        "code": "ERR_DURABLE_SNAPSHOT_MODIFIED",
+        "pending_patches": 1
+      }
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "error recorded identity equals pre-native state snapshot",
+      "ok": true,
+      "expected": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "actual": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      }
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "error current identity equals post-recovery durable DB",
+      "ok": true,
+      "expected": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "actual": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      }
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "failed open did not create a new local hot DB",
+      "ok": true,
+      "expected": false,
+      "actual": false
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "recovery removed all durable sidecars",
+      "ok": true,
+      "expected": "all absent",
+      "actual": {
+        "wal": {
+          "exists": false,
+          "size": 0
+        },
+        "shm": {
+          "exists": false,
+          "size": 0
+        },
+        "journal": {
+          "exists": false,
+          "size": 0
+        }
+      }
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "recovery wrote the native WAL commit into the main DB (stat/content identity changed)",
+      "ok": true,
+      "expected": {
+        "mtime_ns": "1798263085228553451",
+        "ctime_ns": "1798263085228553451",
+        "core": {
+          "size": 700416,
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        }
+      },
+      "actual": {
+        "mtime_ns": "1798263096917771777",
+        "ctime_ns": "1798263096917771777",
+        "core": {
+          "size": 700416,
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        }
+      }
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "pending patch remains untouched after rejection",
+      "ok": true,
+      "expected": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7",
+      "actual": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7"
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "state.json untouched after rejection",
+      "ok": true,
+      "expected": "fef1caddb8a32db079a5daf0374ac2c3ba13762f41b5de85824a8867cc7e1879",
+      "actual": "fef1caddb8a32db079a5daf0374ac2c3ba13762f41b5de85824a8867cc7e1879"
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "pending patch still counted ahead of state seq",
+      "ok": true,
+      "expected": 1,
+      "actual": 1
+    },
+    {
+      "phase": "4_snapshot_apply_pending_patch_rejected",
+      "name": "durable DB integrity and all markers preserved after recovery",
+      "ok": true,
+      "expected": "integrity ok and all markers present",
+      "actual": {
+        "integrity": "ok",
+        "copiedSidecars": [],
+        "transcript": {
+          "totalEvents": 4,
+          "baseline": 1,
+          "bypass": 1
+        },
+        "probes": {
+          "nv-handoff-probe-my3zdo2y-2455b4": 1
+        }
+      }
+    },
+    {
+      "phase": "5_reconcile_native_identity_without_pending",
+      "name": "reconcile open succeeded without pending patch",
+      "ok": true,
+      "expected": null,
+      "actual": null
+    },
+    {
+      "phase": "5_reconcile_native_identity_without_pending",
+      "name": "reconcile restored from durable DB",
+      "ok": true,
+      "expected": "durable",
+      "actual": "durable"
+    },
+    {
+      "phase": "5_reconcile_native_identity_without_pending",
+      "name": "reconcile replayed no pending patches",
+      "ok": true,
+      "expected": 0,
+      "actual": 0
+    },
+    {
+      "phase": "5_reconcile_native_identity_without_pending",
+      "name": "state seq did not advance",
+      "ok": true,
+      "expected": 1,
+      "actual": 1
+    },
+    {
+      "phase": "5_reconcile_native_identity_without_pending",
+      "name": "state.json snapshot refreshed to native-changed durable identity",
+      "ok": true,
+      "expected": {
+        "core": {
+          "size": 700416,
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        },
+        "matchesRecovered": true
+      },
+      "actual": {
+        "core": {
+          "size": 700416,
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        },
+        "matchesRecovered": true
+      }
+    },
+    {
+      "phase": "5_reconcile_native_identity_without_pending",
+      "name": "state.json stat identity refreshed after native WAL recovery",
+      "ok": true,
+      "expected": {
+        "mtime_ns": "1798263073087326775",
+        "ctime_ns": "1798263073087326775"
+      },
+      "actual": {
+        "mtime_ns": "1798263096917771777",
+        "ctime_ns": "1798263096917771777"
+      }
+    },
+    {
+      "phase": "5_reconcile_native_identity_without_pending",
+      "name": "restored local DB keeps baseline, bypass and probe row",
+      "ok": true,
+      "expected": "integrity ok and all markers present",
+      "actual": {
+        "integrity": "ok",
+        "transcript": {
+          "totalEvents": 4,
+          "baseline": 1,
+          "bypass": 1
+        },
+        "probeCount": 1
+      }
+    },
+    {
+      "phase": "5_reconcile_native_identity_without_pending",
+      "name": "state.json still matches durable DB after clean close",
+      "ok": true,
+      "expected": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "actual": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      }
+    },
+    {
+      "phase": "5_reconcile_native_identity_without_pending",
+      "name": "pending patch remains quarantined outside patches dir",
+      "ok": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "final native Gateway reached [gateway] ready",
+      "ok": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "chat.history after reconcile shows baseline + bypass before final write",
+      "ok": true,
+      "expected": [
+        "nv-handoff-baseline-my3zdo2y-2455b4",
+        "nv-handoff-bypass-my3zdo2y-2455b4"
+      ],
+      "actual": [
+        {
+          "role": "user",
+          "content": "nv-handoff-baseline-my3zdo2y-2455b4",
+          "timestamp": 1798263048836
+        },
+        {
+          "role": "custom",
+          "content": "Your request couldn't be completed: unexpected status 403 Forbidden: Country, region, or territory not supported, url: https://api.openai.com/v1/responses, cf-ray: a6fdb2a6ab977eb1-HKG",
+          "timestamp": 1798263072129
+        },
+        {
+          "role": "user",
+          "content": "nv-handoff-bypass-my3zdo2y-2455b4",
+          "timestamp": 1798263092257
+        }
+      ]
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "chat.history shows baseline + bypass + final after final write",
+      "ok": true,
+      "expected": [
+        "nv-handoff-baseline-my3zdo2y-2455b4",
+        "nv-handoff-bypass-my3zdo2y-2455b4",
+        "nv-handoff-final-my3zdo2y-2455b4"
+      ],
+      "actual": [
+        {
+          "role": "user",
+          "content": "nv-handoff-baseline-my3zdo2y-2455b4",
+          "timestamp": 1798263048836
+        },
+        {
+          "role": "custom",
+          "content": "Your request couldn't be completed: unexpected status 403 Forbidden: Country, region, or territory not supported, url: https://api.openai.com/v1/responses, cf-ray: a6fdb2a6ab977eb1-HKG",
+          "timestamp": 1798263072129
+        },
+        {
+          "role": "user",
+          "content": "nv-handoff-bypass-my3zdo2y-2455b4",
+          "timestamp": 1798263092257
+        },
+        {
+          "role": "user",
+          "content": "[System] Your previous turn was interrupted while OpenClaw was waiting on tool/model work. This can happen after a Gateway restart or a tool execution timeout. Treat tool results marked interrupted, m",
+          "timestamp": 1798263117436
+        },
+        {
+          "role": "custom",
+          "content": "Your request couldn't be completed: unexpected status 403 Forbidden: Country, region, or territory not supported, url: https://api.openai.com/v1/responses, cf-ray: a6fdb435d84ae300-HKG",
+          "timestamp": 1798263135966
+        },
+        {
+          "role": "user",
+          "content": "nv-handoff-final-my3zdo2y-2455b4",
+          "timestamp": 1798263117747
+        }
+      ]
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "final native Gateway stopped by SIGTERM without forced kill",
+      "ok": true,
+      "expected": true,
+      "actual": true
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "final clean shutdown leaves no non-empty WAL sidecar",
+      "ok": true,
+      "expected": "absent or empty",
+      "actual": {
+        "exists": true,
+        "size": 0
+      }
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "final durable DB integrity_check",
+      "ok": true,
+      "expected": "ok",
+      "actual": "ok"
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "final durable DB keeps baseline, bypass, final and probe row",
+      "ok": true,
+      "expected": "all markers >= 1",
+      "actual": {
+        "transcript": {
+          "totalEvents": 7,
+          "baseline": 2,
+          "bypass": 2,
+          "final": 1
+        },
+        "probes": {
+          "nv-handoff-probe-my3zdo2y-2455b4": 1
+        }
+      }
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "state seq unchanged by native restart",
+      "ok": true,
+      "expected": 1,
+      "actual": 1
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "state snapshot unchanged by native restart",
+      "ok": true,
+      "expected": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "actual": {
+        "size": 700416,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      }
+    },
+    {
+      "phase": "6_native_restart_after_reconcile",
+      "name": "quarantined pending patch still exists at end",
+      "ok": true,
+      "expected": true,
+      "actual": true
+    }
+  ],
+  "steps": {
+    "1_native_baseline": {
+      "ready": {
+        "readyMs": 13513,
+        "readyLine": "2026-12-26T05:30:45.827+00:00 [gateway] ready"
+      },
+      "chat": {
+        "send": {
+          "attempts": 1,
+          "elapsedMs": 3042,
+          "response": {
+            "status": "started",
+            "runId": "nv-e2e-baseline-ad49d7b8"
+          }
+        },
+        "history": {
+          "attempts": 3,
+          "elapsedMs": 5944,
+          "history": {
+            "sessionKey": "agent:main:main",
+            "sessionId": "d0619797-9148-4576-9fec-d6bfdca27b5f",
+            "totalMessages": 1,
+            "messages": [
+              {
+                "role": "user",
+                "content": "nv-handoff-baseline-my3zdo2y-2455b4",
+                "timestamp": 1798263048836
+              }
+            ]
+          }
+        }
+      },
+      "shutdown": {
+        "requestedSignal": "SIGTERM",
+        "elapsedMs": 17919,
+        "graceful": true,
+        "forcedKill": false,
+        "timedOut": false,
+        "exit": {
+          "code": 0,
+          "signal": null,
+          "atMs": 40421
+        }
+      },
+      "sidecars": {
+        "wal": {
+          "exists": true,
+          "size": 0
+        },
+        "shm": {
+          "exists": true,
+          "size": 32768
+        },
+        "journal": {
+          "exists": false,
+          "size": 0
+        }
+      },
+      "durableDb": {
+        "exists": true,
+        "identity": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 696320,
+          "mtime_ns": "1798263072182309882",
+          "ctime_ns": "1798263072182309882",
+          "page_size": 4096,
+          "write_version": 2,
+          "read_version": 2,
+          "change_counter": 4,
+          "header_sha256": "b95f060096c7c93da346d69d32021e2f670a9a3610a3c9a13277a73a7d1d2cb0"
+        },
+        "copyInspect": {
+          "integrity": "ok",
+          "copiedSidecars": [
+            "-wal",
+            "-shm"
+          ],
+          "transcript": {
+            "totalEvents": 3,
+            "baseline": 1
+          },
+          "probes": null
+        }
+      }
+    },
+    "2_snapshot_apply_takeover": {
+      "localPath": "/work/run/hot/phase2-takeover/agents/main/agent/openclaw-agent.sqlite",
+      "open": {
+        "restoreInfo": {
+          "mode": "snapshot-apply",
+          "source": "durable",
+          "bytes": 696320,
+          "patches": 0,
+          "recovered_patches": 0,
+          "recovered_pages": 0,
+          "recovered_bytes": 0,
+          "elapsed_ms": 13.436203999997815,
+          "local_identity_preserved": false
+        },
+        "state": {
+          "seq": 0,
+          "db_size": 696320,
+          "page_size": 4096,
+          "updated_at": "2026-12-26T05:31:12.971Z",
+          "snapshot": {
+            "dev": "2050",
+            "ino": "2887287",
+            "size": 696320,
+            "mtime_ns": "1798263072182309882",
+            "ctime_ns": "1798263072182309882",
+            "change_counter": 4,
+            "header_sha256": "b95f060096c7c93da346d69d32021e2f670a9a3610a3c9a13277a73a7d1d2cb0"
+          }
+        },
+        "adoptIdentity": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 696320,
+          "mtime_ns": "1798263072182309882",
+          "ctime_ns": "1798263072182309882",
+          "page_size": 4096,
+          "write_version": 2,
+          "read_version": 2,
+          "change_counter": 4,
+          "header_sha256": "b95f060096c7c93da346d69d32021e2f670a9a3610a3c9a13277a73a7d1d2cb0"
+        },
+        "openError": null
+      },
+      "write": {
+        "marker": "nv-handoff-probe-my3zdo2y-2455b4",
+        "insertChanges": 1,
+        "probeCountWhileOpen": 1,
+        "integrityWhileOpen": "ok",
+        "stateAfterFlush": {
+          "seq": 1,
+          "db_size": 700416,
+          "page_size": 4096,
+          "updated_at": "2026-12-26T05:31:13.091Z",
+          "snapshot": {
+            "dev": "2050",
+            "ino": "2887287",
+            "size": 700416,
+            "mtime_ns": "1798263073087326775",
+            "ctime_ns": "1798263073087326775",
+            "change_counter": 5,
+            "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+          }
+        }
+      },
+      "close": {
+        "closeError": null,
+        "state": {
+          "seq": 1,
+          "db_size": 700416,
+          "page_size": 4096,
+          "updated_at": "2026-12-26T05:31:13.091Z",
+          "snapshot": {
+            "dev": "2050",
+            "ino": "2887287",
+            "size": 700416,
+            "mtime_ns": "1798263073087326775",
+            "ctime_ns": "1798263073087326775",
+            "change_counter": 5,
+            "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+          }
+        },
+        "durableIdentity": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 700416,
+          "mtime_ns": "1798263073087326775",
+          "ctime_ns": "1798263073087326775",
+          "page_size": 4096,
+          "write_version": 2,
+          "read_version": 2,
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        },
+        "sidecars": {
+          "wal": {
+            "exists": false,
+            "size": 0
+          },
+          "shm": {
+            "exists": false,
+            "size": 0
+          },
+          "journal": {
+            "exists": false,
+            "size": 0
+          }
+        }
+      },
+      "patchesAfterClose": [
+        {
+          "seq": 1,
+          "name": "patch-00000001.dsp",
+          "file": "/work/run/durable-state/.snapshot-apply/patches/patch-00000001.dsp",
+          "bytes": 20536,
+          "sha256": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7"
+        }
+      ],
+      "pending": {
+        "seq": 2,
+        "name": "patch-00000002.dsp",
+        "path": "/work/run/durable-state/.snapshot-apply/patches/patch-00000002.dsp",
+        "bytes": 20536,
+        "sha256": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7",
+        "sourcePatch": {
+          "seq": 1,
+          "name": "patch-00000001.dsp",
+          "bytes": 20536,
+          "sha256": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7"
+        }
+      },
+      "statePathSha256": "fef1caddb8a32db079a5daf0374ac2c3ba13762f41b5de85824a8867cc7e1879"
+    },
+    "3_native_bypass_wal_commit": {
+      "ready": {
+        "readyMs": 17337,
+        "readyLine": "2026-12-26T05:31:30.281+00:00 [gateway] ready"
+      },
+      "chat": {
+        "send": {
+          "attempts": 1,
+          "elapsedMs": 4522,
+          "response": {
+            "status": "started",
+            "messageSeq": 2,
+            "runId": "nv-e2e-bypass-c37b8ec3"
+          }
+        },
+        "history": {
+          "attempts": 1,
+          "elapsedMs": 1775,
+          "history": {
+            "sessionKey": "agent:main:main",
+            "sessionId": "d0619797-9148-4576-9fec-d6bfdca27b5f",
+            "totalMessages": 3,
+            "messages": [
+              {
+                "role": "user",
+                "content": "nv-handoff-baseline-my3zdo2y-2455b4",
+                "timestamp": 1798263048836
+              },
+              {
+                "role": "custom",
+                "content": "Your request couldn't be completed: unexpected status 403 Forbidden: Country, region, or territory not supported, url: https://api.openai.com/v1/responses, cf-ray: a6fdb2a6ab977eb1-HKG",
+                "timestamp": 1798263072129
+              },
+              {
+                "role": "user",
+                "content": "nv-handoff-bypass-my3zdo2y-2455b4",
+                "timestamp": 1798263092257
+              }
+            ]
+          }
+        }
+      },
+      "kill": {
+        "signal": "SIGKILL",
+        "elapsedMs": 133,
+        "exited": true,
+        "timedOut": false,
+        "exit": {
+          "code": null,
+          "signal": "SIGKILL",
+          "atMs": 23770
+        }
+      },
+      "identityBeforeNative": {
+        "dev": "2050",
+        "ino": "2887287",
+        "size": 700416,
+        "mtime_ns": "1798263073087326775",
+        "ctime_ns": "1798263073087326775",
+        "page_size": 4096,
+        "write_version": 2,
+        "read_version": 2,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "identityAfterReady": {
+        "dev": "2050",
+        "ino": "2887287",
+        "size": 700416,
+        "mtime_ns": "1798263085228553451",
+        "ctime_ns": "1798263085228553451",
+        "page_size": 4096,
+        "write_version": 2,
+        "read_version": 2,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "identityAfterSend": {
+        "dev": "2050",
+        "ino": "2887287",
+        "size": 700416,
+        "mtime_ns": "1798263085228553451",
+        "ctime_ns": "1798263085228553451",
+        "page_size": 4096,
+        "write_version": 2,
+        "read_version": 2,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "identityAfterKill": {
+        "dev": "2050",
+        "ino": "2887287",
+        "size": 700416,
+        "mtime_ns": "1798263085228553451",
+        "ctime_ns": "1798263085228553451",
+        "page_size": 4096,
+        "write_version": 2,
+        "read_version": 2,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "sidecarsAfterKill": {
+        "wal": {
+          "exists": true,
+          "size": 251352
+        },
+        "shm": {
+          "exists": true,
+          "size": 32768
+        },
+        "journal": {
+          "exists": false,
+          "size": 0
+        }
+      },
+      "walBeforeKill": {
+        "size": 251352,
+        "header": {
+          "magic": "0x377f0682",
+          "pageSize": 4096,
+          "checkpointSeq": 0
+        },
+        "frames": 61,
+        "commitFrames": 5,
+        "maxDbSize": 171,
+        "frameBytesScanned": 251352
+      },
+      "walAfterKill": {
+        "size": 251352,
+        "header": {
+          "magic": "0x377f0682",
+          "pageSize": 4096,
+          "checkpointSeq": 0
+        },
+        "frames": 61,
+        "commitFrames": 5,
+        "maxDbSize": 171,
+        "frameBytesScanned": 251352
+      },
+      "walOnlyCopyInspect": {
+        "integrity": "ok",
+        "copiedSidecars": [
+          "-wal",
+          "-shm"
+        ],
+        "transcript": {
+          "totalEvents": 4,
+          "baseline": 1,
+          "bypass": 1
+        },
+        "probes": {
+          "nv-handoff-probe-my3zdo2y-2455b4": 1
+        }
+      }
+    },
+    "4_snapshot_apply_pending_patch_rejected": {
+      "rejectLocalPath": "/work/run/hot/phase4-reject/agents/main/agent/openclaw-agent.sqlite",
+      "unexpectedOpenState": null,
+      "error": {
+        "name": "Error",
+        "code": "ERR_DURABLE_SNAPSHOT_MODIFIED",
+        "pending_patches": 1,
+        "message": "durable snapshot /work/run/durable-state/agents/main/agent/openclaw-agent.sqlite changed since state.json seq 1 was published while 1 patch(es) are pending; refusing to replay patches over external modifications",
+        "recorded_identity": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 700416,
+          "mtime_ns": "1798263073087326775",
+          "ctime_ns": "1798263073087326775",
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        },
+        "current_identity": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 700416,
+          "mtime_ns": "1798263096917771777",
+          "ctime_ns": "1798263096917771777",
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        }
+      },
+      "stateShaBefore": "fef1caddb8a32db079a5daf0374ac2c3ba13762f41b5de85824a8867cc7e1879",
+      "stateShaAfter": "fef1caddb8a32db079a5daf0374ac2c3ba13762f41b5de85824a8867cc7e1879",
+      "pending": {
+        "exists": true,
+        "shaBefore": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7",
+        "shaAfter": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7",
+        "shaUnchanged": true
+      },
+      "stateAfter": {
+        "seq": 1,
+        "db_size": 700416,
+        "page_size": 4096,
+        "updated_at": "2026-12-26T05:31:13.091Z",
+        "snapshot": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 700416,
+          "mtime_ns": "1798263073087326775",
+          "ctime_ns": "1798263073087326775",
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        }
+      },
+      "patchesAfter": [
+        {
+          "seq": 1,
+          "name": "patch-00000001.dsp",
+          "file": "/work/run/durable-state/.snapshot-apply/patches/patch-00000001.dsp",
+          "bytes": 20536,
+          "sha256": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7"
+        },
+        {
+          "seq": 2,
+          "name": "patch-00000002.dsp",
+          "file": "/work/run/durable-state/.snapshot-apply/patches/patch-00000002.dsp",
+          "bytes": 20536,
+          "sha256": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7"
+        }
+      ],
+      "pendingAheadCount": 1,
+      "durableIdentityAfterRecovery": {
+        "dev": "2050",
+        "ino": "2887287",
+        "size": 700416,
+        "mtime_ns": "1798263096917771777",
+        "ctime_ns": "1798263096917771777",
+        "page_size": 4096,
+        "write_version": 2,
+        "read_version": 2,
+        "change_counter": 5,
+        "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+      },
+      "contentIdentityNeutralAfterCheckpoint": true,
+      "statIdentityChangedByRecovery": true,
+      "sidecarsAfterRecovery": {
+        "wal": {
+          "exists": false,
+          "size": 0
+        },
+        "shm": {
+          "exists": false,
+          "size": 0
+        },
+        "journal": {
+          "exists": false,
+          "size": 0
+        }
+      },
+      "rejectLocalExists": false,
+      "copyInspect": {
+        "integrity": "ok",
+        "copiedSidecars": [],
+        "transcript": {
+          "totalEvents": 4,
+          "baseline": 1,
+          "bypass": 1
+        },
+        "probes": {
+          "nv-handoff-probe-my3zdo2y-2455b4": 1
+        }
+      }
+    },
+    "5_reconcile_native_identity_without_pending": {
+      "localPath": "/work/run/hot/phase5-reconcile/agents/main/agent/openclaw-agent.sqlite",
+      "quarantine": {
+        "quarantinedPath": "/work/run/durable-state/.snapshot-apply/quarantine/patch-00000002.dsp",
+        "exists": true,
+        "sha256": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7"
+      },
+      "stateBefore": {
+        "seq": 1,
+        "db_size": 700416,
+        "page_size": 4096,
+        "updated_at": "2026-12-26T05:31:13.091Z",
+        "snapshot": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 700416,
+          "mtime_ns": "1798263073087326775",
+          "ctime_ns": "1798263073087326775",
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        }
+      },
+      "open": {
+        "restoreInfo": {
+          "mode": "snapshot-apply",
+          "source": "durable",
+          "bytes": 700416,
+          "patches": 1,
+          "recovered_patches": 0,
+          "recovered_pages": 0,
+          "recovered_bytes": 0,
+          "elapsed_ms": 12.600177000000258,
+          "local_identity_preserved": false
+        },
+        "state": {
+          "seq": 1,
+          "db_size": 700416,
+          "page_size": 4096,
+          "updated_at": "2026-12-26T05:31:36.972Z",
+          "snapshot": {
+            "dev": "2050",
+            "ino": "2887287",
+            "size": 700416,
+            "mtime_ns": "1798263096917771777",
+            "ctime_ns": "1798263096917771777",
+            "change_counter": 5,
+            "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+          }
+        },
+        "integrity": "ok",
+        "probeCount": 1,
+        "transcript": {
+          "totalEvents": 4,
+          "baseline": 1,
+          "bypass": 1
+        }
+      },
+      "close": {
+        "closeError": null,
+        "state": {
+          "seq": 1,
+          "db_size": 700416,
+          "page_size": 4096,
+          "updated_at": "2026-12-26T05:31:36.972Z",
+          "snapshot": {
+            "dev": "2050",
+            "ino": "2887287",
+            "size": 700416,
+            "mtime_ns": "1798263096917771777",
+            "ctime_ns": "1798263096917771777",
+            "change_counter": 5,
+            "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+          }
+        },
+        "durableIdentity": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 700416,
+          "mtime_ns": "1798263096917771777",
+          "ctime_ns": "1798263096917771777",
+          "page_size": 4096,
+          "write_version": 2,
+          "read_version": 2,
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        },
+        "patches": [
+          {
+            "seq": 1,
+            "name": "patch-00000001.dsp",
+            "file": "/work/run/durable-state/.snapshot-apply/patches/patch-00000001.dsp",
+            "bytes": 20536,
+            "sha256": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7"
+          }
+        ]
+      },
+      "pendingStillInPatches": false
+    },
+    "6_native_restart_after_reconcile": {
+      "ready": {
+        "readyMs": 15514,
+        "readyLine": "2026-12-26T05:31:52.490+00:00 [gateway] ready"
+      },
+      "historyBeforeSend": {
+        "attempts": 2,
+        "elapsedMs": 3911,
+        "history": {
+          "sessionKey": "agent:main:main",
+          "sessionId": "d0619797-9148-4576-9fec-d6bfdca27b5f",
+          "totalMessages": 3,
+          "messages": [
+            {
+              "role": "user",
+              "content": "nv-handoff-baseline-my3zdo2y-2455b4",
+              "timestamp": 1798263048836
+            },
+            {
+              "role": "custom",
+              "content": "Your request couldn't be completed: unexpected status 403 Forbidden: Country, region, or territory not supported, url: https://api.openai.com/v1/responses, cf-ray: a6fdb2a6ab977eb1-HKG",
+              "timestamp": 1798263072129
+            },
+            {
+              "role": "user",
+              "content": "nv-handoff-bypass-my3zdo2y-2455b4",
+              "timestamp": 1798263092257
+            }
+          ]
+        }
+      },
+      "chat": {
+        "send": {
+          "attempts": 1,
+          "elapsedMs": 2067,
+          "response": {
+            "status": "started",
+            "runId": "nv-e2e-final-8e084b45"
+          }
+        },
+        "history": {
+          "attempts": 10,
+          "elapsedMs": 17802,
+          "history": {
+            "sessionKey": "agent:main:main",
+            "sessionId": "d0619797-9148-4576-9fec-d6bfdca27b5f",
+            "totalMessages": 6,
+            "messages": [
+              {
+                "role": "user",
+                "content": "nv-handoff-baseline-my3zdo2y-2455b4",
+                "timestamp": 1798263048836
+              },
+              {
+                "role": "custom",
+                "content": "Your request couldn't be completed: unexpected status 403 Forbidden: Country, region, or territory not supported, url: https://api.openai.com/v1/responses, cf-ray: a6fdb2a6ab977eb1-HKG",
+                "timestamp": 1798263072129
+              },
+              {
+                "role": "user",
+                "content": "nv-handoff-bypass-my3zdo2y-2455b4",
+                "timestamp": 1798263092257
+              },
+              {
+                "role": "user",
+                "content": "[System] Your previous turn was interrupted while OpenClaw was waiting on tool/model work. This can happen after a Gateway restart or a tool execution timeout. Treat tool results marked interrupted, m",
+                "timestamp": 1798263117436
+              },
+              {
+                "role": "custom",
+                "content": "Your request couldn't be completed: unexpected status 403 Forbidden: Country, region, or territory not supported, url: https://api.openai.com/v1/responses, cf-ray: a6fdb435d84ae300-HKG",
+                "timestamp": 1798263135966
+              },
+              {
+                "role": "user",
+                "content": "nv-handoff-final-my3zdo2y-2455b4",
+                "timestamp": 1798263117747
+              }
+            ]
+          }
+        }
+      },
+      "shutdown": {
+        "requestedSignal": "SIGTERM",
+        "elapsedMs": 758,
+        "graceful": true,
+        "forcedKill": false,
+        "timedOut": false,
+        "exit": {
+          "code": 0,
+          "signal": null,
+          "atMs": 40054
+        }
+      },
+      "sidecars": {
+        "wal": {
+          "exists": true,
+          "size": 0
+        },
+        "shm": {
+          "exists": true,
+          "size": 32768
+        },
+        "journal": {
+          "exists": false,
+          "size": 0
+        }
+      },
+      "durableIdentityAfterFinal": {
+        "dev": "2050",
+        "ino": "2887287",
+        "size": 724992,
+        "mtime_ns": "1798263136494511609",
+        "ctime_ns": "1798263136494511609",
+        "page_size": 4096,
+        "write_version": 2,
+        "read_version": 2,
+        "change_counter": 6,
+        "header_sha256": "b5773c36804949b268083377545f326087eab09572eca48945a5d083021f8460"
+      },
+      "stateAfterFinal": {
+        "seq": 1,
+        "db_size": 700416,
+        "page_size": 4096,
+        "updated_at": "2026-12-26T05:31:36.972Z",
+        "snapshot": {
+          "dev": "2050",
+          "ino": "2887287",
+          "size": 700416,
+          "mtime_ns": "1798263096917771777",
+          "ctime_ns": "1798263096917771777",
+          "change_counter": 5,
+          "header_sha256": "f2e89c67880f137fcc0fdbca4693e021a2603bf975cdb4306bb964d420beddf2"
+        }
+      },
+      "copyInspect": {
+        "integrity": "ok",
+        "copiedSidecars": [
+          "-wal",
+          "-shm"
+        ],
+        "transcript": {
+          "totalEvents": 7,
+          "baseline": 2,
+          "bypass": 2,
+          "final": 1
+        },
+        "probes": {
+          "nv-handoff-probe-my3zdo2y-2455b4": 1
+        }
+      },
+      "patchesAtEnd": [
+        {
+          "seq": 1,
+          "name": "patch-00000001.dsp",
+          "file": "/work/run/durable-state/.snapshot-apply/patches/patch-00000001.dsp",
+          "bytes": 20536,
+          "sha256": "c933e325109f50a61900aa9818ac5a8e2a56e418e934732f256823ef565fd2d7"
+        }
+      ],
+      "quarantinedPatchExists": true
+    }
+  },
+  "paths": {
+    "stateDir": "/work/run/durable-state",
+    "homeDir": "/work/run/home",
+    "durableDir": "/work/run/durable-state/.snapshot-apply",
+    "durableDbPath": "../agents/main/agent/openclaw-agent.sqlite",
+    "durableDb": "/work/run/durable-state/agents/main/agent/openclaw-agent.sqlite",
+    "patchesDir": "/work/run/durable-state/.snapshot-apply/patches",
+    "statePath": "/work/run/durable-state/.snapshot-apply/state.json"
+  },
+  "finishedAt": "2026-12-26T05:32:17.115Z",
+  "summary": {
+    "checks": 54,
+    "passed": 54,
+    "failed": 0
+  }
+}
