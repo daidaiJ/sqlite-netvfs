@@ -5,7 +5,7 @@ sqlite-netvfs SnapshotApply 增量同步的原生发布 sidecar（[`docs/zh-CN/i
 - 应用继续写本地热 SQLite 库（`WAL`，通常放 `emptyDir`）；
 - sidecar 独占租约与 PVC 上的 `durableDir`，tail `<db>-wal`，把增量应用到 `snapshot.db` 并推进 `state.json`；
 - sidecar 在应用运行期间不改动本地热库，应用不需要包装器或 N-API addon；
-- 单库模式用 `--durable-dir/--wal-path`；OpenClaw 多 agent 模式用 `--agents-root/--durable-root`，运行期递归发现新库（含 subagent 动态创建的库），自动 seed、恢复缺失本地库，并对全部受管库聚合出同步门禁；
+- 单库模式用 `--durable-dir/--wal-path`，durable 为空且本地热库存在时启动自动 bootstrap（`--local-db` 可覆盖推导路径）；OpenClaw 多 agent 模式用 `--agents-root/--durable-root`，运行期递归发现新库（含 subagent 动态创建的库），并自动管理全局 `state/openclaw.sqlite`（映射到 `<durable-root>/.state/openclaw.sqlite`；`--state-db` 覆盖、`--no-state-db` 关闭），自动 seed、恢复缺失本地库，并对全部受管库聚合出同步门禁；
 - `--gate-listen` 提供 HTTP `/ready`（200/503）与 `/live`（始终 200），供主容器 readiness 与 sidecar liveness 使用；`ctl ping`/`ctl gate` 不取 publisher 锁。
 
 ## Rust 版本与构建
@@ -20,7 +20,7 @@ sqlite-netvfs SnapshotApply 增量同步的原生发布 sidecar（[`docs/zh-CN/i
 
 ```bash
 cd sidecar
-cargo test                 # Windows 50 项，Linux 61 项（unix socket/SIGTERM 测试仅 cfg(unix)）
+cargo test                 # Windows 55 项，Linux 66 项（unix socket/SIGTERM 测试仅 cfg(unix)）
 cargo build --release      # target/release/netvfs-sidecar
 docker build -t netvfs-sidecar:0.1.0 .   # rust:1.98-slim-bookworm 构建 → debian:bookworm-slim 运行
 cd .. && node sidecar/test/node-interop.ts   # 需先执行 cargo build（debug 二进制）
@@ -28,7 +28,7 @@ cd .. && node sidecar/test/node-interop.ts   # 需先执行 cargo build（debug 
 
 Node 24 互通结果：`{"ok":true,"flow":"sidecar-node-interop","seq":5,"db_size":16384,"page_size":4096,"patch_files":["patch-00000005.dsp"],"lease_released":true,"checkpoints_verified":5}`。
 
-测试构成：`tests/golden.rs`（7，跨语言 fixtures，`testdata/` 由 TS 实现生成）、`tests/lease.rs`（7 Windows / 8 Linux）、`tests/publisher.rs`（14）、`tests/control_tcp.rs`（2）、`tests/control_unix.rs`（0 Windows / 2 Linux）、`tests/restore.rs`（2）、`tests/ctl_cli.rs`（6 Windows / 7 Linux）、`tests/shutdown.rs`（0 Windows / 5 Linux：`ctl stop` 最终 flush 并释放租约、SIGTERM 最终 flush、SIGTERM + drain-timeout、`ctl drain` quiet 与 timeout）、`tests/wal_unlink.rs`（0 Windows / 2 Linux）、`tests/gate.rs`（7：零库/零写入保持 open、WAL 未读与 flush 后恢复、发布停滞计 staged、多库聚合、stale WAL 尾帧与复用帧槽、fence、ping/live 锁隔离）、`tests/dynamic_agents.rs`（2：多 agent 动态发现与缺失本地库恢复、仅 codex-home 嵌套库），另加 3 项库单元测试。
+测试构成：`tests/golden.rs`（7，跨语言 fixtures，`testdata/` 由 TS 实现生成）、`tests/lease.rs`（7 Windows / 8 Linux）、`tests/publisher.rs`（14）、`tests/control_tcp.rs`（2）、`tests/control_unix.rs`（0 Windows / 2 Linux）、`tests/restore.rs`（2）、`tests/ctl_cli.rs`（6 Windows / 7 Linux）、`tests/shutdown.rs`（0 Windows / 5 Linux：`ctl stop` 最终 flush 并释放租约、SIGTERM 最终 flush、SIGTERM + drain-timeout、`ctl drain` quiet 与 timeout）、`tests/wal_unlink.rs`（0 Windows / 2 Linux）、`tests/gate.rs`（7：零库/零写入保持 open、WAL 未读与 flush 后恢复、发布停滞计 staged、多库聚合、stale WAL 尾帧与复用帧槽、fence、ping/live 锁隔离）、`tests/dynamic_agents.rs`（4：多 agent 动态发现与缺失本地库恢复、仅 codex-home 嵌套库、全新 OpenClaw `state/openclaw.sqlite` 自动发现与恢复、`--state-db`/`--no-state-db` 与启动 seed）、`tests/single_bootstrap.rs`（3：空 durable 从本地库自动 bootstrap、缺失本地库失败且不遗留租约、`--local-db` 覆盖），另加 3 项库单元测试。
 
 Dockerfile 在 `rust:1.98-slim-bookworm` 中执行 `cargo build --release --locked`，运行镜像为 `debian:bookworm-slim`，只包含 `/usr/local/bin/netvfs-sidecar`；`ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`，Kubernetes `args` 直接写子命令（`run`、`ctl` 等）。`.dockerignore` 排除 `target/`、测试与 fixtures。
 
@@ -59,6 +59,8 @@ netvfs-sidecar seed --durable-dir DIR --snapshot FILE [--page-size N] [--flush-i
 
 netvfs-sidecar run --durable-dir DIR --wal-path FILE [options]
   --snapshot-path FILE --patches-dir DIR --state-path FILE
+  --local-db FILE           durable 为空时用于 bootstrap 的本地热库（默认由
+                            --wal-path 去掉 -wal 推导；复制后继续捕获 WAL 帧）
   --control ADDR            默认 tcp:127.0.0.1:0（或 unix:/path）
   --ttl-ms N                默认 10000（最小 1000）
   --wait-lease-ms N         默认 ttl + 2000
@@ -74,10 +76,13 @@ netvfs-sidecar run --durable-dir DIR --wal-path FILE [options]
 
 netvfs-sidecar run --agents-root DIR --durable-root DIR [options]
   OpenClaw 多 agent 模式：递归发现 DIR 下所有 .sqlite/.db（含运行期由
-  subagent 动态创建的库），首次发现自动 seed，启动时恢复缺失本地库，
-  门禁聚合所有受管库；支持上面的选项，但不支持 --durable-dir、--wal-path、
-  --snapshot-path、--patches-dir、--state-path。--discover-interval-ms N
-  控制动态发现间隔（默认 100，最小 5）。
+  subagent 动态创建的库），并管理全局 state/openclaw.sqlite（默认当 DIR
+  名为 agents 时为 DIR/../state/openclaw.sqlite），首次发现自动 seed，
+  启动时恢复缺失本地库，门禁聚合所有受管库；支持上面的选项，但不支持
+  --durable-dir、--wal-path、--snapshot-path、--patches-dir、--state-path。
+  --discover-interval-ms N  控制动态发现间隔（默认 100，最小 5）
+  --state-db PATH           指定全局 state DB（默认自动推导）
+  --no-state-db             关闭全局 state DB 管理
 
 netvfs-sidecar restore --durable-dir DIR --target FILE [--ttl-ms N --wait-lease-ms N --lease-token TOKEN --takeover --no-recover]
 
@@ -98,10 +103,12 @@ netvfs-sidecar run --durable-dir /pvc/agent-durable \
   --wal-path /hot/state/agents/main/agent/openclaw-agent.sqlite-wal \
   --control unix:/var/run/nv/sidecar.sock --ttl-ms 10000 --flush-interval-ms 100
 
-# 1b. OpenClaw 多 agent 模式（推荐：覆盖 main/helper/subagent 动态建库）
+# 1b. OpenClaw 多 agent 模式（推荐：覆盖全局 state、main/helper/subagent 动态建库）
 netvfs-sidecar run --agents-root /hot/state/agents --durable-root /pvc/agent-durable \
   --control unix:/var/run/nv/sidecar.sock --gate-listen 0.0.0.0:19090 \
   --sync-stall-timeout-ms 30000 --discover-interval-ms 200
+# 全局 state DB 自动映射到 /pvc/agent-durable/.state/openclaw.sqlite；
+# 可用 --state-db PATH 覆盖，--no-state-db 关闭
 
 # 2. 观测与控制
 netvfs-sidecar ctl --control unix:/var/run/nv/sidecar.sock --expect-unfenced status
@@ -117,13 +124,13 @@ netvfs-sidecar restore --durable-dir /pvc/agent-durable \
   --target /hot/state/agents/main/agent/openclaw-agent.sqlite
 ```
 
-`seed` 在源库有非空 `-wal` 时会告警（缺页）；先 checkpoint。`restore` 校验快照大小与 `state.json` 一致、文件头是 SQLite，原子复制到 `--target`，删除 `<target>-wal` 与 `<target>-shm`，并释放租约。`ctl` 发送一行 JSON 命令并打印回复：`ok=true` 退出 0（带 `--expect-unfenced` 时还要求 `fenced!=true`，带 `--require-gate` 时还要求 `gate_open=true`），回复失败退出 1，用法/传输错误退出 2。
+`seed` 在源库有非空 `-wal` 时会告警（缺页）；先 checkpoint。单库 `run` 在 durable 尚无 `state.json`/`snapshot.db` 且本地库存在（默认由 `--wal-path` 去掉 `-wal` 推导，可用 `--local-db` 覆盖）时，会在获取租约前自动复制本地库为 `snapshot.db` 并输出 `seeded_durable_from_local` 事件；本地库缺失或不合法时直接失败且不遗留租约，durable 只有其中一个文件时拒绝覆盖。单库模式要求本地库在启动时已存在；若 sidecar 先于应用启动，请使用多 agent 模式，或在本地库写出后重启单库 sidecar。`restore` 校验快照大小与 `state.json` 一致、文件头是 SQLite，原子复制到 `--target`，删除 `<target>-wal` 与 `<target>-shm`，并释放租约。`ctl` 发送一行 JSON 命令并打印回复：`ok=true` 退出 0（带 `--expect-unfenced` 时还要求 `fenced!=true`，带 `--require-gate` 时还要求 `gate_open=true`），回复失败退出 1，用法/传输错误退出 2。
 
 `stop` 与 `drain` 只在 sidecar 排空并 flush 全部已提交 WAL 帧且释放租约后才回复；回复包含 `flushed`、`final_flush_ok`、`released`、`fenced`、`state`，以及可选的 `last`/`error`。`drain` 会持续发布，直到 `--drain-timeout-ms` 到期，或 WAL 缺失/为空且连续 `--drain-quiet-ms` 无变化，然后收尾。对 `ctl drain`，请求默认 `--drain-timeout-ms=15000`、`--drain-quiet-ms=1000`；`--finish-timeout-ms` 会加到客户端等待时间上（默认客户端超时 = drain + finish + 2000 ms），服务端的收尾预算来自 `run`。最终 flush 会执行到底，不会被预算中途截断；硬边界是 `terminationGracePeriodSeconds`。Unix 上 SIGTERM/SIGINT 触发同样的收尾；`run` 的 `--drain-timeout-ms`（默认 0）可让信号路径先继续发布一段时间。
 
 ## 控制面
 
-`tcp:host:port`（默认 `127.0.0.1:0` 随机端口，stdout 打印 `control_listening tcp:127.0.0.1:<port>`）或 `unix:/path`（Linux）上的按行 JSON 协议。命令：`status`、`ping`、`gate`、`flush`、`pause`、`resume`、`stop`、`drain`，每个请求返回一行 JSON。`run` 在 stderr 输出事件 JSON（`ready`、`recovered`、`publish_failed`、`renew_failed`、`signal`、`drain_complete`、`stopped`；多 agent 模式另有 `seeded_new_agent_db`、`db_added`、`restored_missing_local`、`discover_failed`）。`status` 包含 `state`（`seq`、`db_size`、`page_size`、`updated_at`）、`fenced`/`fenced_reason`、`paused`、`draining`、`staged_*`、`counters`、`policy`、`wal_bytes`、`lease`（`epoch`、`expires_at_ms`、`ttl_ms`）与 `now_ms`；多 agent 模式另有 `db_count`、`databases[]`（每库含 `id`、`wal_path`、`durable_dir`、`state`、`gate`）与聚合 `gate`。单库时 `status` 同时把唯一库的字段提升到顶层以兼容旧调用方。`ping` 返回 `pid`、`heartbeat_age_ms`、`gate_open` 与完整 `gate`；`gate` 只返回门禁快照。`drain_complete` 含 `reason`（`quiet` 或 `timeout`）、`seq`、`wal_bytes`、`elapsed_ms`；`stopped` 含 `seq`、`fenced`、`flushed`、`final_flush_ok`、`released` 与 `counters`（多 agent 时为每库 `databases[]`）。
+`tcp:host:port`（默认 `127.0.0.1:0` 随机端口，stdout 打印 `control_listening tcp:127.0.0.1:<port>`）或 `unix:/path`（Linux）上的按行 JSON 协议。命令：`status`、`ping`、`gate`、`flush`、`pause`、`resume`、`stop`、`drain`，每个请求返回一行 JSON。`run` 在 stderr 输出事件 JSON（`ready`、`recovered`、`publish_failed`、`renew_failed`、`signal`、`drain_complete`、`stopped`；单库自动 bootstrap 另有 `seeded_durable_from_local`；多 agent 模式另有 `seeded_new_agent_db`、`db_added`、`restored_missing_local`、`discover_failed`，`ready` 与 `status` 的库列表包含全局 `state/openclaw.sqlite`）。`status` 包含 `state`（`seq`、`db_size`、`page_size`、`updated_at`）、`fenced`/`fenced_reason`、`paused`、`draining`、`staged_*`、`counters`、`policy`、`wal_bytes`、`lease`（`epoch`、`expires_at_ms`、`ttl_ms`）与 `now_ms`；多 agent 模式另有 `db_count`、`databases[]`（每库含 `id`、`wal_path`、`durable_dir`、`state`、`gate`）与聚合 `gate`。单库时 `status` 同时把唯一库的字段提升到顶层以兼容旧调用方。`ping` 返回 `pid`、`heartbeat_age_ms`、`gate_open` 与完整 `gate`；`gate` 只返回门禁快照。`drain_complete` 含 `reason`（`quiet` 或 `timeout`）、`seq`、`wal_bytes`、`elapsed_ms`；`stopped` 含 `seq`、`fenced`、`flushed`、`final_flush_ok`、`released` 与 `counters`（多 agent 时为每库 `databases[]`）。
 
 ## 同步门禁（gate）
 
@@ -138,11 +145,11 @@ netvfs-sidecar restore --durable-dir /pvc/agent-durable \
 
 `run --agents-root DIR --durable-root DIR` 面向 OpenClaw 的 `agents/` 目录（例如 `OPENCLAW_STATE_DIR/agents`）：
 
-- **发现**：启动时与每 `--discover-interval-ms`（默认 100，最小 5）递归扫描 `DIR` 下深度 ≤ 8 的 `*.sqlite`/`*.db` 文件，校验 SQLite 文件头（`SQLite format 3\0`）后纳入管理。运行期新出现的库（如 `openclaw agents add <id>` 热加载创建的 `codex-home/*.sqlite`，或首次 `chat.send` 创建的 `openclaw-agent.sqlite`/`thread_history_1.sqlite`）会在下一次扫描时自动 seed 并加入聚合门禁。
-- **durable 映射**：legacy 布局 `agents/<id>/agent/openclaw-agent.sqlite` → id `<id>`、`<durable-root>/<id>`；其它嵌套路径（如 `agents/helper/agent/codex-home/state_5.sqlite`）→ id 为相对路径、`<durable-root>/.dbs/<relative-path>`。
-- **启动恢复**：遍历 durable 顶层 legacy 目录与 `.dbs` 递归项；本地对应库不存在时自动从 durable 重放未完成 patch 并恢复（`restored_missing_local`），随后再打开本地库。`emptyDir` 重建后的 Pod 启动即自动恢复所有已持久化库。
+- **发现**：启动时与每 `--discover-interval-ms`（默认 100，最小 5）递归扫描 `DIR` 下深度 ≤ 8 的 `*.sqlite`/`*.db` 文件，校验 SQLite 文件头（`SQLite format 3\0`）后纳入管理。运行期新出现的库（如全新 Pod 启动时创建的全局 `state/openclaw.sqlite`、`openclaw agents add <id>` 热加载创建的 `codex-home/*.sqlite`，或首次 `chat.send` 创建的 `openclaw-agent.sqlite`/`thread_history_1.sqlite`）会在下一次扫描时自动 seed 并加入聚合门禁。
+- **durable 映射**：legacy 布局 `agents/<id>/agent/openclaw-agent.sqlite` → id `<id>`、`<durable-root>/<id>`；其它嵌套路径（如 `agents/helper/agent/codex-home/state_5.sqlite`）→ id 为相对路径、`<durable-root>/.dbs/<relative-path>`；全局 `state/openclaw.sqlite` → id `state/openclaw.sqlite`、`<durable-root>/.state/openclaw.sqlite`。当 `--agents-root` 目录名为 `agents` 时自动管理 `DIR/../state/openclaw.sqlite`；可用 `--state-db PATH` 指定其它路径，或用 `--no-state-db` 关闭。
+- **启动恢复**：遍历 durable 顶层 legacy 目录、`.dbs` 递归项与 `.state/openclaw.sqlite`；本地对应库不存在时自动从 durable 重放未完成 patch 并恢复（`restored_missing_local`），随后再打开本地库。`emptyDir` 重建后的 Pod 启动即自动恢复所有已持久化库（含全局 state 库）。
 - **首次 seed**：本地库存在但 durable 尚无 `state.json`/`snapshot.db` 时复制当前主库文件为 `snapshot.db`（`seq=0`），随后从 WAL 头开始捕获仍在 WAL 中的已提交帧；durable 只有其中一个文件时视为不完整并报错/跳过。
-- **范围**：OpenClaw 全局 `state/openclaw.sqlite` 不在 `agents/` 下，需单独 `seed`/`restore`（或单库 sidecar），当前多 agent 模式不管理它。
+- **范围**：多 agent 模式现在同时管理 `agents/` 下的库与全局 `state/openclaw.sqlite`；`openclaw.json` 等配置文件不在同步范围内。全局 state 在全新 Pod（`/hot` 与 durable 均为空、sidecar 先启动）下的发现、seed、发布和恢复已由 §25 的真实 OpenClaw 镜像端到端验证；旧部署可加 `--no-state-db` 保持原有范围。
 
 ## Kubernetes 部署（形态 B）
 
@@ -260,13 +267,14 @@ spec:
 
 ## 本仓库验证
 
-- Rust 测试：Ubuntu 24.04（rustc 1.98.0）61/61 通过；Windows（rustc 1.94.0）50/50 通过。本轮未重跑 MSRV 1.71.0 全量测试（上一版 51 项测试在 MSRV 1.71.0 通过）。
+- Rust 测试：Ubuntu 24.04（rustc 1.98.0）66/66 通过；Windows（rustc 1.94.0）55/55 通过。新增 `tests/single_bootstrap.rs`（3）与 `tests/dynamic_agents.rs` 中的 2 项 state DB 用例；本轮未重跑 MSRV 1.71.0 全量测试（上一版测试曾在 MSRV 1.71.0 通过）。
 - Node 24 互通（`sidecar/test/node-interop.ts`）：捕获 5 次提交，发布 `patch-00000005.dsp`，校验 `state.json` 与 `snapshot.db`，租约已释放。
 - k3s 上真实 OpenClaw `2026.10.9` 端到端（2026-12-24）：`seed` 421,224,448 B agent 库耗时 1.6 s；Gateway 通过 WS 返回 `health`/`sessions.list`/`chat.history`；`chat.send` 追加第二条 user 消息；sidecar 发布 8 个 patch（清理 7 个，`seq=8`，`snapshot.db` 421,228,544 B）；`restore` 耗时 1.7 s 且 SHA-256 与快照一致；Gateway 从恢复后的本地库重启，WS 探针仍返回两条消息。见 [`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json) 与 [`../docs/zh-CN/validation-report.md`](../docs/zh-CN/validation-report.md) §22。
 - k3s 上用 `v0.2.5` 发布二进制复跑（2026-12-24）：发布的 `netvfs-sidecar-0.1.0-linux-x86_64` 捕获 12 次提交并写成 9 个 patch（`seq=10`、`db_size=421,240,832`）；Gateway SIGTERM 后 durable 快照与正常关闭的本地库逐字节一致（`SHA-256 9b429fbd…ab4d66f5`，0 页不同）；`restore` 耗时 1.0 s，冷重启后的 WS 探针 5/5 通过且历史完整。同一 Pod 内确定性的 Node 24 `node:sqlite` 测试在下一个 2 s tick 前由 `DatabaseSync.close()` 删除 `-wal`/`-shm`，sidecar 从已 unlink 的 inode 排空提交，发布 `seq=2`，`restore` 返回 `seed`/`row1`/`row2` 且 `integrity_check=ok`。见 [`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json) 与 §22.3。
 - k3s 上 Pod 终止顺序验证（2026-12-24；`v0.2.5` 之后工作树二进制，SHA-256 `0933f4a3…a95076`）：Node 24 `node:sqlite` WAL+NORMAL 应用在 SIGTERM 后约 4.6 s 内写入 24 条 shutdown 行。基线（普通容器 + `preStop: ctl stop`）的 sidecar 比应用早 4.59 s 退出，24 条中丢 23 条（`seq=2`）；原生 sidecar（K8s 1.29+）与普通容器 fallback（`--drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000` + `preStop: ctl drain`）均持久化 24/24 条（`seq=25`，restore `integrity_check=ok` 且恢复库 SHA-256 与快照一致）。见 [`../examples/openclaw-migration/results/pod-termination-sidecar-k3s-20261224.json`](../examples/openclaw-migration/results/pod-termination-sidecar-k3s-20261224.json) 与 §22.4。
 - k3s 上同步门禁与动态多库验证（2026-12-25；`v0.2.6` 之后工作树二进制，SHA-256 `37d678e7…705b900`）：多 agent 模式（`--agents-root=/hot/oc-gate-lab/state/agents --durable-root=/pvc/sidecar-gate-lab/durable --gate-listen=0.0.0.0:19090 --sync-stall-timeout-ms=3000 --discover-interval-ms=200`）通过五场景：库未创建与无写入空闲均保持 `/ready` 200、gate open、pending 0；`openclaw agents add sub2` 后 3 s 内发现 5 个 sub2 codex-home 库（共 15），`chat.send` 后 2 s 内新增 3 个 legacy `openclaw-agent.sqlite` 与 3 个 `thread_history_1.sqlite`（共 21，加样本库共 22）；发布停滞（`gate-lab/patches` 被替换为文件）与捕获停摆（`ctl pause`）均在 2 s 内使 `/ready` 503、主容器 NotReady、sidecar 容器 ready 且 `restarts=0`、`/live` 200、`ping` 可响应（`heartbeat_age_ms` 12/8），分别报告 `staged_bytes=4136` 与 `wal_unread_bytes=4120`；恢复目录与 `ctl resume` 后 1 s 内 `/ready` 200、gate open、pending 0。真实 OpenClaw checkpoint 留下的 stale WAL 尾帧不再被计为 pending（`unread_wal_bytes` + 帧 salt 检查）。`ctl stop` 释放 22 个库；restore 的 4 个样本（legacy 与 `.dbs` 嵌套）SHA-256 与快照一致、`PRAGMA integrity_check=ok`，`gate-lab` 含 `seed`/`normal-1`/`normal-2`/`pubstall-1`/`capstall-1` 5 行。见 [`../examples/openclaw-migration/results/openclaw-sidecar-gate-k3s-20261225.json`](../examples/openclaw-migration/results/openclaw-sidecar-gate-k3s-20261225.json) 与 §22.5。
-- 上述 e2e 的范围：2026-12-24 的运行只同步单个 OpenClaw agent 库（`agents/main/agent/openclaw-agent.sqlite`），较小的 state 库留在本地 `/hot`；2026-12-25 的多 agent 运行覆盖 `agents/` 下 22 个库（含运行期动态创建的 subagent 库），但仍未管理全局 `state/openclaw.sqlite`。Pod 终止矩阵用的是合成应用。未覆盖持续模型 turn 负载、SIGKILL/宽限期超时与掉电测试。
+- 真实 OpenClaw 镜像全新 Pod 空 durable 端到端（2026-12-26；Ubuntu Docker 29.6.1，OpenClaw 镜像 `agentteams-harness-openclaw:v1.2.8` / digest `19253e45…531a3`；Linux release sidecar SHA-256 `9d6ffced…ab719c`，1.4 MiB；runner `examples/openclaw-migration/tools/openclaw_fresh_pod_sidecar_e2e.mjs`，50 项断言全过）：sidecar 先以空的 `/hot` 与空 durable 启动，`db_count=0`、`/ready` 与 `/live` 均 200；启动真实 Gateway（13.0 s 到达 ready）后，sidecar 在首次 `chat.send` 前自动发现全局 `state/openclaw.sqlite`、动态 seed 并发布（当时 `seq=12`、`db_size=1,458,176`，durable 快照同大小且 `integrity_check=ok`）；baseline chat 后自动发现 legacy `main` 与 6 个 `codex-home` 嵌套库，共 8 个库（state `seq=29`、`db_size=2,842,624`；main `seq=7`、`db_size=684,032`；gate open、pending 0）。Gateway 正常 SIGTERM 退出（exit 0，21.2 s），`ctl stop` 释放全部库。随后用全新的 `/hot` 与同一 durable 启动第二个 sidecar：8 个库全部自动恢复（state 与 main 本地 SHA-256 与 durable 快照一致），Gateway 15.0 s ready，重启后 `chat.history` 仍含 baseline 标记；第二次 `chat.send` 后 main `seq` 7→20、state `seq` 41，最终 durable main 快照含两个标记且 `integrity_check=ok`，gate open、pending 0。见 [`../examples/openclaw-migration/results/openclaw-real-image-fresh-pod-sidecar-e2e-20261226.json`](../examples/openclaw-migration/results/openclaw-real-image-fresh-pod-sidecar-e2e-20261226.json) 与 [`../docs/zh-CN/validation-report.md`](../docs/zh-CN/validation-report.md) §25。
+- 上述 e2e 的范围：2026-12-24 的运行只同步单个 OpenClaw agent 库（`agents/main/agent/openclaw-agent.sqlite`），较小的 state 库留在本地 `/hot`；2026-12-25 的多 agent 运行覆盖 `agents/` 下 22 个库（含运行期动态创建的 subagent 库）；2026-12-26 的全新 Pod 运行已覆盖全局 `state/openclaw.sqlite` 与 `agents/` 动态库的发现、seed、发布，以及空 `/hot` 下的自动恢复。Pod 终止矩阵用的是合成应用。未覆盖持续模型 turn 负载、SIGKILL/宽限期超时、掉电、多副本写入与单库模式 sidecar 先于本地库出现的等待。
 
 ## 限制与边界
 
@@ -274,10 +282,10 @@ spec:
 
 **sidecar 自身约束**：
 
-- 单库模式首次必须先 `seed`（源库已 checkpoint）；多 agent 模式会对发现的本地库自动 seed（durable 不完整时拒绝覆盖并报错）。每个 `durableDir` 只允许一个 sidecar，PVC 只由 sidecar 写入。
+- 单库模式在 durable 为空且本地库已存在时会在启动时自动 bootstrap（复制本地库并继续捕获 WAL）；本地库此时尚不存在则启动失败，需要重启 sidecar 或改用多 agent 模式。多 agent 模式会对发现的本地库（含全局 `state/openclaw.sqlite`）自动 seed（durable 不完整时拒绝覆盖并报错）。每个 `durableDir` 只允许一个 sidecar，PVC 只由 sidecar 写入。
 - sidecar 必须在应用写满并 checkpoint/截断 WAL 之前采到提交。WAL 游标在内存中；重启后从当前 WAL 起始位置重扫，仍在 WAL 中的提交可以恢复，但 sidecar 停机期间发生的 WAL 重置/截断会丢失已被 checkpoint 掉的帧。在 Unix 上 sidecar 存活期间的正常关闭（删除 `-wal`）通过排空已打开未链接 inode 处理（见上文「进程正常退出时 WAL 被删除」）。
 - 没有进程内写门禁：与形态 A 不同，应用无法在 `ERR_FENCED`/`ERR_SYNC_STALE` 时拒绝写入。sidecar 提供 HTTP 同步门禁（`/ready`）与 `ctl gate`/`ping`/`--require-gate`，用于主容器 readiness、Service 摘流量与告警；它不会阻止未修改的应用继续写本地库。`local_storage_limit_bytes` 也不强制执行。
-- 多 agent 模式的动态发现按 `--discover-interval-ms` 周期扫描（深度 ≤ 8），新库在下一次扫描时 seed 并加入门禁；扫描间隔内的新库尚未受管。首次 seed 复制当前主库文件后从 WAL 头捕获仍在 WAL 中的提交。全局 `state/openclaw.sqlite` 不在 `agents/` 下，需单独处理。
+- 多 agent 模式的动态发现按 `--discover-interval-ms` 周期扫描（深度 ≤ 8；`state/openclaw.sqlite` 按配置的路径单独探测），新库在下一次扫描时 seed 并加入门禁；扫描间隔内的新库尚未受管。首次 seed 复制当前主库文件后从 WAL 头捕获仍在 WAL 中的提交。`openclaw.json` 等配置/密钥文件不在同步范围内；全局 state 库可通过 `--no-state-db` 关闭管理。
 - 门禁窗口从首次观测到 `pending_bytes > 0` 起算；`pending_bytes = max(实时未读 WAL 字节, 最近捕获提示) + staged 估算字节`。stale WAL 尾帧不计入未读字节。`fenced`/`stopping` 或任一库超过 `--sync-stall-timeout-ms` 时门禁关闭；零库/零写入保持 open。
 - 优雅关闭预算：Unix 上 SIGTERM/SIGINT 与 `ctl stop`/`ctl drain` 都会执行最终 WAL 排空、flush 与租约释放。`--drain-timeout-ms`（`run` 默认 0，`ctl drain` 默认 15000）在信号后保留一段有界发布窗口；`--drain-quiet-ms`（默认 1000）在 WAL 缺失/为空且无变化后提前结束排空；`--finish-timeout-ms`（默认 5000）用于排空后的收尾/回复等待预算。最终 flush 会执行到底，不会被中途截断，因此 `terminationGracePeriodSeconds` 必须大于 drain 超时 + 收尾预算 + 余量。SIGKILL/掉电仍会丢失未发布 WAL 帧。普通 Kubernetes 容器并发收 SIGTERM 时，应使用有界 `drain` 或原生 sidecar 的顺序保证；仅 `preStop: ctl stop` 可能在应用写完优雅关闭数据前退出（验证报告 §22.4）。
 - `restore` 要求先停应用，不能对存活数据库执行。

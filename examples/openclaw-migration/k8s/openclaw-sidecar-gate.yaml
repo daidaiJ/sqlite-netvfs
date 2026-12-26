@@ -10,6 +10,11 @@
 # subagents. Durable layout:
 #   legacy  agents/<id>/agent/openclaw-agent.sqlite -> <durable>/<id>
 #   nested  agents/<rel>                            -> <durable>/.dbs/<rel>
+#   global  state/openclaw.sqlite                   -> <durable>/.state/openclaw.sqlite
+# The global state DB is auto-detected because --agents-root is named `agents`
+# (default <agents-root>/../state/openclaw.sqlite); --state-db is passed
+# explicitly below, and --no-state-db disables it. Config files such as
+# openclaw.json are not synchronized.
 # On startup, durable snapshots whose local DB is missing are restored
 # automatically; newly discovered local DBs are seeded on first sight.
 apiVersion: v1
@@ -50,6 +55,7 @@ spec:
             - run
             - --agents-root=/hot/state/agents
             - --durable-root=/pvc/agent-durable
+            - --state-db=/hot/state/state/openclaw.sqlite
             - --control=unix:/var/run/nv/sidecar.sock
             - --gate-listen=0.0.0.0:19090
             - --sync-stall-timeout-ms=30000

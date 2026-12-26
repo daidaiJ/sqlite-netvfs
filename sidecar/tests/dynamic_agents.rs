@@ -74,30 +74,41 @@ struct Sidecar {
 
 impl Sidecar {
     fn spawn(agents_root: &Path, durable_root: &Path, timeout_ms: u64) -> Self {
-        let mut child = Command::new(bin())
-            .args([
-                "run",
-                "--agents-root",
-                &agents_root.display().to_string(),
-                "--durable-root",
-                &durable_root.display().to_string(),
-                "--control",
-                "tcp:127.0.0.1:0",
-                "--gate-listen",
-                "127.0.0.1:0",
-                "--tick-interval-ms",
-                "10",
-                "--discover-interval-ms",
-                "20",
-                "--flush-interval-ms",
-                "10",
-                "--ttl-ms",
-                "60000",
-                "--wait-lease-ms",
-                "2000",
-                "--sync-stall-timeout-ms",
-                &timeout_ms.to_string(),
-            ])
+        Self::spawn_with_extra(agents_root, durable_root, timeout_ms, &[])
+    }
+
+    fn spawn_with_extra(
+        agents_root: &Path,
+        durable_root: &Path,
+        timeout_ms: u64,
+        extra: &[&str],
+    ) -> Self {
+        let mut cmd = Command::new(bin());
+        cmd.args([
+            "run",
+            "--agents-root",
+            &agents_root.display().to_string(),
+            "--durable-root",
+            &durable_root.display().to_string(),
+            "--control",
+            "tcp:127.0.0.1:0",
+            "--gate-listen",
+            "127.0.0.1:0",
+            "--tick-interval-ms",
+            "10",
+            "--discover-interval-ms",
+            "20",
+            "--flush-interval-ms",
+            "10",
+            "--ttl-ms",
+            "60000",
+            "--wait-lease-ms",
+            "2000",
+            "--sync-stall-timeout-ms",
+            &timeout_ms.to_string(),
+        ]);
+        cmd.args(extra);
+        let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -533,6 +544,149 @@ fn nested_codex_home_dbs_only_gate_stall_and_restore() {
         &new_frame[..]
     );
     assert_eq!(sidecar.http("/ready").0, 200);
+    let stop = sidecar.ctl("stop");
+    assert_eq!(stop["released"], true);
+    assert!(sidecar.wait_exit(5_000));
+}
+
+#[test]
+fn fresh_openclaw_state_db_is_seeded_dynamically_and_restored() {
+    let dir = TempDir::new("state-db-dynamic");
+    let state_dir = dir.path.join("state");
+    let agents_root = state_dir.join("agents");
+    let durable_root = dir.path.join("durable");
+    fs::create_dir_all(&agents_root).unwrap();
+    fs::create_dir_all(&durable_root).unwrap();
+    let state_db = state_dir.join("state").join("openclaw.sqlite");
+    let state_id = "state/openclaw.sqlite";
+    let state_durable = durable_root.join(".state").join("openclaw.sqlite");
+
+    let mut sidecar = Sidecar::spawn(&agents_root, &durable_root, 1_000);
+    assert_eq!(sidecar.ctl("status")["db_count"], 0);
+    assert_eq!(sidecar.http("/ready").0, 200);
+
+    // A brand-new OpenClaw Gateway writes only state/openclaw.sqlite; no
+    // agents/<id>/agent DB exists yet.
+    let (_wal, frame) = write_db_with_wal(&state_db, 4, 2, 41);
+    wait_until("global state DB synced", 5_000, || {
+        let st = sidecar.ctl("status");
+        db_state(&st, state_id)
+            .map(|db| db["state"]["seq"].as_u64().unwrap_or(0) >= 1)
+            .unwrap_or(false)
+    });
+    let st = sidecar.ctl("status");
+    assert_eq!(st["db_count"], 1);
+    assert_eq!(st["gate_open"], true);
+    let durable_state: Value =
+        serde_json::from_str(&fs::read_to_string(state_durable.join("state.json")).unwrap())
+            .unwrap();
+    assert!(durable_state["seq"].as_u64().unwrap() >= 1);
+    let snapshot = fs::read(state_durable.join("snapshot.db")).unwrap();
+    let off = ((2 - 1) * PS) as usize;
+    assert_eq!(&snapshot[off..off + PS as usize], &frame[..]);
+    assert!(state_durable.join("patches").is_dir());
+    assert_eq!(sidecar.http("/ready").0, 200);
+
+    let stop = sidecar.ctl("stop");
+    assert_eq!(stop["ok"], true);
+    assert_eq!(stop["released"], true);
+    assert_eq!(stop["databases"].as_array().unwrap().len(), 1);
+    assert!(sidecar.wait_exit(5_000));
+    assert!(!state_durable.join("owner.json").exists());
+
+    // EmptyDir restart: the local state DB disappears; the sidecar restores it
+    // from the durable snapshot before OpenClaw starts.
+    fs::remove_file(&state_db).unwrap();
+    let mut sidecar = Sidecar::spawn(&agents_root, &durable_root, 1_000);
+    let st = sidecar.ctl("status");
+    assert_eq!(st["db_count"], 1);
+    assert!(db_state(&st, state_id).is_some());
+    assert_eq!(sidecar.http("/ready").0, 200);
+    assert!(state_db.is_file());
+    assert_eq!(
+        fs::read(state_durable.join("snapshot.db")).unwrap(),
+        fs::read(&state_db).unwrap()
+    );
+    assert!(!PathBuf::from(format!("{}-wal", state_db.display())).exists());
+    assert!(!PathBuf::from(format!("{}-shm", state_db.display())).exists());
+    let stop = sidecar.ctl("stop");
+    assert_eq!(stop["released"], true);
+    assert!(sidecar.wait_exit(5_000));
+}
+
+#[test]
+fn state_db_startup_seed_auto_override_and_disable() {
+    let dir = TempDir::new("state-db-startup");
+    let state_dir = dir.path.join("state");
+    let agents_root = state_dir.join("agents");
+    let durable_root = dir.path.join("durable");
+    fs::create_dir_all(&agents_root).unwrap();
+    fs::create_dir_all(&durable_root).unwrap();
+    let state_db = state_dir.join("state").join("openclaw.sqlite");
+    let (_wal, frame) = write_db_with_wal(&state_db, 4, 2, 51);
+
+    // --no-state-db keeps the legacy multi-agent scope.
+    let mut sidecar =
+        Sidecar::spawn_with_extra(&agents_root, &durable_root, 1_000, &["--no-state-db"]);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(sidecar.ctl("status")["db_count"], 0);
+    assert!(!durable_root.join(".state").exists());
+    let stop = sidecar.ctl("stop");
+    assert_eq!(stop["ok"], true);
+    assert!(sidecar.wait_exit(5_000));
+
+    // Auto mode seeds a pre-existing local state DB at startup and captures
+    // the WAL frames already committed before the sidecar started.
+    let mut sidecar = Sidecar::spawn(&agents_root, &durable_root, 1_000);
+    wait_until("startup-seeded state DB synced", 5_000, || {
+        let st = sidecar.ctl("status");
+        db_state(&st, "state/openclaw.sqlite")
+            .map(|db| db["state"]["seq"].as_u64().unwrap_or(0) >= 1)
+            .unwrap_or(false)
+    });
+    assert_eq!(sidecar.ctl("status")["db_count"], 1);
+    let state_durable = durable_root.join(".state").join("openclaw.sqlite");
+    let snapshot = fs::read(state_durable.join("snapshot.db")).unwrap();
+    let off = ((2 - 1) * PS) as usize;
+    assert_eq!(&snapshot[off..off + PS as usize], &frame[..]);
+    let stop = sidecar.ctl("stop");
+    assert_eq!(stop["released"], true);
+    assert!(sidecar.wait_exit(5_000));
+
+    // --state-db overrides auto-detection and supports custom layouts.
+    let dir2 = TempDir::new("state-db-explicit");
+    let agents2 = dir2.path.join("agents");
+    let durable2 = dir2.path.join("durable");
+    fs::create_dir_all(&agents2).unwrap();
+    fs::create_dir_all(&durable2).unwrap();
+    let custom_db = dir2.path.join("custom").join("global-state.sqlite");
+    let (_wal2, custom_frame) = write_db_with_wal(&custom_db, 4, 3, 61);
+    let auto_db = dir2.path.join("state").join("openclaw.sqlite");
+    let (_auto_wal, auto_frame) = write_db_with_wal(&auto_db, 4, 2, 62);
+    let custom_arg = format!("--state-db={}", custom_db.display());
+    let mut sidecar =
+        Sidecar::spawn_with_extra(&agents2, &durable2, 1_000, &[&custom_arg]);
+    wait_until("explicit state DB synced", 5_000, || {
+        let st = sidecar.ctl("status");
+        db_state(&st, "state/openclaw.sqlite")
+            .map(|db| db["state"]["seq"].as_u64().unwrap_or(0) >= 1)
+            .unwrap_or(false)
+    });
+    let st = sidecar.ctl("status");
+    assert_eq!(st["db_count"], 1);
+    let db0 = db_state(&st, "state/openclaw.sqlite").unwrap();
+    let wal_path = db0["wal_path"].as_str().unwrap();
+    assert!(Path::new(wal_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n == "global-state.sqlite-wal")
+        .unwrap_or(false));
+    let custom_durable = durable2.join(".state").join("openclaw.sqlite");
+    let snapshot = fs::read(custom_durable.join("snapshot.db")).unwrap();
+    let off = ((3 - 1) * PS) as usize;
+    assert_eq!(&snapshot[off..off + PS as usize], &custom_frame[..]);
+    assert_ne!(&snapshot[off..off + PS as usize], &auto_frame[..]);
+    assert!(!durable2.join(".dbs").exists());
     let stop = sidecar.ctl("stop");
     assert_eq!(stop["released"], true);
     assert!(sidecar.wait_exit(5_000));

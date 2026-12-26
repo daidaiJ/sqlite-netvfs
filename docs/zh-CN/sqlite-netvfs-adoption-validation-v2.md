@@ -199,17 +199,17 @@ db.close(); // flush patch -> 释放租约 -> 关闭
 1. **持久性与故障注入**：`kill -9` 崩溃恢复已验证；掉电（`dm-flakey`/虚机断电）、NFS 服务端重启/网络分区未测；需验证 `quick_check` 与 pending patch 重放在真实故障下无数据丢失。
 2. **大库冷启动**：SnapshotApply 冷恢复仍是整文件拷贝（O(库大小)）；若生产库远大于本地热盘或冷启动预算，需要按需页/分片索引 VFS（`shardvfs` 设计见 `docs/runtime-ops-and-index-layer.md`）。`netvfs.so` 已构建并带 P0 页校验/故障注入/直方图，但 `shardvfs` 按需页仍未实现。真实 OpenClaw 421 MB agent 库形态 B 的 `restore` 实测 1,024–1,699 ms（验证报告 §22）。
 3. **同步门面事件循环阻塞**：原主线程 timer 每次 patch apply 约 6 ms；现已由发布 worker 线程执行 WAL 捕获与 patch 发布（验证报告 §20.2），本地 SQLite 提交仍在主线程，长时间同步写循环中仍可用显式 `flush()` 同步点。
-4. **真实 OpenClaw 二进制（H12）**：已补测。真实 OpenClaw `2026.10.9 (8b18b55)` Gateway 在 k3s Pod 通过 WS `health`/`sessions.list`/`chat.history`、`openclaw doctor`、`--session-sqlite inspect` 与冷重启（验证报告 §18）；形态 B Rust sidecar 完成真实 Gateway 的 agent 库发布/恢复端到端（§22.2–§22.3）。未覆盖：持续模型 provider turn（实验环境 HTTP 403）、并发用户会话、断电，以及形态 B 下的 state 库同步（state 留在本地 `/hot`）；嵌入式形态 A 在真实 Gateway 多句柄并发下失败（§18.3），未修改应用请用形态 B。
+4. **真实 OpenClaw 二进制（H12）**：已补测。真实 OpenClaw `2026.10.9 (8b18b55)` Gateway 在 k3s Pod 通过 WS `health`/`sessions.list`/`chat.history`、`openclaw doctor`、`--session-sqlite inspect` 与冷重启（验证报告 §18）；形态 B Rust sidecar 完成真实 Gateway 的 agent 库发布/恢复端到端（§22.2–§22.3），并在真实镜像全新 Pod 中完成全局 state 库与 `agents/` 动态库的自动发现、空 durable seed 与空 `/hot` 恢复（§25）。未覆盖：持续模型 provider turn（实验环境 HTTP 403）、并发用户会话、断电、`openclaw.json` 配置同步与单库模式等待运行期才出现的本地库；嵌入式形态 A 在真实 Gateway 多句柄并发下失败（§18.3），未修改应用请用形态 B。
 5. **打包发布**：v0.2.1 是本文数据对应的驱动版本；当前仓库已发布 v0.2.5（含原生 Rust sidecar 二进制与驱动包），本文档证据保留 v2.1 快照。旧 20261222 zip 保留为 v0.1.0 历史基线。
 6. **运行方差**：本次同步 SnapshotApply 为单次运行；正式选型前按同环境多跑几次取中位区间，并与旧形态 A 的同负载冷恢复/持久字节对比。
 7. **`syncfs` 副作用与多租户**：共享卷上 `netvfs group=1` 仍默认关闭；如目标环境开启需评估对邻居的影响。
-8. **形态 A 嵌入多句柄与形态 B 范围**：嵌入式 `SnapshotApplySyncDatabase`/`SnapshotApplyDatabase` 假设所有访问都经同一属主门面，真实 OpenClaw 的多 worker 线程/子进程并发打开 state 库使其失败（验证报告 §18.3）；进程级 handle broker 未实现，未修改应用请走形态 B。形态 B 的多 agent 模式已覆盖 `agents/` 下 22 个库（含运行期动态创建的 subagent 库）与 HTTP 同步门禁（§22.5），全局 `state/openclaw.sqlite` 仍不在范围内；sidecar 停机期间 SQLite checkpoint/unlink 的 WAL 帧无法恢复。
+8. **形态 A 嵌入多句柄与形态 B 范围**：嵌入式 `SnapshotApplySyncDatabase`/`SnapshotApplyDatabase` 假设所有访问都经同一属主门面，真实 OpenClaw 的多 worker 线程/子进程并发打开 state 库使其失败（验证报告 §18.3）；进程级 handle broker 未实现，未修改应用请走形态 B。形态 B 的多 agent 模式已覆盖 `agents/` 下 22 个库（含运行期动态创建的 subagent 库）与 HTTP 同步门禁（§22.5），并在全新 Pod 中验证了全局 `state/openclaw.sqlite` 与 `agents/` 动态库的自动 seed/恢复（§25）；sidecar 停机期间 SQLite checkpoint/unlink 的 WAL 帧无法恢复。
 
 ---
 
 ## 8. 复现与文件清单
 
-> 以下命令与文件清单对应 v2.1（2026-12-23）快照；当前仓库测试数已变化（驱动 72 项：68 通过 / 4 跳过，Rust sidecar `cargo test` Ubuntu 61/61、Windows 50/50（含 gate/dynamic_agents），`tests/test_vfs_features.py` 9/9，增量稳定性 harness 14/14），最新复现步骤见 `docs/zh-CN/migration-runbook.md` 与 `docs/zh-CN/validation-report.md` §19–§22。
+> 以下命令与文件清单对应 v2.1（2026-12-23）快照；当前仓库测试数已变化（驱动 72 项：68 通过 / 4 跳过，Rust sidecar `cargo test` Ubuntu 66/66、Windows 55/55（含 gate/dynamic_agents/single_bootstrap），`tests/test_vfs_features.py` 9/9，增量稳定性 harness 14/14），最新复现步骤见 `docs/zh-CN/migration-runbook.md` 与 `docs/zh-CN/validation-report.md` §19–§25。
 
 本地（`D:\pro\sqlite-netvfs\drivers\ts-sqlite`）：
 

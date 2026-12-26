@@ -43,6 +43,9 @@ netvfs-sidecar run --durable-dir DIR --wal-path FILE [options]
   --snapshot-path FILE          default DIR/snapshot.db
   --patches-dir DIR             default DIR/patches
   --state-path FILE             default DIR/state.json
+  --local-db FILE               local hot DB used to bootstrap an empty
+                                durableDir (default: --wal-path minus -wal);
+                                existing WAL frames are captured after the copy
   --control ADDR                default tcp:127.0.0.1:0 (or unix:/path)
   --ttl-ms N                    lease TTL, default 10000 (min 1000)
   --wait-lease-ms N             lease wait, default ttl + 2000
@@ -69,6 +72,12 @@ netvfs-sidecar run --agents-root DIR --durable-root DIR [options]
   created later by subagents), maps each to DURABLE_ROOT/<agentId>, auto-seeds
   newly discovered DBs, auto-restores durable snapshots whose local DB is
   missing at startup, and gates on the aggregate of every managed database.
+  Also manages the OpenClaw global state database (default
+  DIR/../state/openclaw.sqlite when DIR is named \"agents\", mapped to
+  DURABLE_ROOT/.state/openclaw.sqlite); use --state-db PATH to override or
+  --no-state-db to disable.
+  --state-db PATH               OpenClaw global state DB to manage
+  --no-state-db                 disable managing the OpenClaw global state DB
   Supports the options above except --durable-dir, --wal-path, --snapshot-path,
   --patches-dir and --state-path.
 
@@ -95,6 +104,7 @@ const BOOL_FLAGS: &[&str] = &[
     "no-recover",
     "expect-unfenced",
     "require-gate",
+    "no-state-db",
     "help",
     "version",
 ];
@@ -560,6 +570,63 @@ fn cmd_run(parsed: &Parsed) -> Result<(), String> {
         .map_err(|e| format!("mkdir {}: {}", patches_dir.display(), e))?;
     fs::create_dir_all(durable_dir.join("leases")).map_err(|e| format!("mkdir leases: {}", e))?;
 
+    let has_state = state_path.exists();
+    let has_snapshot = snapshot_path.exists();
+    if !(has_state && has_snapshot) {
+        if has_state || has_snapshot {
+            return Err(format!(
+                "durable dir {} is incomplete (state.json/snapshot.db mismatch); refusing to overwrite",
+                durable_dir.display()
+            ));
+        }
+        let local_db = parsed
+            .value("local-db")
+            .map(PathBuf::from)
+            .or_else(|| local_db_for_wal(&wal_path));
+        let local_db = match local_db {
+            Some(path) if path.is_file() && valid_sqlite_header(&path) => path,
+            other => {
+                let detail = other
+                    .map(|path| {
+                        format!(
+                            "{} is missing or is not a valid SQLite database",
+                            path.display()
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        "local DB path could not be derived from --wal-path; pass --local-db"
+                            .to_string()
+                    });
+                return Err(format!(
+                    "durable dir {} is not initialized (missing state.json/snapshot.db) and {detail}; seed durable first or use --agents-root/--durable-root",
+                    durable_dir.display()
+                ));
+            }
+        };
+        let (cli_policy, _) = parse_policy_overrides(parsed)?;
+        let state = seed_durable_at(
+            &durable_dir,
+            &snapshot_path,
+            &state_path,
+            &patches_dir,
+            &local_db,
+            &cli_policy,
+            now_ms(),
+            "netvfs-sidecar run (bootstrap from local)",
+        )?;
+        eprintln!(
+            "{}",
+            json!({
+                "event": "seeded_durable_from_local",
+                "db": "main",
+                "local_db": local_db.display().to_string(),
+                "durable_dir": durable_dir.display().to_string(),
+                "db_size": state.db_size,
+                "page_size": state.page_size,
+            })
+        );
+    }
+
     let lease = match acquire_lease(
         &durable_dir,
         &AcquireOptions {
@@ -879,12 +946,50 @@ fn release_shared_leases(shared: &Shared) {
 struct MultiOptions {
     agents_root: PathBuf,
     durable_root: PathBuf,
+    state_db: Option<PathBuf>,
     cli_policy: PolicyOverrides,
     ttl_ms: u64,
     wait_lease_ms: u64,
     takeover: bool,
     lease_token: Option<String>,
     recover: bool,
+}
+
+const OPENCLAW_STATE_DB_ID: &str = "state/openclaw.sqlite";
+
+fn resolve_state_db(parsed: &Parsed, agents_root: &Path) -> Option<PathBuf> {
+    if parsed.flag("no-state-db") {
+        return None;
+    }
+    if let Some(raw) = parsed.value("state-db") {
+        return Some(PathBuf::from(raw));
+    }
+    if agents_root.file_name().and_then(|n| n.to_str()) == Some("agents") {
+        return agents_root
+            .parent()
+            .map(|state_dir| state_dir.join("state").join("openclaw.sqlite"));
+    }
+    None
+}
+
+fn state_db_descriptor(durable_root: &Path, local_db: &Path) -> AgentDbDescriptor {
+    AgentDbDescriptor {
+        id: OPENCLAW_STATE_DB_ID.to_string(),
+        local_db: local_db.to_path_buf(),
+        wal_path: wal_path_for(local_db),
+        durable_dir: durable_root.join(".state").join("openclaw.sqlite"),
+    }
+}
+
+fn local_db_descriptors(opts: &MultiOptions) -> Vec<AgentDbDescriptor> {
+    let mut out: Vec<AgentDbDescriptor> = find_local_sqlite_dbs(&opts.agents_root)
+        .into_iter()
+        .filter_map(|local_db| db_descriptor(&opts.agents_root, &opts.durable_root, &local_db))
+        .collect();
+    if let Some(state_db) = &opts.state_db {
+        out.push(state_db_descriptor(&opts.durable_root, state_db));
+    }
+    out
 }
 
 fn agent_db_path(agents_root: &Path, id: &str) -> PathBuf {
@@ -974,27 +1079,38 @@ fn db_descriptor(
     })
 }
 
-struct DurableEntry {
-    local_db: PathBuf,
-    durable_dir: PathBuf,
-}
-
-fn find_durable_entries(agents_root: &Path, durable_root: &Path) -> Vec<DurableEntry> {
+fn find_durable_entries(opts: &MultiOptions) -> Vec<AgentDbDescriptor> {
+    let agents_root = &opts.agents_root;
+    let durable_root = &opts.durable_root;
     let mut out = Vec::new();
     for id in list_subdirs(durable_root) {
         let durable = durable_root.join(&id);
         if has_durable_files(&durable) {
-            out.push(DurableEntry {
-                local_db: agent_db_path(agents_root, &id),
+            let local_db = agent_db_path(agents_root, &id);
+            out.push(AgentDbDescriptor {
+                id,
+                wal_path: wal_path_for(&local_db),
+                local_db,
                 durable_dir: durable,
             });
         }
     }
-    fn walk(dir: &Path, base: &Path, agents_root: &Path, out: &mut Vec<DurableEntry>) {
+    fn walk(dir: &Path, base: &Path, agents_root: &Path, out: &mut Vec<AgentDbDescriptor>) {
         if has_durable_files(dir) {
             if let Ok(rel) = dir.strip_prefix(base) {
-                out.push(DurableEntry {
-                    local_db: agents_root.join(rel),
+                let local_db = agents_root.join(rel);
+                let id = rel
+                    .components()
+                    .filter_map(|component| match component {
+                        Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push(AgentDbDescriptor {
+                    id,
+                    wal_path: wal_path_for(&local_db),
+                    local_db,
                     durable_dir: dir.to_path_buf(),
                 });
             }
@@ -1015,6 +1131,12 @@ fn find_durable_entries(agents_root: &Path, durable_root: &Path) -> Vec<DurableE
     let nested = durable_root.join(".dbs");
     if nested.is_dir() {
         walk(&nested, &nested, agents_root, &mut out);
+    }
+    if let Some(state_db) = &opts.state_db {
+        let durable = durable_root.join(".state").join("openclaw.sqlite");
+        if has_durable_files(&durable) {
+            out.push(state_db_descriptor(durable_root, state_db));
+        }
     }
     out.sort_by(|a, b| a.durable_dir.cmp(&b.durable_dir));
     out
@@ -1066,14 +1188,17 @@ fn log_publish_error_db(event: &str, db: &str, err: &PublishError) {
     );
 }
 
-fn seed_new_agent_durable(
+#[allow(clippy::too_many_arguments)]
+fn seed_durable_at(
     durable_dir: &Path,
+    snapshot_path: &Path,
+    state_path: &Path,
+    patches_dir: &Path,
     local_db: &Path,
-    opts: &MultiOptions,
+    cli_policy: &PolicyOverrides,
     now: u64,
+    policy_source: &str,
 ) -> Result<SnapshotApplyState, String> {
-    let state_path = durable_dir.join("state.json");
-    let snapshot_path = durable_dir.join("snapshot.db");
     if state_path.exists() || snapshot_path.exists() {
         return Err(format!(
             "durable dir {} is incomplete or already initialized; refusing to overwrite",
@@ -1081,11 +1206,10 @@ fn seed_new_agent_durable(
         ));
     }
     let page_size = page_size_from_sqlite(local_db)?;
-    let patches_dir = durable_dir.join("patches");
-    fs::create_dir_all(&patches_dir)
+    fs::create_dir_all(patches_dir)
         .map_err(|e| format!("mkdir {}: {}", patches_dir.display(), e))?;
     fs::create_dir_all(durable_dir.join("leases")).map_err(|e| format!("mkdir leases: {}", e))?;
-    let snapshot_bytes = atomic_copy_file(local_db, &snapshot_path, true).map_err(|e| {
+    let snapshot_bytes = atomic_copy_file(local_db, snapshot_path, true).map_err(|e| {
         format!(
             "copy {} -> {}: {}",
             local_db.display(),
@@ -1099,19 +1223,37 @@ fn seed_new_agent_durable(
         page_size,
         updated_at: iso8601_utc(now),
     };
-    atomic_write_file(&state_path, state_json(&state).as_bytes(), true)
+    atomic_write_file(state_path, state_json(&state).as_bytes(), true)
         .map_err(|e| format!("write {}: {}", state_path.display(), e))?;
     let mut policy = PublisherPolicy::default();
     let durable_over = read_durable_policy(durable_dir)?;
     policy.apply(&durable_over);
-    policy.apply(&opts.cli_policy);
-    write_policy_snapshot(
-        durable_dir,
-        &policy,
-        "netvfs-sidecar run (new agent database)",
-        &iso8601_utc(now),
-    )?;
+    policy.apply(cli_policy);
+    write_policy_snapshot(durable_dir, &policy, policy_source, &iso8601_utc(now))?;
     Ok(state)
+}
+
+fn seed_new_agent_durable(
+    durable_dir: &Path,
+    local_db: &Path,
+    opts: &MultiOptions,
+    now: u64,
+) -> Result<SnapshotApplyState, String> {
+    seed_durable_at(
+        durable_dir,
+        &durable_dir.join("snapshot.db"),
+        &durable_dir.join("state.json"),
+        &durable_dir.join("patches"),
+        local_db,
+        &opts.cli_policy,
+        now,
+        "netvfs-sidecar run (new agent database)",
+    )
+}
+
+fn local_db_for_wal(wal_path: &Path) -> Option<PathBuf> {
+    let raw = wal_path.as_os_str().to_string_lossy();
+    raw.strip_suffix("-wal").map(PathBuf::from)
 }
 
 fn restore_durable_onto(
@@ -1294,10 +1436,7 @@ fn discover_new_agent_dbs(shared: &Shared, opts: &MultiOptions, now: u64) {
         let dbs = shared.dbs.lock().unwrap_or_else(|e| e.into_inner());
         dbs.iter().map(|entry| entry.id.clone()).collect()
     };
-    for local_db in find_local_sqlite_dbs(&opts.agents_root) {
-        let Some(desc) = db_descriptor(&opts.agents_root, &opts.durable_root, &local_db) else {
-            continue;
-        };
+    for desc in local_db_descriptors(opts) {
         if managed.contains(&desc.id) {
             continue;
         }
@@ -1433,9 +1572,11 @@ fn cmd_run_multi(parsed: &Parsed) -> Result<(), String> {
     fs::create_dir_all(&durable_root)
         .map_err(|e| format!("mkdir {}: {}", durable_root.display(), e))?;
 
+    let state_db = resolve_state_db(parsed, &agents_root);
     let opts = MultiOptions {
         agents_root: agents_root.clone(),
         durable_root: durable_root.clone(),
+        state_db,
         cli_policy,
         ttl_ms,
         wait_lease_ms,
@@ -1448,16 +1589,13 @@ fn cmd_run_multi(parsed: &Parsed) -> Result<(), String> {
     // 1. Restore durable agent databases whose local hot DB is absent
     //    (for example after an emptyDir Pod restart or for subagent DBs
     //    created dynamically after sidecar startup).
-    for entry in find_durable_entries(&agents_root, &durable_root) {
-        let Some(desc) = db_descriptor(&agents_root, &durable_root, &entry.local_db) else {
-            continue;
-        };
-        if entry.local_db.exists() {
+    for desc in find_durable_entries(&opts) {
+        if desc.local_db.exists() {
             continue;
         }
         let id = desc.id;
-        let durable = entry.durable_dir;
-        let local = entry.local_db;
+        let durable = desc.durable_dir;
+        let local = desc.local_db;
         let (state, recovered_patches, removed) =
             restore_durable_onto(&durable, &local, &opts, now).map_err(|e| {
                 format!(
@@ -1484,10 +1622,7 @@ fn cmd_run_multi(parsed: &Parsed) -> Result<(), String> {
     // 2. Open every agent DB already present locally; seed durable layout on
     //    first sight and replay pending patches for existing durable state.
     let mut entries: Vec<(String, Publisher)> = Vec::new();
-    for local_db in find_local_sqlite_dbs(&agents_root) {
-        let Some(desc) = db_descriptor(&agents_root, &durable_root, &local_db) else {
-            continue;
-        };
+    for desc in local_db_descriptors(&opts) {
         if !desc.local_db.is_file() || !valid_sqlite_header(&desc.local_db) {
             continue;
         }
@@ -1587,6 +1722,7 @@ fn cmd_run_multi(parsed: &Parsed) -> Result<(), String> {
                 "mode": "agents-root",
                 "agents_root": agents_root.display().to_string(),
                 "durable_root": durable_root.display().to_string(),
+                "state_db": opts.state_db.as_ref().map(|p| p.display().to_string()),
                 "databases": db_infos,
                 "db_count": dbs.len(),
                 "control": endpoint,
