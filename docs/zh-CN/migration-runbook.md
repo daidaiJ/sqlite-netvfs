@@ -131,6 +131,15 @@ df -h /data /backup
    - 增量同步：绝不对同一 `durableDir` 运行两个发布者（门面 + sidecar，或两个 Pod）；形态 B 应用不得挂载 PVC；`terminationGracePeriodSeconds` 必须大于 drain 超时 + 收尾预算 + 余量；使用 K8s 1.29+ 原生 sidecar 顺序，普通容器则用 `preStop: ctl drain` 并配 `--drain-timeout-ms` / `--drain-quiet-ms` / `--finish-timeout-ms`（仅 `ctl stop` 可能与应用的优雅关闭写入竞争）。
    - 任一验收阈值失败（完整性错误、错误率上升、p99 退化、快照失败）→ 回滚。
 
+### 原生裸库 ↔ SnapshotApply 部署切换
+
+`SnapshotApply` 边车模式使用 `durableDbPath: "../state.db"` 直接接管原生 `/pvc/state/state.db`，sidecar 元数据写入 `/pvc/state/.snapshot-apply`。切换约束：
+
+- **单副本 + Recreate**：同一 Deployment 始终 `replicas: 1`、`strategy.type: Recreate`，旧 Pod 完全退出后才允许新 Pod 写入；原生与 SnapshotApply 不能同时运行（原生进程不读取 `owner.json`）。切换代码路径时改同一 Deployment 模板并 apply，或先把旧 Deployment 缩到 0 并等待 Pod 彻底终止。
+- **干净退出**：`openOpenClawSnapshotApplyDatabaseSync` 默认开启 `shutdownSignals`，收到 `SIGTERM`/`SIGINT` 时同步 `close()`：冲刷剩余 patch、更新 `state.json`、写对齐标记并释放租约；设置 `terminationGracePeriodSeconds`（示例 30s）留出时间。自定义启动流程时确保退出前显式调用 `close()`。
+- **切回原生前校验**：运行 `assertCleanSnapshotApplyHandoff({ durableDir: "/pvc/state/.snapshot-apply", durableDbPath: "../state.db" })`。存在 pending patch、活跃租约、SQLite sidecar（`-wal`/`-shm`/`-journal`），或快照内容身份与 `state.json` 不一致时都会抛 `ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF`；此时不要启动原生，先重启 SnapshotApply 完成恢复或从备份恢复。可把它放进原生模式的 initContainer/Job。
+- **崩溃与冲突**：SnapshotApply 带 pending patch 重启时，如果快照内容身份与 `state.json` 记录不一致（原生写入或需要恢复的 SQLite sidecar），会抛 `ERR_DURABLE_SNAPSHOT_MODIFIED` 并拒绝重放；无 pending patch 时正常刷新身份并接管原生写入。`examples/k8s/snapshot-apply-switch.yaml` 给出最小 Deployment 模板。
+
 ## 阶段 4 — 回滚
 
 1. 停止新实例（防止双写）。

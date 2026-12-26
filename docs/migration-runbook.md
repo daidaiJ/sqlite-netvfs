@@ -131,6 +131,15 @@ Note: for the 250 ms full-snapshot local-hot pattern, size RPO as snapshot inter
    - Incremental sync: never run two publishers (facade + sidecar, or two pods) against the same `durableDir`; a shape B app must not mount the PVC; set `terminationGracePeriodSeconds` above drain timeout + finish budget + margin; use K8s 1.29+ native sidecar ordering, or for ordinary containers `preStop: ctl drain` with `--drain-timeout-ms` / `--drain-quiet-ms` / `--finish-timeout-ms` (plain `ctl stop` can race app shutdown writes).
    - If any acceptance threshold fails (integrity error, error rate increase, p99 regression, snapshot failure) → rollback.
 
+### Native bare DB <-> SnapshotApply deployment switch
+
+`SnapshotApply` can adopt the native `/pvc/state/state.db` directly with `durableDbPath: "../state.db"` and keeps its sidecar metadata in `/pvc/state/.snapshot-apply`. Switch rules:
+
+- **Single replica + Recreate**: keep `replicas: 1` and `strategy.type: Recreate` on the Deployment so the old Pod exits before the new writer starts; native and SnapshotApply must never run together (native SQLite does not read `owner.json`). Change the code path in the same Deployment template and apply, or scale the old Deployment to 0 and wait for termination first.
+- **Clean exit**: `openOpenClawSnapshotApplyDatabaseSync` enables `shutdownSignals` by default; on `SIGTERM`/`SIGINT` it synchronously calls `close()`, flushing pending patches, advancing `state.json`, writing the alignment marker, and releasing the lease. Keep a `terminationGracePeriodSeconds` (30s in the example) and call `close()` explicitly in custom entrypoints.
+- **Verify before switching back to native**: call `assertCleanSnapshotApplyHandoff({ durableDir: "/pvc/state/.snapshot-apply", durableDbPath: "../state.db" })`. Pending patches, an active lease, SQLite sidecars (`-wal`/`-shm`/`-journal`), or a durable snapshot whose content identity differs from `state.json` throw `ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF`; do not start native until SnapshotApply recovers or a backup is restored. Use it as an initContainer/Job for the native mode.
+- **Crash and conflict**: when SnapshotApply restarts with pending patches and the snapshot content identity differs from `state.json` (native writes or recovered SQLite sidecars), it throws `ERR_DURABLE_SNAPSHOT_MODIFIED` and refuses to replay. With no pending patches it refreshes the identity and adopts native writes normally. See `examples/k8s/snapshot-apply-switch.yaml` for a minimal Deployment template.
+
 ## Stage 4 — Rollback
 
 1. Stop the new instance (prevent dual writers).

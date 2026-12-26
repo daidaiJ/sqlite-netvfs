@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1040,5 +1040,251 @@ setInterval(() => {}, 1000);
   } finally {
     recovered.close();
   }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync adopts durableDbPath state.db across repeated native/SnapshotApply switches", () => {
+  const dir = tempDir("nv-snapsync-toggle-");
+  const durableDir = path.join(dir, "pvc-state");
+  fs.mkdirSync(durableDir, { recursive: true });
+  const durableDb = path.join(durableDir, "state.db");
+  const localPath = path.join(dir, "hot", "state.db");
+  const nativeWrite = (journal: "DELETE" | "PERSIST", sql: string) => {
+    const native = new DatabaseSync(durableDb);
+    try {
+      native.exec(`PRAGMA journal_mode=${journal}; PRAGMA synchronous=FULL;`);
+      native.exec(sql);
+    } finally {
+      native.close();
+    }
+  };
+  const openSidecar = () =>
+    openOpenClawSnapshotApplyDatabaseSync(localPath, durableDir, {
+      durableDbPath: "state.db",
+      fastLocalPath: true,
+      leaseTtlMs: 300000,
+      leaseWaitMs: 0,
+      autoStart: false,
+      runtimeOps: false,
+      metrics: false,
+    });
+
+  nativeWrite("DELETE", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'native-1');");
+
+  let db = openSidecar();
+  try {
+    assert.equal(db.snapshotPath, durableDb);
+    assert.equal(db.restoreInfo.source, "durable");
+    assert.equal(db.restoreInfo.restore_skipped, undefined);
+    assert.equal(db.getState().seq, 0);
+    db.prepare("INSERT INTO t(id, v) VALUES(2, 'sidecar-1')").run();
+    db.flush();
+  } finally {
+    db.close();
+  }
+
+  nativeWrite("PERSIST", "INSERT INTO t VALUES(3, 'native-2'); DELETE FROM t WHERE id = 2;");
+
+  db = openSidecar();
+  try {
+    assert.equal(db.restoreInfo.source, "durable");
+    assert.equal(fs.existsSync(`${durableDb}-journal`), false, "native journal sidecar cleaned on adoption");
+    assert.equal(db.getState().db_size, fs.statSync(durableDb).size);
+    const rows = db.prepare("SELECT id, v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.v]),
+      [
+        [1, "native-1"],
+        [3, "native-2"],
+      ],
+    );
+    db.prepare("INSERT INTO t(id, v) VALUES(4, 'sidecar-2')").run();
+    db.flush();
+  } finally {
+    db.close();
+  }
+
+  nativeWrite("DELETE", "INSERT INTO t VALUES(5, 'native-3')");
+
+  db = openSidecar();
+  try {
+    assert.equal(db.restoreInfo.source, "durable");
+    const rows = db.prepare("SELECT id, v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.v]),
+      [
+        [1, "native-1"],
+        [3, "native-2"],
+        [4, "sidecar-2"],
+        [5, "native-3"],
+      ],
+    );
+    db.prepare("INSERT INTO t(id, v) VALUES(6, 'sidecar-3')").run();
+    db.flush();
+  } finally {
+    db.close();
+  }
+
+  const final = new DatabaseSync(durableDb);
+  try {
+    assert.equal((final.prepare("PRAGMA integrity_check").get() as any).integrity_check, "ok");
+    const rows = final.prepare("SELECT id, v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.v]),
+      [
+        [1, "native-1"],
+        [3, "native-2"],
+        [4, "sidecar-2"],
+        [5, "native-3"],
+        [6, "sidecar-3"],
+      ],
+    );
+  } finally {
+    final.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync checkpoints native WAL commits left after a killed writer on re-entry", () => {
+  const dir = tempDir("nv-snapsync-native-wal-");
+  const durableDir = path.join(dir, "pvc-state");
+  fs.mkdirSync(durableDir, { recursive: true });
+  const durableDb = path.join(durableDir, "state.db");
+  const localPath = path.join(dir, "hot", "state.db");
+  const seed = new DatabaseSync(durableDb);
+  try {
+    seed.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'base'); PRAGMA journal_mode=WAL;");
+  } finally {
+    seed.close();
+  }
+  const childScript = path.join(dir, "native-wal-child.cjs");
+  fs.writeFileSync(
+    childScript,
+    `const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(process.argv[2]);
+db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+db.prepare("INSERT INTO t(id, v) VALUES(2, 'native-wal')").run();
+process.kill(process.pid, "SIGKILL");
+`,
+  );
+  spawnSync(process.execPath, [childScript, durableDb], { encoding: "utf8" });
+  assert.equal(fs.existsSync(`${durableDb}-wal`), true, "killed native writer leaves a non-empty WAL");
+
+  const db = openSnapshotApplyDatabaseSync({
+    localPath,
+    durableDir,
+    durableDbPath: "state.db",
+    fastLocalPath: true,
+    leaseTtlMs: 300000,
+    leaseWaitMs: 0,
+    autoStart: false,
+    runtimeOps: false,
+    metrics: false,
+  });
+  try {
+    assert.equal(db.restoreInfo.source, "durable");
+    assert.equal(fs.existsSync(`${durableDb}-wal`), false, "sidecar WAL cleaned after checkpoint");
+    assert.equal(fs.existsSync(`${durableDb}-shm`), false, "sidecar SHM cleaned after checkpoint");
+    assert.equal(db.getState().db_size, fs.statSync(durableDb).size);
+    const rows = db.prepare("SELECT id, v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.v]),
+      [
+        [1, "base"],
+        [2, "native-wal"],
+      ],
+    );
+    db.prepare("INSERT INTO t(id, v) VALUES(3, 'sidecar-after-wal')").run();
+    db.flush();
+  } finally {
+    db.close();
+  }
+  const final = new DatabaseSync(durableDb);
+  try {
+    assert.equal((final.prepare("PRAGMA integrity_check").get() as any).integrity_check, "ok");
+    const rows = final.prepare("SELECT id, v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.v]),
+      [
+        [1, "base"],
+        [2, "native-wal"],
+        [3, "sidecar-after-wal"],
+      ],
+    );
+  } finally {
+    final.close();
+  }
+  removeDir(dir);
+});
+
+test("OpenClaw SnapshotApply adapter flushes and releases the lease on SIGTERM", async () => {
+  const dir = tempDir("nv-snapsync-sigterm-");
+  const durableDir = path.join(dir, "pvc-state");
+  fs.mkdirSync(durableDir, { recursive: true });
+  const durableDb = path.join(durableDir, "state.db");
+  const localPath = path.join(dir, "hot", "state.db");
+  const readyPath = path.join(dir, "child-ready");
+  const childScript = path.join(dir, "sigterm-child.mjs");
+  const moduleUrl = new URL("../src/index.ts", import.meta.url).href;
+  fs.writeFileSync(
+    childScript,
+    `import fs from "node:fs";
+import { openOpenClawSnapshotApplyDatabaseSync } from ${JSON.stringify(moduleUrl)};
+const [localPath, durableDir, readyPath] = process.argv.slice(2);
+const db = openOpenClawSnapshotApplyDatabaseSync(localPath, durableDir, {
+  durableDbPath: "state.db",
+  fastLocalPath: true,
+  leaseTtlMs: 60000,
+  leaseWaitMs: 0,
+  autoStart: false,
+  runtimeOps: false,
+  metrics: false,
+});
+db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+db.prepare("INSERT INTO t(id, v) VALUES(1, 'on-sigterm')").run();
+fs.writeFileSync(readyPath, "ready");
+process.emit("SIGTERM");
+setTimeout(() => process.exit(4), 2000);
+`,
+  );
+  const child = spawn(process.execPath, [childScript, localPath, durableDir, readyPath], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exitPromise = new Promise<number | null>((resolve) => {
+    child.once("exit", (code) => resolve(code));
+  });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += String(chunk);
+  });
+  const deadline = Date.now() + 15000;
+  while (!fs.existsSync(readyPath)) {
+    if (Date.now() > deadline) {
+      child.kill();
+      throw new Error(`child did not become ready: ${stderr}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const exitCode = await new Promise<number | null>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`child did not exit after SIGTERM: ${stderr}`));
+    }, 10000);
+    exitPromise.then((code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+  assert.notEqual(exitCode, 4, "child must exit through the signal handler before the fallback timer");
+  const db = new DatabaseSync(durableDb, { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(rows.map((r) => r.v), ["on-sigterm"]);
+  } finally {
+    db.close();
+  }
+  assert.equal(fs.existsSync(path.join(durableDir, "owner.json")), false, "clean close releases the lease");
+  assert.equal(fs.existsSync(localAlignMarkerPath(localPath)), true, "clean close records the alignment marker");
+  assert.equal(listPatchFiles(path.join(durableDir, "patches")).some((p) => p.seq > 0), true);
   removeDir(dir);
 });

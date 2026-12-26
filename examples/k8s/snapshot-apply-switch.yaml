@@ -1,0 +1,67 @@
+# Deployment-level switch between native SQLite and SnapshotApply on a shared
+# RWX PVC. Both modes must keep replicas: 1 and strategy: Recreate so the old
+# Pod terminates before the new writer starts. Never run native and
+# SnapshotApply Pods against the same database at the same time.
+#
+# SnapshotApply mode: the app calls openOpenClawSnapshotApplyDatabaseSync with
+#   durableDir=/pvc/state/.snapshot-apply, durableDbPath=../state.db,
+#   fastLocalPath=true (shutdownSignals defaults to true).
+# Native mode: change the same Deployment template back to the native SQLite
+#   code path with the same replicas/Recreate settings, then apply it.
+# Before starting native mode, verify the handoff from an init container or a
+# one-shot Job:
+#   assertCleanSnapshotApplyHandoff({
+#     durableDir: "/pvc/state/.snapshot-apply",
+#     durableDbPath: "../state.db",
+#   })
+# It rejects pending patches, an active lease, SQLite sidecar files, or a
+# snapshot whose content identity differs from state.json.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openclaw-state
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: nfs-csi
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openclaw
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: openclaw
+  template:
+    metadata:
+      labels:
+        app: openclaw
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: app
+          image: your-openclaw:latest
+          env:
+            - name: DB_PATH
+              value: /pvc/state/state.db
+            - name: LOCAL_DB_PATH
+              value: /hot/state.db
+            - name: SNAPSHOT_APPLY_DIR
+              value: /pvc/state/.snapshot-apply
+          volumeMounts:
+            - name: state
+              mountPath: /pvc/state
+            - name: hot
+              mountPath: /hot
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: openclaw-state
+        - name: hot
+          emptyDir: {}

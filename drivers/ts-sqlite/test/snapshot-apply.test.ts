@@ -7,10 +7,14 @@ import test from "node:test";
 
 import {
   SnapshotApplyDatabase,
+  assertCleanSnapshotApplyHandoff,
+  inspectSnapshotApplyHandoff,
   listPatchFiles,
   localAlignMarkerPath,
   openSnapshotApplyDatabase,
+  readSnapshotFileIdentity,
 } from "../src/index.ts";
+import { inspectLocalAlignMarker } from "../src/deltastream/snapshot-apply.ts";
 
 function tempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -101,6 +105,196 @@ test("SnapshotApply applies committed pages to snapshot.db and restores on cold 
   }
 });
 
+test("SnapshotApply adopts an existing snapshot.db without state.json instead of overwriting it", async () => {
+  const dir = tempDir("nv-snap-adopt-default-");
+  const durableDir = path.join(dir, "adopt-durable");
+  fs.mkdirSync(durableDir, { recursive: true });
+  const snapshotPath = path.join(durableDir, "snapshot.db");
+  const bare = new DatabaseSync(snapshotPath);
+  try {
+    bare.exec(
+      "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'bare');",
+    );
+  } finally {
+    bare.close();
+  }
+  const db = await openSnapshotApplyDatabase({
+    localPath: path.join(dir, "adopt-hot", "hot.db"),
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 300000,
+    leaseWaitMs: 0,
+    autoStart: false,
+    runtimeOps: false,
+  });
+  try {
+    assert.equal(db.restoreInfo.source, "durable");
+    assert.equal(db.getState().seq, 0);
+    assert.equal(db.getState().page_size, 4096);
+    const rows = await db.read((tx: any) => tx.all("SELECT id, v FROM t ORDER BY id"));
+    assert.deepEqual(
+      (rows as any[]).map((r) => [r.id, r.v]),
+      [[1, "bare"]],
+    );
+    await db.write((tx: any) => tx.run("INSERT INTO t(id, v) VALUES(2, 'sidecar')"));
+    await db.flush();
+    assert.ok(db.getState().seq >= 1);
+  } finally {
+    await db.close();
+  }
+  const check = new DatabaseSync(snapshotPath);
+  try {
+    assert.equal((check.prepare("PRAGMA integrity_check").get() as any).integrity_check, "ok");
+    const rows = check.prepare("SELECT id, v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.v]),
+      [
+        [1, "bare"],
+        [2, "sidecar"],
+      ],
+    );
+  } finally {
+    check.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApply adopts durableDbPath state.db across repeated native/SnapshotApply switches", async () => {
+  const dir = tempDir("nv-snap-toggle-");
+  const durableDir = path.join(dir, "pvc-state");
+  fs.mkdirSync(durableDir, { recursive: true });
+  const durableDb = path.join(durableDir, "state.db");
+  const localPath = path.join(dir, "hot", "state.db");
+  const nativeWrite = (journal: "DELETE" | "PERSIST", sql: string) => {
+    const native = new DatabaseSync(durableDb);
+    try {
+      native.exec(`PRAGMA journal_mode=${journal}; PRAGMA synchronous=FULL;`);
+      native.exec(sql);
+    } finally {
+      native.close();
+    }
+  };
+  const openSidecar = () =>
+    openSnapshotApplyDatabase({
+      localPath,
+      durableDir,
+      durableDbPath: "state.db",
+      fastLocalPath: true,
+      leaseTtlMs: 300000,
+      leaseWaitMs: 0,
+      autoStart: false,
+      runtimeOps: false,
+    });
+
+  nativeWrite("DELETE", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'native-1');");
+
+  let db = await openSidecar();
+  try {
+    assert.equal(db.snapshotPath, durableDb);
+    assert.equal(db.restoreInfo.source, "durable");
+    assert.equal(db.getState().seq, 0);
+    await db.write((tx: any) => tx.run("INSERT INTO t(id, v) VALUES(2, 'sidecar-1')"));
+    await db.flush();
+  } finally {
+    await db.close();
+  }
+
+  nativeWrite("PERSIST", "INSERT INTO t VALUES(3, 'native-2'); DELETE FROM t WHERE id = 2;");
+
+  db = await openSidecar();
+  try {
+    assert.equal(db.restoreInfo.source, "durable");
+    assert.equal(fs.existsSync(`${durableDb}-journal`), false, "native journal sidecar cleaned on adoption");
+    assert.equal(db.getState().db_size, fs.statSync(durableDb).size);
+    const rows = await db.read((tx: any) => tx.all("SELECT id, v FROM t ORDER BY id"));
+    assert.deepEqual(
+      (rows as any[]).map((r) => [r.id, r.v]),
+      [
+        [1, "native-1"],
+        [3, "native-2"],
+      ],
+    );
+    await db.write((tx: any) => tx.run("INSERT INTO t(id, v) VALUES(4, 'sidecar-2')"));
+    await db.flush();
+  } finally {
+    await db.close();
+  }
+
+  nativeWrite("DELETE", "INSERT INTO t VALUES(5, 'native-3')");
+
+  db = await openSidecar();
+  try {
+    assert.equal(db.restoreInfo.source, "durable");
+    const rows = await db.read((tx: any) => tx.all("SELECT id, v FROM t ORDER BY id"));
+    assert.deepEqual(
+      (rows as any[]).map((r) => [r.id, r.v]),
+      [
+        [1, "native-1"],
+        [3, "native-2"],
+        [4, "sidecar-2"],
+        [5, "native-3"],
+      ],
+    );
+    await db.write((tx: any) => tx.run("INSERT INTO t(id, v) VALUES(6, 'sidecar-3')"));
+    await db.flush();
+  } finally {
+    await db.close();
+  }
+
+  const final = new DatabaseSync(durableDb);
+  try {
+    assert.equal((final.prepare("PRAGMA integrity_check").get() as any).integrity_check, "ok");
+    const rows = final.prepare("SELECT id, v FROM t ORDER BY id").all() as any[];
+    assert.deepEqual(
+      rows.map((r) => [r.id, r.v]),
+      [
+        [1, "native-1"],
+        [3, "native-2"],
+        [4, "sidecar-2"],
+        [5, "native-3"],
+        [6, "sidecar-3"],
+      ],
+    );
+  } finally {
+    final.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApply refuses to adopt an existing snapshot when orphan patches remain", async () => {
+  const dir = tempDir("nv-snap-orphan-");
+  const durableDir = path.join(dir, "orphan-durable");
+  fs.mkdirSync(path.join(durableDir, "patches"), { recursive: true });
+  const snapshotPath = path.join(durableDir, "snapshot.db");
+  const bare = new DatabaseSync(snapshotPath);
+  try {
+    bare.exec("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);");
+  } finally {
+    bare.close();
+  }
+  fs.writeFileSync(path.join(durableDir, "patches", "patch-00000001.dsp"), Buffer.from("orphan"));
+  await assert.rejects(
+    openSnapshotApplyDatabase({
+      localPath: path.join(dir, "orphan-hot", "hot.db"),
+      fastLocalPath: true,
+      durableDir,
+      leaseTtlMs: 300000,
+      leaseWaitMs: 0,
+      autoStart: false,
+      runtimeOps: false,
+    }),
+    (e: any) => e?.code === "ERR_DURABLE_ORPHAN_PATCHES",
+  );
+  const check = new DatabaseSync(snapshotPath);
+  try {
+    const rows = check.prepare("SELECT id FROM t").all() as any[];
+    assert.deepEqual(rows.map((r) => r.id), [1]);
+  } finally {
+    check.close();
+  }
+  removeDir(dir);
+});
+
 test("SnapshotApply replays a pending patch after a simulated crash before apply/state advance", async () => {
   const dir = tempDir("nv-snap-recover-");
   const durableDir = path.join(dir, "recover-durable");
@@ -176,7 +370,7 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
     localPath: path.join(dir, "lease-local-1", "hot.db"),
     fastLocalPath: true,
     durableDir,
-    leaseTtlMs: 5000,
+    leaseTtlMs: 300000,
     autoStart: false,
   });
   let second: SnapshotApplyDatabase | null = null;
@@ -188,7 +382,8 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
         localPath: path.join(dir, "lease-local-2", "hot.db"),
         fastLocalPath: true,
         durableDir,
-        leaseTtlMs: 5000,
+        leaseTtlMs: 300000,
+        leaseWaitMs: 0,
         autoStart: false,
       }),
       (e: any) => e?.code === "ERR_LEASE_HELD",
@@ -201,7 +396,7 @@ test("SnapshotApply enforces the single-writer lease and fences a takeover", asy
     localPath: path.join(dir, "lease-local-2", "hot.db"),
     fastLocalPath: true,
     durableDir,
-    leaseTtlMs: 5000,
+    leaseTtlMs: 300000,
     autoStart: false,
   });
   try {
@@ -378,5 +573,247 @@ test("SnapshotApply skips cold restore after a clean close and restores after ex
   } finally {
     await restored.close();
   }
+  removeDir(dir);
+});
+
+test("SnapshotApply records state.json identity and rejects same-size native updates even with forged marker stats", async () => {
+  const dir = tempDir("nv-snap-identity-");
+  const durableDir = path.join(dir, "pvc-state");
+  fs.mkdirSync(durableDir, { recursive: true });
+  const durableDb = path.join(durableDir, "state.db");
+  const localPath = path.join(dir, "hot", "state.db");
+  const patchesDir = path.join(durableDir, "patches");
+  const statePath = path.join(durableDir, "state.json");
+  const nativeWrite = (journal: "DELETE" | "PERSIST", sql: string) => {
+    const native = new DatabaseSync(durableDb);
+    try {
+      native.exec(`PRAGMA journal_mode=${journal}; PRAGMA synchronous=FULL;`);
+      native.exec(sql);
+    } finally {
+      native.close();
+    }
+  };
+  const open = () =>
+    openSnapshotApplyDatabase({
+      localPath,
+      durableDir,
+      durableDbPath: "state.db",
+      fastLocalPath: true,
+      leaseTtlMs: 300000,
+      leaseWaitMs: 0,
+      autoStart: false,
+      runtimeOps: false,
+      metrics: false,
+    });
+
+  nativeWrite("DELETE", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'aaaa');");
+  let db = await open();
+  let stateBeforeNative: any;
+  try {
+    const adopted = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.deepEqual(adopted.snapshot, readSnapshotFileIdentity(durableDb));
+    await db.write((tx: any) => tx.run("UPDATE t SET v = 'bbbb' WHERE id = 1"));
+    await db.flush();
+    const afterFlush = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.equal(afterFlush.seq, 1);
+    assert.deepEqual(afterFlush.snapshot, readSnapshotFileIdentity(durableDb));
+    assert.equal(afterFlush.snapshot.size, fs.statSync(durableDb).size);
+    stateBeforeNative = afterFlush;
+  } finally {
+    await db.close();
+  }
+
+  const markerPath = localAlignMarkerPath(localPath);
+  const marker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+  assert.equal(marker.schema, 2);
+  assert.equal(marker.durable.snapshot_change_counter, stateBeforeNative.snapshot.change_counter);
+  assert.ok(marker.durable.snapshot_header_sha256);
+  assert.ok(marker.local_header_sha256);
+
+  const sizeBefore = fs.statSync(durableDb).size;
+  nativeWrite("DELETE", "UPDATE t SET v = 'cccc' WHERE id = 1");
+  assert.equal(fs.statSync(durableDb).size, sizeBefore, "native update keeps the database size unchanged");
+  assert.notEqual(
+    readSnapshotFileIdentity(durableDb).header_sha256,
+    stateBeforeNative.snapshot.header_sha256,
+    "same-size native commit changes the SQLite header change counter",
+  );
+
+  // Simulate a coarse-timestamp filesystem where the marker's stat fields appear identical.
+  const stNow = fs.statSync(durableDb, { bigint: true });
+  const forged = {
+    ...marker,
+    durable: {
+      ...marker.durable,
+      snapshot: {
+        dev: String(stNow.dev),
+        ino: String(stNow.ino),
+        size: String(stNow.size),
+        mtime_ns: String(stNow.mtimeNs),
+        ctime_ns: String(stNow.ctimeNs),
+      },
+    },
+  };
+  fs.writeFileSync(markerPath, JSON.stringify(forged, null, 2) + "\n");
+  const check = inspectLocalAlignMarker(localPath, durableDb, statePath, patchesDir);
+  assert.equal(check.aligned, false);
+  assert.equal(check.reason, "durable snapshot content changed");
+
+  // Reopen end-to-end: same-size update must force a restore, not trust the marker.
+  db = await open();
+  try {
+    assert.equal(db.restoreInfo.restore_skipped, undefined);
+    assert.equal(db.restoreInfo.source, "durable");
+    const row = await db.read((tx: any) => tx.get("SELECT v FROM t WHERE id = 1"));
+    assert.equal((row as any).v, "cccc");
+    const refreshed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    assert.deepEqual(refreshed.snapshot, readSnapshotFileIdentity(durableDb));
+  } finally {
+    await db.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApply refuses pending patch replay after a native write changes the durable snapshot", async () => {
+  const dir = tempDir("nv-snap-pending-native-");
+  const durableDir = path.join(dir, "pvc-state");
+  const patchesDir = path.join(durableDir, "patches");
+  const statePath = path.join(durableDir, "state.json");
+  fs.mkdirSync(durableDir, { recursive: true });
+  const durableDb = path.join(durableDir, "state.db");
+  const localPath = path.join(dir, "hot", "state.db");
+  const nativeWrite = (journal: "DELETE" | "PERSIST", sql: string) => {
+    const native = new DatabaseSync(durableDb);
+    try {
+      native.exec(`PRAGMA journal_mode=${journal}; PRAGMA synchronous=FULL;`);
+      native.exec(sql);
+    } finally {
+      native.close();
+    }
+  };
+  const open = (hotPath = localPath) =>
+    openSnapshotApplyDatabase({
+      localPath: hotPath,
+      durableDir,
+      durableDbPath: "state.db",
+      fastLocalPath: true,
+      leaseTtlMs: 300000,
+      leaseWaitMs: 0,
+      autoStart: false,
+      runtimeOps: false,
+      metrics: false,
+    });
+
+  nativeWrite("DELETE", "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'seed');");
+  let db = await open();
+  try {
+    await db.write((tx: any) => tx.run("INSERT INTO t(id, v) VALUES(2, 'sidecar')"));
+    await db.flush();
+  } finally {
+    await db.close();
+  }
+  const patches = listPatchFiles(patchesDir);
+  assert.equal(patches.length, 1);
+  const pending = path.join(patchesDir, `patch-${String(patches[0].seq + 1).padStart(8, "0")}.dsp`);
+  fs.copyFileSync(patches[0].file, pending);
+
+  nativeWrite("DELETE", "UPDATE t SET v = 'native' WHERE id = 2;");
+  await assert.rejects(
+    open(path.join(dir, "hot-2", "state.db")),
+    (e: any) => e?.code === "ERR_DURABLE_SNAPSHOT_MODIFIED" && e?.pending_patches === 1,
+  );
+  const afterReject = new DatabaseSync(durableDb, { readOnly: true });
+  try {
+    const row = afterReject.prepare("SELECT v FROM t WHERE id = 2").get() as any;
+    assert.equal(row.v, "native", "native write is not overwritten by the pending patch");
+  } finally {
+    afterReject.close();
+  }
+  assert.equal(fs.existsSync(pending), true, "pending patch remains for manual recovery");
+
+  const rawState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  delete rawState.snapshot;
+  fs.writeFileSync(statePath, JSON.stringify(rawState, null, 2) + "\n");
+  fs.copyFileSync(patches[0].file, pending);
+  await assert.rejects(
+    open(path.join(dir, "hot-3", "state.db")),
+    (e: any) => e?.code === "ERR_DURABLE_SNAPSHOT_IDENTITY_MISSING" && e?.pending_patches === 1,
+  );
+  removeDir(dir);
+});
+
+test("SnapshotApply handoff check accepts a clean close and rejects active lease, pending patches, and content drift", async () => {
+  const dir = tempDir("nv-snap-handoff-");
+  const durableDir = path.join(dir, "pvc-state");
+  const patchesDir = path.join(durableDir, "patches");
+  fs.mkdirSync(durableDir, { recursive: true });
+  const durableDb = path.join(durableDir, "state.db");
+  const localPath = path.join(dir, "hot", "state.db");
+  const nativeWrite = (sql: string) => {
+    const native = new DatabaseSync(durableDb);
+    try {
+      native.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+      native.exec(sql);
+    } finally {
+      native.close();
+    }
+  };
+  const open = () =>
+    openSnapshotApplyDatabase({
+      localPath,
+      durableDir,
+      durableDbPath: "state.db",
+      fastLocalPath: true,
+      leaseTtlMs: 300000,
+      leaseWaitMs: 0,
+      autoStart: false,
+      runtimeOps: false,
+      metrics: false,
+    });
+  const opts = { durableDir, durableDbPath: "state.db" };
+
+  nativeWrite("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'aaaa');");
+  let db = await open();
+  try {
+    await db.write((tx: any) => tx.run("UPDATE t SET v = 'bbbb' WHERE id = 1"));
+    await db.flush();
+  } finally {
+    await db.close();
+  }
+
+  const clean = inspectSnapshotApplyHandoff(opts);
+  assert.equal(clean.ok, true);
+  assert.equal(clean.pending_patches, 0);
+  assert.equal(assertCleanSnapshotApplyHandoff(opts).ok, true);
+
+  db = await open();
+  try {
+    const active = inspectSnapshotApplyHandoff(opts);
+    assert.equal(active.ok, false);
+    assert.equal(active.code, "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF");
+    assert.equal(active.lease_active, true);
+  } finally {
+    await db.close();
+  }
+
+  const patches = listPatchFiles(patchesDir);
+  assert.equal(patches.length, 1);
+  const pending = path.join(patchesDir, `patch-${String(patches[0].seq + 1).padStart(8, "0")}.dsp`);
+  fs.copyFileSync(patches[0].file, pending);
+  const pendingStatus = inspectSnapshotApplyHandoff(opts);
+  assert.equal(pendingStatus.ok, false);
+  assert.equal(pendingStatus.code, "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF");
+  assert.equal(pendingStatus.pending_patches, 1);
+  assert.throws(
+    () => assertCleanSnapshotApplyHandoff(opts),
+    (e: any) => e?.code === "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF" && e?.handoff?.pending_patches === 1,
+  );
+  fs.unlinkSync(pending);
+
+  nativeWrite("UPDATE t SET v = 'cccc' WHERE id = 1");
+  const drifted = inspectSnapshotApplyHandoff(opts);
+  assert.equal(drifted.ok, false);
+  assert.equal(drifted.code, "ERR_UNCLEAN_SNAPSHOT_APPLY_HANDOFF");
+  assert.match(drifted.reason, /content differs/);
   removeDir(dir);
 });

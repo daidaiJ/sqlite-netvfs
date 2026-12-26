@@ -130,6 +130,10 @@ export type OpenClawSnapshotApplyAdapterOptions = Omit<OpenClawAdapterOptions, "
   policy?: Partial<PolicyConfig>;
   leaseTtlMs?: number;
   leaseToken?: string;
+  /** Durable SQLite snapshot path (default <durableDir>/snapshot.db); relative to durableDir. */
+  durableDbPath?: SnapshotApplySyncOptions["durableDbPath"];
+  /** Auto-close on process signals before exit; defaults to true for this drop-in adapter. */
+  shutdownSignals?: SnapshotApplySyncOptions["shutdownSignals"];
   takeover?: boolean;
   /** Max time to wait for another pod's lease to expire before failing. */
   leaseWaitMs?: number;
@@ -164,6 +168,8 @@ export function openOpenClawSnapshotApplyDatabaseSync(
   return openSnapshotApplyDatabaseSync({
     localPath,
     durableDir,
+    durableDbPath: options.durableDbPath,
+    shutdownSignals: options.shutdownSignals ?? true,
     policy: options.policy,
     leaseTtlMs: options.leaseTtlMs,
     leaseToken: options.leaseToken,
