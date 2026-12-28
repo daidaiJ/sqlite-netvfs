@@ -47,6 +47,7 @@ sqlite-netvfs/
 │  ├─ incremental-sync-pod-integration.md # Pod preconditions (PID 1 single owner), state/lease/config schema, landing plan
 │  ├─ data-guarantees.md           # what is verified, what is not
 │  ├─ nfs-lab.md                   # reproduce the NFSv4.2 test endpoint with Docker
+│  ├─ s3-object-store.md           # optional S3 object-store durable backend (design, implementation notes, k3s MinIO lab)
 │  └─ zh-CN/                       # Chinese translations (plus sqlite-netvfs-adoption-validation-v2.md)
 └─ examples/
    ├─ python_open.py

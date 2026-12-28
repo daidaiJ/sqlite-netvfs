@@ -9,7 +9,24 @@ pub mod crc32;
 pub mod downgrade;
 pub mod format;
 pub mod lease;
+pub mod managed;
 pub mod publisher;
 pub mod resync;
 pub mod time;
 pub mod wal;
+pub mod store;
+
+#[cfg(feature = "s3")]
+pub mod s3_gc;
+#[cfg(feature = "s3")]
+pub mod s3_io;
+#[cfg(feature = "s3")]
+pub mod s3_lease;
+#[cfg(feature = "s3")]
+pub mod s3_publisher;
+#[cfg(feature = "s3")]
+pub mod s3_restore;
+#[cfg(feature = "s3")]
+pub mod s3_state;
+#[cfg(feature = "s3")]
+pub mod s3_store;

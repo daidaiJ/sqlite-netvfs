@@ -35,7 +35,8 @@ jobs:
         run: |
           rustc --version
           cargo test --locked
-          cargo build --release --locked
+          cargo check --locked --features s3
+          cargo build --release --locked --features s3
           ./target/release/netvfs-sidecar --version
       - name: Collect release assets
         run: |

@@ -7,23 +7,28 @@ sqlite-netvfs SnapshotApply 增量同步的原生发布 sidecar（[`docs/zh-CN/i
 - sidecar 在应用运行期间不改动本地热库，应用不需要包装器或 N-API addon；
 - 单库模式用 `--durable-dir/--wal-path`，durable 为空且本地热库存在时启动自动 bootstrap（`--local-db` 可覆盖推导路径）；OpenClaw 多 agent 模式用 `--agents-root/--durable-root`，运行期递归发现新库（含 subagent 动态创建的库），并自动管理全局 `state/openclaw.sqlite`（映射到 `<durable-root>/.state/openclaw.sqlite`；`--state-db` 覆盖、`--no-state-db` 关闭），自动 seed、恢复缺失本地库，并对全部受管库聚合出同步门禁；
 - `--gate-listen` 提供 HTTP `/ready`（200/503）与 `/live`（始终 200），供主容器 readiness 与 sidecar liveness 使用；`ctl ping`/`ctl gate` 不取 publisher 锁；
-- `downgrade` 子命令（内嵌 SQLite，无需 Python）离线把 SQLite 库或整个数据目录从 WAL 转回 rollback `DELETE` 模式，用于降级回 NFS 默认的 OpenClaw 部署。
+- `downgrade` 子命令（内嵌 SQLite，无需 Python）离线把 SQLite 库或整个数据目录从 WAL 转回 rollback `DELETE` 模式，用于降级回 NFS 默认的 OpenClaw 部署；
+- 可选 S3 / S3-compatible durable 后端已在非默认 Cargo feature `s3`（`--features s3`）下实现；上述 PVC `durableDir` 协议仍为默认。设计、防御边界、实现说明与 k3s MinIO 验证实验见 [`../docs/zh-CN/s3-object-store.md`](../docs/zh-CN/s3-object-store.md)、[`../examples/k8s/s3-minio-k3s.yaml`](../examples/k8s/s3-minio-k3s.yaml) 与 [`../scripts/s3-k3s-check.sh`](../scripts/s3-k3s-check.sh)。
+
+英文说明见 [`README.md`](README.md)。
 
 ## Rust 版本与构建
 
 | 项目 | 取值 |
 |---|---|
 | Edition | 2021 |
-| MSRV | `Cargo.toml` 中 `rust-version = "1.71"`（依赖链 `serde_json` → `zmij` 要求 1.71；`Cargo.lock` 为 v3 格式） |
-| 已验证工具链 | `rustc 1.71.0`（MSRV，Ubuntu 24.04 + vendored 依赖）、`rustc 1.94.0`（本地 Windows）、`rustc 1.98.0`（远程 Ubuntu 24.04） |
-| 依赖 | `serde 1` + `serde_json 1` + `rusqlite 0.31`（`bundled`，内嵌 SQLite amalgamation，供 `downgrade` 使用；提交 `Cargo.lock`） |
-| Release 二进制 | `netvfs-sidecar 0.1.0`，Ubuntu 24.04 x86_64 glibc（≥ 2.34）；内嵌 bundled SQLite 后体积大于早期未内嵌时的约 1.1 MiB。Release `v0.2.5` 及之后以 `netvfs-sidecar-0.1.0-linux-x86_64` 资产发布（发布流程先跑 `cargo test --locked` 再构建）；也可用 `cargo build --release` 或 `docker build` 本地构建（构建阶段需要 C 编译器，`rust:1.98-slim-bookworm` 已包含）。 |
+| MSRV | 默认构建为 `Cargo.toml` 中 `rust-version = "1.71"`（依赖链 `serde_json` → `zmij` 要求 1.71；`Cargo.lock` 为 v3 格式）；可选 `s3` feature 固定 OpenDAL `=0.52.0`，要求 Rust 1.75+ |
+| 已验证工具链 | `rustc 1.71.0`（默认/MSRV，Ubuntu 24.04 + vendored 依赖）、`rustc 1.94.0`（本地 Windows；默认与 `--features s3` 均通过编译检查）、`rustc 1.98.0`（远程 Ubuntu 24.04） |
+| 依赖 | 默认：`serde 1` + `serde_json 1` + `rusqlite 0.31`（`bundled`，内嵌 SQLite amalgamation，供 `downgrade` 使用；提交 `Cargo.lock`）；`--features s3` 额外引入 OpenDAL 0.52（`services-s3` + `executors-tokio`，不用默认特性）、tokio、sha2 与 reqwest（rustls） |
+| Release 二进制 | `netvfs-sidecar 0.1.0`，Ubuntu 24.04 x86_64 glibc（≥ 2.34）；内嵌 bundled SQLite 后体积大于早期未内嵌时的约 1.1 MiB。Release `v0.2.5` 及之后以 `netvfs-sidecar-0.1.0-linux-x86_64` 资产发布（发布流程先跑 `cargo test --locked` 再构建；release 构建启用 `--features s3`）；也可用 `cargo build --release` 或 `docker build` 本地构建（构建阶段需要 C 编译器，`rust:1.98-slim-bookworm` 已包含）。 |
 
 ```bash
 cd sidecar
 cargo test                 # Windows 64 项，Linux 75 项（unix socket/SIGTERM 测试仅 cfg(unix)）
-cargo build --release      # target/release/netvfs-sidecar
-docker build -t netvfs-sidecar:0.1.0 .   # rust:1.98-slim-bookworm 构建 → debian:bookworm-slim 运行
+cargo build --release      # target/release/netvfs-sidecar（仅 PVC 默认配置）
+cargo build --release --features s3   # 包含可选 S3 durable 后端
+cargo check --locked --features s3    # CI 的 S3 feature 编译检查
+docker build -t netvfs-sidecar:0.1.0 .   # rust:1.98-slim-bookworm 构建阶段（--features s3）→ debian:bookworm-slim 运行
 cd .. && node sidecar/test/node-interop.ts   # 需先执行 cargo build（debug 二进制）
 ```
 
@@ -31,7 +36,11 @@ Node 24 互通结果：`{"ok":true,"flow":"sidecar-node-interop","seq":5,"db_siz
 
 测试构成：`tests/golden.rs`（7，跨语言 fixtures，`testdata/` 由 TS 实现生成）、`tests/lease.rs`（7 Windows / 8 Linux）、`tests/publisher.rs`（14）、`tests/control_tcp.rs`（2）、`tests/control_unix.rs`（0 Windows / 2 Linux）、`tests/restore.rs`（2）、`tests/ctl_cli.rs`（6 Windows / 7 Linux）、`tests/shutdown.rs`（0 Windows / 5 Linux：`ctl stop` 最终 flush 并释放租约、SIGTERM 最终 flush、SIGTERM + drain-timeout、`ctl drain` quiet 与 timeout）、`tests/wal_unlink.rs`（0 Windows / 2 Linux）、`tests/gate.rs`（7：零库/零写入保持 open、WAL 未读与 flush 后恢复、发布停滞计 staged、多库聚合、stale WAL 尾帧与复用帧槽、fence、ping/live 锁隔离）、`tests/dynamic_agents.rs`（4：多 agent 动态发现与缺失本地库恢复、仅 codex-home 嵌套库、全新 OpenClaw `state/openclaw.sqlite` 自动发现与恢复、`--state-db`/`--no-state-db` 与启动 seed）、`tests/single_bootstrap.rs`（3：空 durable 从本地库自动 bootstrap、缺失本地库失败且不遗留租约、`--local-db` 覆盖）、`tests/resync.rs`（5：WAL 链重置/截断/删除后的 ReSync、VACUUM 收缩、缺失/空库跳过、直接页 diff）、`tests/downgrade.rs`（4：WAL 库 checkpoint 后转 DELETE 并保留行、目录递归/跳过非 SQLite/`--dry-run`、非法与缺失路径、CLI JSON 与退出码），另加 3 项库单元测试。
 
-Dockerfile 在 `rust:1.98-slim-bookworm` 中执行 `cargo build --release --locked`，运行镜像为 `debian:bookworm-slim`，只包含 `/usr/local/bin/netvfs-sidecar`；`ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`，Kubernetes `args` 直接写子命令（`run`、`ctl` 等）。`.dockerignore` 排除 `target/`、测试与 fixtures。
+Dockerfile 在 `rust:1.98-slim-bookworm` 中执行 `cargo build --release --locked --features s3`（镜像包含 S3 后端），运行镜像为 `debian:bookworm-slim`，只包含 `/usr/local/bin/netvfs-sidecar`；`ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`，Kubernetes `args` 直接写子命令（`run`、`ctl` 等）。`.dockerignore` 排除 `target/`、测试与 fixtures。
+
+## 可选 S3 durable 后端
+
+用 `--features s3` 构建（要求 Rust 1.75+；默认构建保持 Rust 1.71）后启用 `seed`/`run`/`restore --s3-url` 与多 agent `run --s3-root`。S3 模式保存不可变 `.dsp` patch/快照对象、条件写提交点 `state.json` 与条件写根 `lease.json`。启动时探测 `If-None-Match: *`、`If-Match`、range 读取与 list 能力；不满足条件写的端点会 fail closed 拒绝启动。凭据来自环境变量或 workload identity（`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` 等；不使用命令行明文）。S3 参数见 `netvfs-sidecar --help`，协议与防御边界见 [`../docs/zh-CN/s3-object-store.md`](../docs/zh-CN/s3-object-store.md)，低成本 k3s MinIO 验证实验见 [`../examples/k8s/s3-minio-k3s.yaml`](../examples/k8s/s3-minio-k3s.yaml) 与 [`../scripts/s3-k3s-check.sh`](../scripts/s3-k3s-check.sh)。
 
 ## 磁盘协议（与 TS 驱动逐字节兼容）
 

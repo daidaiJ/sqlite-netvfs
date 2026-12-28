@@ -34,5 +34,6 @@ jobs:
         working-directory: sidecar
         run: |
           cargo test --locked
+          cargo check --locked --features s3
           cargo build --release --locked
           ./target/release/netvfs-sidecar --version

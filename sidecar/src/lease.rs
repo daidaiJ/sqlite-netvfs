@@ -100,7 +100,7 @@ fn is_process_alive(pid: i64) -> bool {
     }
 }
 
-fn random_token() -> String {
+pub fn random_token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())

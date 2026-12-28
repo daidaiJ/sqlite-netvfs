@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::lease::release_lease;
+use crate::managed::ManagedPublisher;
 use crate::publisher::{FlushOutcome, PublishError, Publisher};
 use crate::time::now_ms;
 use crate::wal::WAL_HDR;
@@ -80,10 +80,12 @@ pub struct DbGate {
     pub wal_salt: AtomicU64,
     pub pending_wal_hint: AtomicU64,
     pub staged_bytes: AtomicU64,
+    pub inflight_bytes: AtomicU64,
     pub seq: AtomicU64,
     pub db_size: AtomicU64,
     pub fenced: AtomicBool,
     pub paused: AtomicBool,
+    pub lease_uncertain: AtomicBool,
     pub unsynced_since_ms: AtomicU64,
 }
 
@@ -95,8 +97,10 @@ pub struct DbGateSnapshot {
     pub pending_bytes: u64,
     pub wal_unread_bytes: u64,
     pub staged_bytes: u64,
+    pub inflight_bytes: u64,
     pub unsynced_ms: u64,
     pub fenced: bool,
+    pub lease_uncertain: bool,
     pub paused: bool,
     pub seq: u64,
     pub db_size: u64,
@@ -109,9 +113,11 @@ pub struct GateSnapshot {
     pub pending_bytes: u64,
     pub wal_unread_bytes: u64,
     pub staged_bytes: u64,
+    pub inflight_bytes: u64,
     pub unsynced_ms: u64,
     pub timeout_ms: u64,
     pub fenced: bool,
+    pub lease_uncertain: bool,
     pub stopping: bool,
     pub databases: Vec<DbGateSnapshot>,
 }
@@ -124,49 +130,54 @@ fn parse_salt_hex(hex: &str) -> Option<u64> {
 }
 
 impl DbGate {
-    fn new(id: &str, publisher: &Publisher) -> Arc<Self> {
+    fn new(id: &str, publisher: &ManagedPublisher) -> Arc<Self> {
         let gate = Arc::new(Self {
             id: id.to_string(),
-            wal_path: publisher.wal_path.clone(),
+            wal_path: publisher.wal_path().to_path_buf(),
             cursor: AtomicU64::new(WAL_HDR),
             wal_salt: AtomicU64::new(0),
             pending_wal_hint: AtomicU64::new(0),
             staged_bytes: AtomicU64::new(0),
+            inflight_bytes: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             db_size: AtomicU64::new(0),
             fenced: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            lease_uncertain: AtomicBool::new(false),
             unsynced_since_ms: AtomicU64::new(0),
         });
         gate.record(publisher);
         gate
     }
 
-    pub fn record(&self, publisher: &Publisher) {
-        let cursor = publisher.wal_state.offset.max(WAL_HDR);
+    pub fn record(&self, publisher: &ManagedPublisher) {
+        let state = publisher.gate_state();
+        let cursor = state.wal_state.offset.max(WAL_HDR);
         self.cursor.store(cursor, Ordering::Relaxed);
-        let salt = if publisher.wal_state.valid {
-            parse_salt_hex(&publisher.wal_state.salt_hex).unwrap_or(0)
+        let salt = if state.wal_state.valid {
+            parse_salt_hex(&state.wal_state.salt_hex).unwrap_or(0)
         } else {
             0
         };
         self.wal_salt.store(salt, Ordering::Relaxed);
         self.pending_wal_hint
-            .store(publisher.pending_wal_bytes(), Ordering::Relaxed);
-        let staged =
-            publisher
-                .staged_estimated_bytes()
-                .saturating_add(if publisher.resync_pending {
-                    publisher.page_size as u64
-                } else {
-                    0
-                });
+            .store(state.pending_wal_bytes, Ordering::Relaxed);
+        let staged = state
+            .staged_estimated_bytes
+            .saturating_add(if state.resync_pending {
+                state.page_size as u64
+            } else {
+                0
+            });
         self.staged_bytes.store(staged, Ordering::Relaxed);
-        self.seq.store(publisher.state.seq, Ordering::Relaxed);
-        self.db_size
-            .store(publisher.state.db_size, Ordering::Relaxed);
-        self.fenced.store(publisher.fenced, Ordering::Relaxed);
-        self.paused.store(publisher.paused, Ordering::Relaxed);
+        self.inflight_bytes
+            .store(state.inflight_bytes, Ordering::Relaxed);
+        self.seq.store(state.seq, Ordering::Relaxed);
+        self.db_size.store(state.db_size, Ordering::Relaxed);
+        self.fenced.store(state.fenced, Ordering::Relaxed);
+        self.paused.store(state.paused, Ordering::Relaxed);
+        self.lease_uncertain
+            .store(state.lease_uncertain, Ordering::Relaxed);
     }
 
     fn live_wal_unread(&self) -> u64 {
@@ -195,8 +206,10 @@ impl DbGate {
     pub fn snapshot(&self, now: u64, timeout_ms: u64) -> DbGateSnapshot {
         let wal_unread = self.live_wal_unread();
         let staged = self.staged_bytes.load(Ordering::Relaxed);
-        let pending = wal_unread.saturating_add(staged);
+        let inflight = self.inflight_bytes.load(Ordering::Relaxed);
+        let pending = wal_unread.saturating_add(staged).saturating_add(inflight);
         let fenced = self.fenced.load(Ordering::Relaxed);
+        let lease_uncertain = self.lease_uncertain.load(Ordering::Relaxed);
         let paused = self.paused.load(Ordering::Relaxed);
 
         if pending == 0 {
@@ -227,6 +240,8 @@ impl DbGate {
         let timed_out = timeout_ms > 0 && pending > 0 && since > 0 && elapsed >= timeout_ms;
         let reason = if fenced {
             "fenced"
+        } else if lease_uncertain {
+            "lease_uncertain"
         } else if timed_out {
             "sync_stalled"
         } else if pending > 0 {
@@ -236,13 +251,15 @@ impl DbGate {
         };
         DbGateSnapshot {
             id: self.id.clone(),
-            open: !fenced && !timed_out,
+            open: !fenced && !lease_uncertain && !timed_out,
             reason: reason.to_string(),
             pending_bytes: pending,
             wal_unread_bytes: wal_unread,
             staged_bytes: staged,
+            inflight_bytes: inflight,
             unsynced_ms: elapsed,
             fenced,
+            lease_uncertain,
             paused,
             seq: self.seq.load(Ordering::Relaxed),
             db_size: self.db_size.load(Ordering::Relaxed),
@@ -252,7 +269,7 @@ impl DbGate {
 
 pub struct ManagedDb {
     pub id: String,
-    pub publisher: Publisher,
+    pub publisher: ManagedPublisher,
     pub gate: Arc<DbGate>,
 }
 
@@ -271,6 +288,7 @@ pub struct Shared {
     draining_flag: AtomicBool,
     last_tick_ms: AtomicU64,
     started_ms: AtomicU64,
+    lease_releaser: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
 }
 
 /// Keeps the run loop alive until the control reply for `stop`/`drain` has
@@ -331,6 +349,41 @@ impl Shared {
         finish_timeout_ms: u64,
         sync_stall_timeout_ms: u64,
     ) -> Arc<Self> {
+        let managed: Vec<(String, ManagedPublisher)> = entries
+            .into_iter()
+            .map(|(id, publisher)| (id, ManagedPublisher::Fs(publisher)))
+            .collect();
+        Self::new_multi_managed(
+            managed,
+            auto,
+            finish_timeout_ms,
+            sync_stall_timeout_ms,
+            None,
+        )
+    }
+
+    pub fn new_single_managed(
+        publisher: ManagedPublisher,
+        auto: bool,
+        finish_timeout_ms: u64,
+        sync_stall_timeout_ms: u64,
+    ) -> Arc<Self> {
+        Self::new_multi_managed(
+            vec![("main".to_string(), publisher)],
+            auto,
+            finish_timeout_ms,
+            sync_stall_timeout_ms,
+            None,
+        )
+    }
+
+    pub fn new_multi_managed(
+        entries: Vec<(String, ManagedPublisher)>,
+        auto: bool,
+        finish_timeout_ms: u64,
+        sync_stall_timeout_ms: u64,
+        lease_releaser: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    ) -> Arc<Self> {
         let now = now_ms();
         let mut managed = Vec::new();
         let mut gates = Vec::new();
@@ -358,18 +411,19 @@ impl Shared {
             draining_flag: AtomicBool::new(false),
             last_tick_ms: AtomicU64::new(now),
             started_ms: AtomicU64::new(now),
+            lease_releaser,
         })
     }
 
     pub fn add_db(
         &self,
         id: String,
-        publisher: Publisher,
-        _now: u64,
+        publisher: ManagedPublisher,
+        now: u64,
     ) -> Result<Arc<DbGate>, String> {
         let mut dbs = self.dbs.lock().unwrap_or_else(|e| e.into_inner());
         if dbs.iter().any(|entry| entry.id == id) {
-            let _ = release_lease(&publisher.durable_dir, &publisher.lease);
+            let _ = publisher.release_lease(now);
             return Err(format!("database '{}' is already managed", id));
         }
         let gate = DbGate::new(&id, &publisher);
@@ -385,7 +439,7 @@ impl Shared {
         Ok(gate)
     }
 
-    pub fn record_publisher(&self, gate: &DbGate, publisher: &Publisher) {
+    pub fn record_publisher(&self, gate: &DbGate, publisher: &ManagedPublisher) {
         gate.record(publisher);
     }
 
@@ -411,14 +465,18 @@ impl Shared {
         let pending_bytes = databases.iter().map(|db| db.pending_bytes).sum::<u64>();
         let wal_unread_bytes = databases.iter().map(|db| db.wal_unread_bytes).sum::<u64>();
         let staged_bytes = databases.iter().map(|db| db.staged_bytes).sum::<u64>();
+        let inflight_bytes = databases.iter().map(|db| db.inflight_bytes).sum::<u64>();
         let unsynced_ms = databases.iter().map(|db| db.unsynced_ms).max().unwrap_or(0);
         let fenced = databases.iter().any(|db| db.fenced);
+        let lease_uncertain = databases.iter().any(|db| db.lease_uncertain);
         let stalled = databases.iter().any(|db| db.reason == "sync_stalled");
         let open = !stopping && !databases.iter().any(|db| !db.open);
         let reason = if stopping {
             "stopping"
         } else if fenced {
             "fenced"
+        } else if lease_uncertain {
+            "lease_uncertain"
         } else if stalled {
             "sync_stalled"
         } else if pending_bytes > 0 {
@@ -432,9 +490,11 @@ impl Shared {
             pending_bytes,
             wal_unread_bytes,
             staged_bytes,
+            inflight_bytes,
             unsynced_ms,
             timeout_ms: self.sync_stall_timeout_ms,
             fenced,
+            lease_uncertain,
             stopping,
             databases,
         }
@@ -601,21 +661,20 @@ impl Shared {
                     Ok(outcome) => (outcome.flushed, outcome.last, None),
                     Err(e) => (0, None, Some(publish_error_json(&e))),
                 };
-                let released =
-                    match release_lease(&entry.publisher.durable_dir, &entry.publisher.lease) {
-                        Ok(()) => true,
-                        Err(message) => {
-                            eprintln!(
-                                "{}",
-                                json!({
-                                    "event": "release_failed",
-                                    "db": entry.id,
-                                    "message": message,
-                                })
-                            );
-                            false
-                        }
-                    };
+                let released = match entry.publisher.release_lease(now) {
+                    Ok(()) => true,
+                    Err(message) => {
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "event": "release_failed",
+                                "db": entry.id,
+                                "message": message,
+                            })
+                        );
+                        false
+                    }
+                };
                 if let Some(err) = &error {
                     eprintln!(
                         "{}",
@@ -626,20 +685,44 @@ impl Shared {
                         })
                     );
                 }
+                let state = entry.publisher.state_snapshot();
+                let fenced = entry.publisher.fenced();
                 self.record_publisher(&entry.gate, &entry.publisher);
                 records.push(DbFinishRecord {
                     id: entry.id.clone(),
                     flushed,
                     last,
-                    seq: entry.publisher.state.seq,
-                    db_size: entry.publisher.state.db_size,
-                    page_size: entry.publisher.state.page_size,
-                    updated_at: entry.publisher.state.updated_at.clone(),
-                    fenced: entry.publisher.fenced,
+                    seq: state.seq,
+                    db_size: state.db_size,
+                    page_size: state.page_size,
+                    updated_at: state.updated_at,
+                    fenced,
                     released,
                     final_flush_ok: error.is_none(),
                     error,
                 });
+            }
+        }
+        let root_release_ok = match &self.lease_releaser {
+            Some(release) => match release() {
+                Ok(()) => true,
+                Err(message) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "release_failed",
+                            "db": "*",
+                            "message": message,
+                        })
+                    );
+                    false
+                }
+            },
+            None => true,
+        };
+        if !root_release_ok {
+            for rec in records.iter_mut() {
+                rec.released = false;
             }
         }
         let single = records.len() == 1;
@@ -735,13 +818,8 @@ fn value_u64(value: &Value, keys: &[&str]) -> Option<u64> {
         .find_map(|key| value.get(*key).and_then(|v| v.as_u64()))
 }
 
-fn state_value(publisher: &Publisher) -> Value {
-    json!({
-        "seq": publisher.state.seq,
-        "db_size": publisher.state.db_size,
-        "page_size": publisher.state.page_size,
-        "updated_at": publisher.state.updated_at,
-    })
+fn state_value(publisher: &ManagedPublisher) -> Value {
+    publisher.state_value()
 }
 
 fn lock_dbs(shared: &Shared) -> std::sync::MutexGuard<'_, Vec<ManagedDb>> {
@@ -815,18 +893,23 @@ pub fn handle_command<'a>(
             let paused_all;
             {
                 let dbs = lock_dbs(shared);
-                paused_all = !dbs.is_empty() && dbs.iter().all(|entry| entry.publisher.paused);
+                paused_all = !dbs.is_empty() && dbs.iter().all(|entry| entry.publisher.paused());
                 for entry in dbs.iter() {
                     shared.record_publisher(&entry.gate, &entry.publisher);
                     let db_gate = shared.db_gate_snapshot(&entry.gate, now);
                     let mut db_value = entry.publisher.status_json(now);
                     db_value["id"] = json!(entry.id);
-                    db_value["wal_path"] = json!(entry.publisher.wal_path.display().to_string());
-                    db_value["durable_dir"] =
-                        json!(entry.publisher.durable_dir.display().to_string());
+                    db_value["backend"] = json!(entry.publisher.backend());
+                    db_value["location"] = json!(entry.publisher.location());
+                    db_value["wal_path"] =
+                        json!(entry.publisher.wal_path().display().to_string());
+                    if entry.publisher.backend() == "fs" {
+                        db_value["durable_dir"] = json!(entry.publisher.location());
+                    }
                     db_value["pending_bytes"] = json!(db_gate.pending_bytes);
                     db_value["wal_unread_bytes"] = json!(db_gate.wal_unread_bytes);
                     db_value["staged_bytes"] = json!(db_gate.staged_bytes);
+                    db_value["inflight_bytes"] = json!(db_gate.inflight_bytes);
                     db_value["gate"] = json!(db_gate);
                     database_values.push(db_value);
                 }
@@ -875,15 +958,15 @@ pub fn handle_command<'a>(
                             last_outcome = Some(last);
                         }
                         last_state = Some(state_value(&entry.publisher));
-                        last_counters = Some(json!(&entry.publisher.counters));
-                        last_fenced = entry.publisher.fenced;
+                        last_counters = Some(entry.publisher.counters_value());
+                        last_fenced = entry.publisher.fenced();
                         let mut item = json!({
                             "id": entry.id,
                             "ok": true,
                             "flushed": res.flushed,
                             "state": state_value(&entry.publisher),
-                            "counters": &entry.publisher.counters,
-                            "fenced": entry.publisher.fenced,
+                            "counters": entry.publisher.counters_value(),
+                            "fenced": entry.publisher.fenced(),
                         });
                         if let Some(last) = res.last {
                             item["last"] = json!(last);
@@ -966,7 +1049,7 @@ pub fn handle_command<'a>(
                 shared.record_publisher(&entry.gate, &entry.publisher);
                 items.push(json!({
                     "id": entry.id,
-                    "paused": entry.publisher.paused,
+                    "paused": entry.publisher.paused(),
                     "state": state_value(&entry.publisher),
                 }));
             }

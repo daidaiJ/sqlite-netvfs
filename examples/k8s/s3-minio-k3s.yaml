@@ -1,0 +1,348 @@
+# Cost-effective k3s S3 verification lab.
+#
+# Topology:
+#   - one MinIO replica on the k3s default local-path PVC (1 GiB, 256 MiB RAM)
+#   - one lab Pod: Python SQLite writer + netvfs-sidecar (built with --features s3)
+#   - /hot and /cache are emptyDir: deleting the Pod simulates losing a node
+#     or ephemeral hot storage, so restore comes entirely from S3
+#
+# Build the sidecar image and import it into k3s before running:
+#   docker build -t netvfs-sidecar:s3 sidecar
+#   docker save netvfs-sidecar:s3 | sudo k3s ctr images import -
+#
+# Drive the full seed -> write -> flush -> outage -> recover -> crash ->
+# restore + integrity_check flow with scripts/s3-k3s-check.sh, or apply this
+# file manually and use the commands in docs/s3-object-store.md.
+#
+# This is a disposable lab: credentials are plaintext by design, MinIO uses an
+# in-cluster HTTP endpoint, and the bucket is not exposed outside the cluster.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: netvfs-s3-lab
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-lab-creds
+  namespace: netvfs-s3-lab
+type: Opaque
+stringData:
+  access-key: "netvfs-lab"
+  secret-key: "netvfs-lab-secret-change-me"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: minio-data
+  namespace: netvfs-s3-lab
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minio
+  namespace: netvfs-s3-lab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+        - name: minio
+          image: minio/minio:latest
+          imagePullPolicy: IfNotPresent
+          args: ["server", "/data", "--console-address", ":9001"]
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: s3-lab-creds
+                  key: access-key
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: s3-lab-creds
+                  key: secret-key
+          ports:
+            - name: s3
+              containerPort: 9000
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /minio/health/live
+              port: 9000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: minio-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: netvfs-s3-lab
+spec:
+  selector:
+    app: minio
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: 9000
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-bucket-init
+  namespace: netvfs-s3-lab
+spec:
+  backoffLimit: 20
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mc
+          image: minio/mc:latest
+          imagePullPolicy: IfNotPresent
+          args: ["mb", "--ignore-existing", "lab/netvfs-s3-lab"]
+          env:
+            - name: ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: s3-lab-creds
+                  key: access-key
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: s3-lab-creds
+                  key: secret-key
+            - name: MC_HOST_lab
+              value: "http://$(ACCESS_KEY):$(SECRET_KEY)@minio:9000"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: s3-lab-scripts
+  namespace: netvfs-s3-lab
+data:
+  init_db.py: |
+    import os, sqlite3
+
+    path = "/hot/app.db"
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            os.remove(path + suffix)
+        except FileNotFoundError:
+            pass
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS lab_events("
+        "id INTEGER PRIMARY KEY, note TEXT NOT NULL, padded BLOB NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO lab_events(note, padded) VALUES(?, ?)",
+        ("seed", bytes(800)),
+    )
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    for suffix in ("-wal", "-shm"):
+        try:
+            os.remove(path + suffix)
+        except FileNotFoundError:
+            pass
+    print("initialized", path, flush=True)
+  app_writer.py: |
+    import os, signal, sqlite3, threading, time
+
+    path = "/hot/app.db"
+    interval = max(0.02, float(os.environ.get("WRITE_INTERVAL_MS", "200")) / 1000.0)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+
+    conn = sqlite3.connect(path, timeout=10)
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    payload = os.urandom(800)
+    written = 0
+    while not stop.is_set():
+        conn.execute(
+            "INSERT INTO lab_events(note, padded) VALUES(?, ?)",
+            (f"tick-{time.time_ns()}", payload),
+        )
+        conn.commit()
+        written += 1
+        if written % 200 == 0:
+            print(f"writer rows={written}", flush=True)
+        stop.wait(interval)
+    conn.close()
+  count_rows.py: |
+    import sqlite3
+
+    conn = sqlite3.connect("/hot/app.db", timeout=10)
+    count = conn.execute("SELECT count(*) FROM lab_events").fetchone()[0]
+    conn.close()
+    print(count)
+  gate_check.py: |
+    import sys, urllib.error, urllib.request
+
+    url = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:9464/ready"
+    try:
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            print(resp.status)
+    except urllib.error.HTTPError as exc:
+        print(exc.code)
+    except Exception as exc:
+        print(f"error: {exc}")
+        sys.exit(2)
+  verify_db.py: |
+    import sqlite3, sys
+
+    path = sys.argv[1]
+    expected_min = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    conn = sqlite3.connect(path)
+    rows = conn.execute("SELECT count(*) FROM lab_events").fetchone()[0]
+    integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+    conn.close()
+    print(f"rows={rows} expected_min={expected_min} integrity={integrity}")
+    if integrity != "ok" or rows < expected_min:
+        sys.exit(1)
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: s3-lab
+  namespace: netvfs-s3-lab
+  labels:
+    app: s3-lab
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 15
+  initContainers:
+    - name: init-db
+      image: python:3.12-alpine
+      command: ["python3", "/opt/lab/init_db.py"]
+      volumeMounts:
+        - name: hot
+          mountPath: /hot
+        - name: scripts
+          mountPath: /opt/lab
+  containers:
+    - name: app
+      image: python:3.12-alpine
+      command: ["python3", "/opt/lab/app_writer.py"]
+      env:
+        - name: WRITE_INTERVAL_MS
+          value: "200"
+      volumeMounts:
+        - name: hot
+          mountPath: /hot
+        - name: scripts
+          mountPath: /opt/lab
+    - name: sidecar
+      image: netvfs-sidecar:s3
+      imagePullPolicy: IfNotPresent
+      args:
+        - run
+        - --s3-url
+        - s3://netvfs-s3-lab/verify
+        - --s3-endpoint
+        - http://minio:9000
+        - --s3-region
+        - us-east-1
+        - --s3-force-path-style
+        - --s3-connect-timeout-ms
+        - "1000"
+        - --s3-request-timeout-ms
+        - "4000"
+        - --s3-max-retries
+        - "2"
+        - --s3-cache-dir
+        - /cache
+        - --wal-path
+        - /hot/app.db-wal
+        - --local-db
+        - /hot/app.db
+        - --control
+        - tcp:127.0.0.1:9100
+        - --gate-listen
+        - :9464
+        - --flush-interval-ms
+        - "1000"
+        - --sync-stall-timeout-ms
+        - "8000"
+        - --ttl-ms
+        - "30000"
+      env:
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: s3-lab-creds
+              key: access-key
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: s3-lab-creds
+              key: secret-key
+      ports:
+        - name: gate
+          containerPort: 9464
+      readinessProbe:
+        httpGet:
+          path: /ready
+          port: 9464
+        initialDelaySeconds: 1
+        periodSeconds: 2
+        failureThreshold: 2
+      livenessProbe:
+        httpGet:
+          path: /live
+          port: 9464
+        initialDelaySeconds: 2
+        periodSeconds: 5
+      volumeMounts:
+        - name: hot
+          mountPath: /hot
+        - name: cache
+          mountPath: /cache
+  volumes:
+    - name: hot
+      emptyDir: {}
+    - name: cache
+      emptyDir: {}
+    - name: scripts
+      configMap:
+        name: s3-lab-scripts

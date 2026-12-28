@@ -14,7 +14,15 @@ path = "src/lib.rs"
 name = "netvfs-sidecar"
 path = "src/main.rs"
 
+[features]
+default = []
+s3 = ["dep:opendal", "dep:tokio", "dep:sha2", "dep:reqwest"]
+
 [dependencies]
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+opendal = { version = "=0.52.0", optional = true, default-features = false, features = ["services-s3", "executors-tokio"] }
+tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "time", "sync"] }
+sha2 = { version = "0.10", optional = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "stream"] }
